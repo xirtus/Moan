@@ -12,7 +12,31 @@ pub const ACCENT_MUSE: Color32 = Color32::from_rgb(0x9b, 0x5d, 0xe5);
 pub const ACCENT_ARIEL: Color32 = Color32::from_rgb(0x00, 0xc2, 0xa8);
 pub const ACCENT_RACK: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
 
+const GEIST_REGULAR: &[u8] = include_bytes!("../assets/Geist-Regular.ttf");
+const GEIST_MONO: &[u8] = include_bytes!("../assets/GeistMono-Regular.ttf");
+
 pub fn apply(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "Geist".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(GEIST_REGULAR)),
+    );
+    fonts.font_data.insert(
+        "GeistMono".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(GEIST_MONO)),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "Geist".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .insert(0, "GeistMono".to_owned());
+    ctx.set_fonts(fonts);
+
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
     v.window_fill = PANEL;

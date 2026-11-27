@@ -1,38 +1,30 @@
-# Moan
+# Moan Studio
 
-Moan is the digital audio workstation of [SexOS](https://github.com/xirtus/sexos):
-GarageBand-simple on the surface, with Logic-style depth underneath. It has audio and
-MIDI tracks, a mixer, offline region rendering, WAV/FLAC/MP3 export, and CLAP and VST3
-plugins. Each plugin runs in its own disposable protection domain, so a plugin that
-crashes or hangs ends only itself.
+**Moan** is a pure-Rust digital audio workstation designed for **macOS, Linux, Windows, and SexOS**: Logic Noir aesthetic and workflow on the surface, real-time lock-free audio engine underneath, and native AI/vocal/modular superpowers built in.
 
-This repository holds Moan's own source and history, extracted from the SexOS tree:
+## Highlights
 
-| Path | What it is |
-| --- | --- |
-| `apps/moan` | The Moan program (Weft UI, project model, transport, export) |
-| `apps/moanrack` | Plugin rack helper and the restricted-helper crash/hang probes |
-| `apps/moanplug` | The disposable helper that loads and runs one plugin |
-| `apps/moan-probe` | Diagnostic probe used by the SexOS boot gates |
-| `crates/moan-core` | Project, tracks, regions and the audio engine (no_std) |
-| `crates/moan-export` | Audio export through the SexOS FFmpeg build |
-| `crates/moan-plugin` | CLAP and VST3 hosting, jobs and the helper supervisor |
-| `scripts/` | FFmpeg and plugin-fixture build helpers |
+- **Logic Noir Desktop UI (`crates/moan-studio`)**: Deep obsidian studio chrome, Transport LCD, Arrangement/Tracks area, Inspector with dual channel strips, full Mixer with sends/buses/groups/VCA/automation, Piano Roll, Score view, Event List, Step Sequencer, Library & Loop Browser, and 17+ built-in DSP effects (Channel EQ, Multi-Band EQ, Pult EQ, Kestrel EQ, Compressor, Multi-Band Compressor, Noise Gate, Limiter, Space Designer convolution reverb, Tape Delay, Chorus, Phaser, Overdrive, Amp Designer, and more).
+- **Real-Time Lock-Free Audio Engine (`crates/prowave-engine`)**: Sample-accurate transport, 64-bit summing, plug-in delay compensation, out-of-process AU/VST3/CLAP/LADSPA plugin hosting (`prowave-plugin-host`), Flex Time/Pitch, Smart Tempo, and `.logicx`/GarageBand/SFZ/EXS/REX/MusicXML/GuitarPro importers.
+- **Muse AI Studio (`crates/moan-gen`)**: Zero-cost opt-in generative music suite toggled from the Control Bar (`Muse` pill). Supports prompt-to-track generation, 6-stem separation (Vocals, Drums, Bass, Chords, FX, Other), LRC lyrics sync, Natural-Language Studio Chat, and a 4-tier hardware budget (Tier 0 instant pure-Rust 0 MB RAM -> Tier 1 ACE-Step / Suno bridge -> Tier 2/3 local GGUF).
+- **Ariel Vocal Synth (`crates/moan-core`)**: Native `#![no_std]` 48 kHz parallel-formant singing & speech synthesizer (`Ariel` pill) with presets, pitch/formant/vibrato/breathiness/effort controls, and one-click render to timeline.
+- **EuropaRack Modular (`crates/moan-modular`)**: 19-module polyphonic Eurorack patchbay (`Rack` pill) with Dark Room mode, 6 factory patches, live module parameter controls, and 64-frame block rendering straight to timeline.
+- **SexOS Microkernel Compatibility (`apps/moan*`, `crates/moan-core`, `crates/moan-gen`, `crates/moan-modular`, `crates/moan-plugin`, `crates/moan-export`)**: The `#![no_std]` core crates and SexOS native apps live right alongside the desktop studio so SexOS stays in sync.
 
-## Building
+## Run on macOS / Linux / Windows
 
-Moan builds inside the SexOS workspace for now: its manifests point at SexOS crates
-(`sex-app`, `sex-pdx`, `weft`, `serenade-core`) and vendored plugin SDKs
-(`vendor/clap-sys-0.5.0`, `vendor/vst3-0.3.0`) by relative path. Place this tree at the
-root of a SexOS checkout and build with SexOS's `scripts/entrypoint_build.sh`. The SexOS
-repository keeps the same tree in step with this one.
+```bash
+# Run Moan Studio natively (CoreAudio / ALSA / WASAPI + wgpu)
+cargo run --release
 
-## Plans
+# Or debug build
+cargo run -p moan-studio
 
-- LV2 and LADSPA hosting beside CLAP and VST3, on a shared sandboxed plugin host.
-- MIDI and parameter events into plugins, so instruments play and parameters automate.
-- MIDI tracks with a piano roll, a built-in synth and sampler.
+# Capture a headless screenshot
+cargo run -p moan-studio -- --screenshot /tmp/moan.png
+```
 
-## License
+## License & Attribution
 
-GPL-3.0-only, like the rest of SexOS's own code. Vendored SDKs keep their own licenses.
+Moan is licensed under **GPL-3.0-only**.
+Moan Studio's desktop UI shell, real-time audio engine, and format importers build upon [Pro-Wave](https://github.com/fabox-os/Pro-Wave) (GPL-3.0-or-later, Copyright (C) 2026 the ProWave contributors; see `LICENSE-PROWAVE`).

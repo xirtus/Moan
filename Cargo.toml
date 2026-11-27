@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/moan-core",
+    "crates/moan-gen",
+    "crates/moan-modular",
+    "crates/moan-studio",
+    "crates/prowave-dsp-kit",
+    "crates/prowave-dssi",
+    "crates/prowave-engine",
+    "crates/prowave-exs",
+    "crates/prowave-garageband-import",
+    "crates/prowave-guitarpro",
+    "crates/prowave-hydrogen-import",
+    "crates/prowave-ladspa",
+    "crates/prowave-logicx-import",
+    "crates/prowave-musicxml",
+    "crates/prowave-mxl",
+    "crates/prowave-plugin-host",
+    "crates/prowave-project",
+    "crates/prowave-rex",
+    "crates/prowave-sfz",
+    "crates/prowave-stretch",
+    "crates/prowave-vamp",
+]
+default-members = ["crates/moan-studio"]
+exclude = [
+    "apps/moan",
+    "apps/moangen",
+    "apps/moanplug",
+    "apps/moanrack",
+    "apps/moan-probe",
+    "crates/moan-export",
+    "crates/moan-plugin",
+]
+
+[workspace.package]
+license = "GPL-3.0-only"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = 3

@@ -206,39 +206,86 @@ pub fn slider_h(
         .map(|p| ((p.x - rect.left() - 6.0) / (rect.width() - 12.0)).clamp(0.0, 1.0))
 }
 
-/// Logic's rotary knob: dark bezel, light grey domed body, a white pointer, and two small tick
-/// marks flanking the bottom. `value` runs from -1 (full left) to 1 (full right), 0 = up.
+/// Logic's rotary knob: dark bezel, bipolar LED arc, metallic domed body, crisp pointer, and
+/// calibrated detent ticks. `value` runs from -1 (full left) to 1 (full right), 0 = up.
 pub fn draw_knob(g: &Painter, c: Pos2, r: f32, value: f32) {
+    let v = value.clamp(-1.0, 1.0);
+    let arc_r = r + 3.0;
     // Soft shadow and dark bezel.
-    g.circle_filled(c + vec2(0.0, 1.0), r + 2.2, Color32::from_black_alpha(80));
-    g.circle_filled(c, r + 1.6, Color32::from_gray(0x2a));
-    // Domed body: darker edge, lighter centre and a highlight up and to the left.
-    g.circle_filled(c, r, Color32::from_gray(0x7c));
-    g.circle_filled(
-        c + vec2(-r * 0.12, -r * 0.18),
-        r * 0.8,
-        Color32::from_gray(0x92),
+    g.circle_filled(c + vec2(0.0, 1.2), r + 2.4, Color32::from_black_alpha(95));
+    g.circle_filled(c, r + 1.8, Color32::from_rgb(0x1b, 0x1b, 0x20));
+
+    // Recessed bipolar LED track (-135°..+135° from 12 o'clock).
+    let arc_pts = |start_deg: f32, end_deg: f32, steps: usize| -> Vec<Pos2> {
+        (0..=steps)
+            .map(|i| {
+                let deg = start_deg + (end_deg - start_deg) * (i as f32 / steps as f32);
+                let a = (deg - 90.0).to_radians();
+                c + vec2(a.cos(), a.sin()) * arc_r
+            })
+            .collect()
+    };
+    g.add(Shape::line(
+        arc_pts(-135.0, 135.0, 24),
+        Stroke::new(1.8, Color32::from_rgb(0x2c, 0x2c, 0x33)),
+    ));
+    // Active bipolar glow arc from center (0°) to current angle.
+    if v.abs() > 0.02 {
+        let end_deg = v * 135.0;
+        let steps = ((v.abs() * 14.0).ceil() as usize).max(3);
+        let pts = arc_pts(0.0, end_deg, steps);
+        g.add(Shape::line(
+            pts.clone(),
+            Stroke::new(3.2, Color32::from_rgba_unmultiplied(0x3a, 0x9b, 0xff, 70)),
+        ));
+        g.add(Shape::line(
+            pts,
+            Stroke::new(1.9, Color32::from_rgb(0x4a, 0xb0, 0xff)),
+        ));
+    }
+
+    // Center detent tick at 12 o'clock + flanking bottom ticks (5 and 7 o'clock).
+    let top_a = (-90.0f32).to_radians();
+    let top_d = vec2(top_a.cos(), top_a.sin());
+    g.line_segment(
+        [c + top_d * (arc_r - 0.5), c + top_d * (arc_r + 2.4)],
+        Stroke::new(
+            1.2,
+            if v.abs() <= 0.02 {
+                Color32::from_rgb(0x66, 0xc2, 0xff)
+            } else {
+                Color32::from_gray(0x88)
+            },
+        ),
     );
-    g.circle_filled(
-        c + vec2(-r * 0.2, -r * 0.3),
-        r * 0.45,
-        Color32::from_gray(0xa2),
-    );
-    g.circle_stroke(c, r, Stroke::new(1.0, Color32::from_gray(0x56)));
-    // Ticks beside the lower half of the bezel (about 5 and 7 o'clock).
     for deg in [-140.0f32, 140.0] {
         let a = (deg - 90.0).to_radians();
         let d = vec2(a.cos(), a.sin());
         g.line_segment(
-            [c + d * (r + 3.4), c + d * (r + 5.6)],
-            Stroke::new(1.0, Color32::from_gray(0xb4)),
+            [c + d * (r + 3.6), c + d * (r + 5.6)],
+            Stroke::new(1.0, Color32::from_gray(0x9a)),
         );
     }
-    // Pointer.
-    let a = (-90.0 + value.clamp(-1.0, 1.0) * 135.0).to_radians();
+
+    // Domed metallic body: darker rim, brushed centre and subtle top-left specular highlight.
+    g.circle_filled(c, r, Color32::from_rgb(0x52, 0x54, 0x5c));
+    g.circle_filled(
+        c + vec2(-r * 0.1, -r * 0.14),
+        r * 0.84,
+        Color32::from_rgb(0x76, 0x79, 0x84),
+    );
+    g.circle_filled(
+        c + vec2(-r * 0.2, -r * 0.28),
+        r * 0.44,
+        Color32::from_rgb(0x98, 0x9c, 0xa8),
+    );
+    g.circle_stroke(c, r, Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3b, 0x42)));
+
+    // Pointer line with glowing tip.
+    let a = (-90.0 + v * 135.0).to_radians();
     let d = vec2(a.cos(), a.sin());
     g.line_segment(
-        [c + d * (r * 0.18), c + d * (r * 0.9)],
-        Stroke::new(1.8, Color32::from_gray(0xf6)),
+        [c + d * (r * 0.18), c + d * (r * 0.88)],
+        Stroke::new(1.9, Color32::from_gray(0xf8)),
     );
 }

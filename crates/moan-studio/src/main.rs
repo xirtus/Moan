@@ -209,6 +209,10 @@ pub struct UiState {
     pub reveal_cmd: bool,
     /// The project has a file on disk (greys the File Manager entry until it is saved).
     pub has_path: bool,
+    /// True when the project has unsaved edits relative to the last open/save.
+    pub dirty: bool,
+    /// Current saved file path, mirrored for the toolbar document badge & tooltips.
+    pub current_path: Option<std::path::PathBuf>,
     /// The Pattern and Drummer editors, which take the Piano Roll's place for those regions.
     pub steps: step_editor::StepView,
     /// True while the pointer is over the Piano Roll (it owns Delete/Cmd+R then).
@@ -325,6 +329,8 @@ impl UiState {
             logicx_report: None,
             reveal_cmd: false,
             has_path: false,
+            dirty: false,
+            current_path: None,
             piano_focus: false,
             audition: Vec::new(),
             file_cmd: None,
@@ -384,6 +390,8 @@ struct App {
     path: Option<std::path::PathBuf>,
     /// Content at the last open/save, to detect unsaved changes (see `file_commands`).
     saved: prowave_project::ProjectDoc,
+    /// Last native window title sent to the viewport (avoids redundant OS title updates).
+    last_title: String,
     /// macOS: the menus in the system menu bar (elsewhere they are drawn in the window).
     native_menu: Option<native_menu::NativeMenu>,
     /// `--bench <file>`: measuring startup, memory and DSP load, then closing.
@@ -1248,6 +1256,7 @@ impl App {
         if let Some(menu) = self.native_menu.as_mut() {
             menu.update(ctx, &mut self.project, &mut self.ui);
         }
+        self.sync_document_state(ctx);
         if let Some(cmd) = file_commands::pressed(ctx) {
             self.ui.file_cmd = Some(cmd);
         }
@@ -1284,7 +1293,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let _frame_time = bench::frame_timer();
-        self.ui.has_path = self.path.is_some();
+        self.sync_document_state(&ctx);
         let dt = ctx.input(|i| i.stable_dt) as f64;
         ui_scale::apply(&ctx, self.ui.ui_scale);
         tracks_area::poll_normalize(&ctx, &mut self.project, &mut self.ui);
@@ -2084,6 +2093,7 @@ fn main() -> eframe::Result {
                 bounce: None,
                 region_bounce: None,
                 path: None,
+                last_title: "Moan Studio".into(),
                 native_menu: None,
                 bench: bench_out.clone().map(bench::Probe::new),
                 shots: shots_dir.clone().map(bench::LayoutShots::new),

@@ -51,8 +51,23 @@ const METER_OFF: Color32 = Color32::from_rgb(0x58, 0x58, 0x62);
 const READ_GREEN: Color32 = Color32::from_rgb(0x4e, 0xd4, 0x66);
 const MUTE_ON: Color32 = Color32::from_rgb(0x36, 0x8a, 0xf2);
 const SOLO_ON: Color32 = Color32::from_rgb(0xf0, 0xc4, 0x24);
+const REC_ON: Color32 = Color32::from_rgb(0xe8, 0x36, 0x36);
 const OUT_PURPLE: Color32 = Color32::from_rgb(0x8e, 0x44, 0xd8);
 const MASTER_PINK: Color32 = Color32::from_rgb(0xc0, 0x42, 0xa8);
+const UNITY_TICK: Color32 = Color32::from_rgb(0x7c, 0xc8, 0xff);
+
+/// Accent dot colours for the 8 mixer strip-type filter pills (Audio, Inst, Aux, Bus, Input,
+/// Output, Master/VCA, MIDI).
+const FILTER_COLORS: [Color32; 8] = [
+    Color32::from_rgb(0x3a, 0x9b, 0xff), // Audio
+    Color32::from_rgb(0x38, 0xc9, 0x7c), // Inst
+    Color32::from_rgb(0x9b, 0x5d, 0xe5), // Aux
+    Color32::from_rgb(0xf5, 0x9e, 0x0b), // Bus
+    Color32::from_rgb(0x00, 0xc2, 0xa8), // Input
+    OUT_PURPLE,                           // Output
+    MASTER_PINK,                          // Master/VCA
+    Color32::from_rgb(0xe8, 0x6a, 0x3a), // MIDI
+];
 
 /// Fader/meter scale marks in dB, top to bottom (Logic's channel strip scale).
 const SCALE: [f32; 11] = [
@@ -251,6 +266,115 @@ fn caption(g: &Painter, r: Rect, text: &str) {
     );
 }
 
+/// Formats a pan value (-1..1) in Logic's -64..+63 style ("C", "L 32", "R 63").
+pub(crate) fn format_pan_label(value: f32) -> String {
+    let v = value.clamp(-1.0, 1.0);
+    if v.abs() < 0.015 {
+        return "C".to_string();
+    }
+    let steps = (v.abs() * 64.0).round().clamp(1.0, 64.0) as i32;
+    if v < 0.0 {
+        format!("L {steps}")
+    } else {
+        format!("R {steps}")
+    }
+}
+
+/// Colour of a channel meter's top clip / peak-hold LED.
+pub(crate) fn clip_led_color(peak_db: f32, inactive: bool) -> Color32 {
+    if inactive {
+        return Color32::from_gray(0x28);
+    }
+    if peak_db > 0.0 {
+        Color32::from_rgb(0xff, 0x3b, 0x30)
+    } else if peak_db > -6.0 {
+        Color32::from_rgb(0xf2, 0xc9, 0x30)
+    } else if peak_db > -48.0 {
+        Color32::from_rgb(0x32, 0xc4, 0x56)
+    } else {
+        Color32::from_gray(0x1f)
+    }
+}
+
+/// Whether a strip of `kind` has a Record-arm (`R`) pill button in the mixer.
+pub(crate) fn strip_recordable(kind: TrackKind) -> bool {
+    matches!(
+        kind,
+        TrackKind::Audio | TrackKind::Instrument | TrackKind::Drummer | TrackKind::ExternalMidi
+    )
+}
+
+/// Small vector glyph drawn inside a channel strip footer so each strip type is recognisable
+/// at a glance (no text-only strips).
+fn draw_strip_kind_icon(
+    g: &Painter,
+    c: egui::Pos2,
+    kind: Option<TrackKind>,
+    key: StripKey,
+    ink: Color32,
+) {
+    let s = Stroke::new(1.1, ink);
+    match (key, kind) {
+        (StripKey::StereoOut | StripKey::Master, _) => {
+            // Stereo speaker icon.
+            let body = Rect::from_center_size(c + vec2(-2.2, 0.0), vec2(3.0, 4.2));
+            g.rect_filled(body, 0.6, ink);
+            g.add(Shape::convex_polygon(
+                vec![
+                    c + vec2(-1.0, -2.0),
+                    c + vec2(2.4, -4.2),
+                    c + vec2(2.4, 4.2),
+                    c + vec2(-1.0, 2.0),
+                ],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        (_, Some(TrackKind::Audio)) => {
+            // Waveform bars.
+            for (dx, h) in [(-3.0f32, 2.2f32), (-1.0, 4.4), (1.0, 3.2), (3.0, 1.8)] {
+                g.line_segment([c + vec2(dx, -h), c + vec2(dx, h)], s);
+            }
+        }
+        (_, Some(TrackKind::Instrument)) => {
+            // Mini piano keys.
+            let r = Rect::from_center_size(c, vec2(8.0, 6.4));
+            g.rect_stroke(r, 1.0, s, StrokeKind::Middle);
+            for dx in [-1.4f32, 1.4] {
+                g.line_segment([pos2(c.x + dx, r.top()), pos2(c.x + dx, c.y + 0.5)], Stroke::new(1.5, ink));
+            }
+        }
+        (_, Some(TrackKind::Drummer)) => {
+            // Drum circle + cross sticks.
+            g.circle_stroke(c + vec2(0.0, 1.0), 3.0, s);
+            g.line_segment([c + vec2(-3.2, -3.5), c + vec2(1.0, -0.5)], s);
+            g.line_segment([c + vec2(3.2, -3.5), c + vec2(-1.0, -0.5)], s);
+        }
+        (_, Some(TrackKind::Aux | TrackKind::Bus)) => {
+            // Bus routing arrows.
+            g.line_segment([c + vec2(-3.5, -1.6), c + vec2(3.0, -1.6)], s);
+            g.line_segment([c + vec2(-3.5, 1.6), c + vec2(3.0, 1.6)], s);
+            g.line_segment([c + vec2(1.4, -3.2), c + vec2(3.2, -1.6)], s);
+            g.line_segment([c + vec2(1.4, 3.2), c + vec2(3.2, 1.6)], s);
+        }
+        (_, Some(TrackKind::ExternalMidi)) => {
+            // 5-pin MIDI DIN arc.
+            g.circle_stroke(c, 3.8, s);
+            for (dx, dy) in [(-1.8f32, 0.8f32), (0.0, -1.5), (1.8, 0.8)] {
+                g.circle_filled(c + vec2(dx, dy), 0.9, ink);
+            }
+        }
+        (_, Some(TrackKind::Vca)) => {
+            // Mini fader slider.
+            g.line_segment([c + vec2(0.0, -3.8), c + vec2(0.0, 3.8)], s);
+            g.rect_filled(Rect::from_center_size(c + vec2(0.0, -0.8), vec2(5.2, 2.4)), 0.8, ink);
+        }
+        _ => {
+            g.circle_filled(c, 2.2, ink);
+        }
+    }
+}
+
 fn small_button(
     ui: &Ui,
     g: &Painter,
@@ -264,17 +388,51 @@ fn small_button(
     if let Some(text) = crate::tooltips::button_tip(label) {
         resp.clone().on_hover_text(tr(text));
     }
-    g.rect_filled(r, 3.0, if on { on_col } else { SLOT_GRAY });
-    let txt = if on && on_col == SOLO_ON {
-        Color32::BLACK
+    let radius = 4.0;
+    if on {
+        // Soft outer active glow halo.
+        g.rect_filled(
+            r.expand(1.6),
+            radius + 1.5,
+            Color32::from_rgba_unmultiplied(on_col.r(), on_col.g(), on_col.b(), 68),
+        );
+    }
+    let fill = if on {
+        on_col
+    } else if resp.hovered() {
+        Color32::from_rgb(0x45, 0x45, 0x4f)
     } else {
-        Color32::from_gray(0xe8)
+        SLOT_GRAY
+    };
+    g.rect_filled(r, radius, fill);
+    // Subtle top specular bevel + crisp pill border.
+    if on {
+        g.line_segment(
+            [pos2(r.left() + 3.0, r.top() + 1.0), pos2(r.right() - 3.0, r.top() + 1.0)],
+            Stroke::new(1.0, on_col.lerp_to_gamma(Color32::WHITE, 0.42)),
+        );
+    }
+    let border = if on {
+        on_col.lerp_to_gamma(Color32::WHITE, 0.25)
+    } else if resp.hovered() {
+        Color32::from_gray(0x64)
+    } else {
+        Color32::from_rgb(0x20, 0x20, 0x26)
+    };
+    g.rect_stroke(r, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let txt = if on && on_col == SOLO_ON {
+        Color32::from_gray(0x14)
+    } else if on {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(0xdc)
     };
     g.text(
         r.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(10.5),
+        FontId::proportional(10.0),
         txt,
     );
     resp.clicked()
@@ -344,10 +502,12 @@ fn pan_knob(
     value: f32,
     editable: bool,
 ) -> Moved {
-    let r = Rect::from_center_size(c, vec2(26.0, 26.0));
+    let r = Rect::from_center_size(c, vec2(28.0, 28.0));
     let mut out = Moved::default();
+    let mut active = false;
     if editable {
         let resp = ui.interact(r, id, Sense::click_and_drag());
+        active = resp.hovered() || resp.dragged();
         if resp.dragged() {
             out.value = Some((value - resp.drag_delta().y * 0.01).clamp(-1.0, 1.0));
         }
@@ -358,8 +518,16 @@ fn pan_knob(
         }
         out.started |= resp.drag_started();
         out.stopped |= resp.drag_stopped();
+        resp.on_hover_text(format!("{}: {}", tr("Pan"), format_pan_label(value)));
     }
-    crate::widgets::draw_knob(g, c, 12.0, value);
+    if active {
+        g.circle_stroke(
+            c,
+            15.5,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x4a, 0xb0, 0xff, 110)),
+        );
+    }
+    crate::widgets::draw_knob(g, c, 11.5, value);
     out
 }
 
@@ -374,8 +542,8 @@ pub(crate) fn meter_colour(db: f32) -> Color32 {
     }
 }
 
-/// Fader (scale + slot + cap) and stereo meter with peak-hold lines, laid out like Logic's
-/// channel strip: fader scale on the left, the cap, the meter scale numbers, then L/R bars.
+/// Fader (scale + slot + cap) and stereo meter with peak-hold lines and clip LEDs, laid out like
+/// Logic's channel strip: fader scale on the left, the cap, the meter scale numbers, then L/R bars.
 /// Returns the new fader value in dB when it was dragged or double-clicked.
 #[allow(clippy::too_many_arguments)]
 fn fader_and_meter(
@@ -387,6 +555,7 @@ fn fader_and_meter(
     editable: bool,
     peaks: (f32, f32),
     inactive: bool,
+    accent: Color32,
 ) -> Moved {
     let top = area.top() + 8.0;
     let bottom = area.bottom() - 6.0;
@@ -394,8 +563,9 @@ fn fader_and_meter(
     let y_of = |f: f32| bottom - f * h;
     let w = area.width();
     let scale_col = Color32::from_gray(0x8e);
+    let minor_col = Color32::from_gray(0x48);
     // Scale numbers were too small to read at 6.5 pt; 8 pt keeps them legible on every strip.
-    let tiny = FontId::proportional(8.0);
+    let tiny = FontId::monospace(7.5);
 
     // Columns, proportional to the strip width (Logic: fader left of centre, meter right).
     let fader_x = area.left() + (w * 0.30).max(22.0);
@@ -404,22 +574,38 @@ fn fader_and_meter(
     let bar_w = if w >= 80.0 { 6.0 } else { 5.0 };
     let meter_left = (area.left() + w * 0.66).min(area.right() - 2.0 * bar_w - 6.0);
 
-    // Fader scale: tick marks with small numbers, left of the slot.
-    for mark in SCALE {
+    // Fader scale: calibrated tick marks on both sides of the slot, with 0 dB unity highlight.
+    for (idx, &mark) in SCALE.iter().enumerate() {
         let y = y_of(db_to_frac(mark));
-        let tick_len = if mark == 0.0 { 6.0 } else { 4.0 };
-        let tx = fader_x - 13.0;
+        let is_unity = mark == 0.0;
+        let tick_len = if is_unity { 6.5 } else { 3.5 };
+        let tick_col = if is_unity { UNITY_TICK } else { scale_col };
+        let tx = fader_x - 12.5;
         g.line_segment(
             [pos2(tx - tick_len, y), pos2(tx, y)],
-            Stroke::new(1.0, scale_col),
+            Stroke::new(if is_unity { 1.4 } else { 1.0 }, tick_col),
         );
+        // Subtle matching right-side tick flanking the fader cap.
+        let rtx = fader_x + 11.0;
+        g.line_segment(
+            [pos2(rtx, y), pos2(rtx + if is_unity { 4.5 } else { 2.5 }, y)],
+            Stroke::new(if is_unity { 1.2 } else { 0.8 }, if is_unity { UNITY_TICK } else { minor_col }),
+        );
+        // Minor half-step tick between major dB marks.
+        if let Some(&next) = SCALE.get(idx + 1) {
+            let ym = (y + y_of(db_to_frac(next))) * 0.5;
+            g.line_segment(
+                [pos2(tx - 2.0, ym), pos2(tx, ym)],
+                Stroke::new(0.7, minor_col),
+            );
+        }
         if w >= 70.0 {
             g.text(
                 pos2(tx - tick_len - 2.0, y),
                 Align2::RIGHT_CENTER,
                 format!("{}", mark.abs() as i32),
                 tiny.clone(),
-                scale_col,
+                tick_col,
             );
         }
         // Meter scale numbers between the fader and the meter.
@@ -428,19 +614,34 @@ fn fader_and_meter(
             Align2::CENTER_CENTER,
             format!("{}", mark.abs() as i32),
             tiny.clone(),
-            scale_col,
+            tick_col,
         );
     }
 
-    // Fader slot.
-    let slot_r = Rect::from_min_max(pos2(fader_x - 2.0, top), pos2(fader_x + 2.0, bottom));
-    g.rect_filled(slot_r, 2.0, Color32::from_gray(0x14));
-    g.line_segment(
-        [slot_r.right_top(), slot_r.right_bottom()],
-        Stroke::new(1.0, Color32::from_gray(0x50)),
+    // Fader slot: recessed well with subtle accent level fill below the cap.
+    let cap_y = y_of(db_to_frac(db));
+    let slot_r = Rect::from_min_max(pos2(fader_x - 2.2, top), pos2(fader_x + 2.2, bottom));
+    g.rect_filled(slot_r, 2.0, Color32::from_rgb(0x0f, 0x0f, 0x13));
+    if cap_y < bottom - 1.0 {
+        let fill_col = if inactive {
+            Color32::from_gray(0x3a)
+        } else {
+            accent.lerp_to_gamma(Color32::WHITE, 0.15)
+        };
+        let active_slot = Rect::from_min_max(
+            pos2(slot_r.left() + 0.8, cap_y.clamp(top, bottom)),
+            pos2(slot_r.right() - 0.8, bottom - 0.5),
+        );
+        g.rect_filled(active_slot, 1.2, fill_col);
+    }
+    g.rect_stroke(
+        slot_r,
+        2.0,
+        Stroke::new(0.8, Color32::from_gray(0x32)),
+        StrokeKind::Inside,
     );
 
-    // Meter bars with peak-hold lines (hold falls back at 12 dB/s).
+    // Meter bars with peak-hold lines (hold falls back at 12 dB/s) and top clip/peak LEDs.
     let hold_id = id.with("hold");
     let dt = ui.input(|i| i.stable_dt).min(0.1);
     let mut hold: (f32, f32) = ui
@@ -450,24 +651,41 @@ fn fader_and_meter(
     hold.0 = levels.0.max(hold.0 - 12.0 * dt);
     hold.1 = levels.1.max(hold.1 - 12.0 * dt);
     ui.ctx().data_mut(|d| d.insert_temp(hold_id, hold));
-    // One dark housing holds both bars (Logic draws L and R side by side in one well).
+
+    // One dark housing holds both bars + top clip LED caps.
+    let led_h = 4.0;
+    let bar_top = top + led_h + 2.0;
     let housing = Rect::from_min_max(
         pos2(meter_left - 2.0, top - 1.0),
         pos2(meter_left + 2.0 * bar_w + 3.0, bottom + 1.0),
     );
-    g.rect_filled(housing, 2.5, Color32::from_gray(0x10));
+    g.rect_filled(housing, 2.5, Color32::from_rgb(0x0d, 0x0d, 0x11));
     g.rect_stroke(
         housing,
         2.5,
-        Stroke::new(1.0, Color32::from_gray(0x2e)),
+        Stroke::new(1.0, Color32::from_rgb(0x2c, 0x2c, 0x34)),
         StrokeKind::Inside,
     );
+    let bar_h = (bottom - bar_top).max(1.0);
+    let bar_y_of = |f: f32| bottom - f * bar_h;
     for (i, (lvl, hd)) in [(levels.0, hold.0), (levels.1, hold.1)]
         .into_iter()
         .enumerate()
     {
         let x0 = meter_left + i as f32 * (bar_w + 1.0);
-        let bar = Rect::from_min_max(pos2(x0, top), pos2(x0 + bar_w, bottom));
+        // Dedicated peak/clip LED cap at top of each stereo channel.
+        let led_r = Rect::from_min_max(pos2(x0, top + 0.5), pos2(x0 + bar_w, top + led_h));
+        let led_col = clip_led_color(hd, inactive);
+        if !inactive && hd > -6.0 {
+            g.rect_filled(
+                led_r.expand(1.2),
+                1.5,
+                Color32::from_rgba_unmultiplied(led_col.r(), led_col.g(), led_col.b(), 85),
+            );
+        }
+        g.rect_filled(led_r, 1.0, led_col);
+
+        let bar = Rect::from_min_max(pos2(x0, bar_top), pos2(x0 + bar_w, bottom));
         g.rect_filled(bar, 0.5, Color32::from_gray(0x08));
         let f = db_to_frac(lvl);
         if f > 0.0 {
@@ -475,8 +693,10 @@ fn fader_and_meter(
             for (lo, hi) in bands {
                 let (fa, fb) = (db_to_frac(lo), db_to_frac(hi).min(f));
                 if fb > fa {
-                    let seg =
-                        Rect::from_min_max(pos2(bar.left(), y_of(fb)), pos2(bar.right(), y_of(fa)));
+                    let seg = Rect::from_min_max(
+                        pos2(bar.left(), bar_y_of(fb)),
+                        pos2(bar.right(), bar_y_of(fa)),
+                    );
                     let col = if inactive {
                         METER_OFF
                     } else {
@@ -493,7 +713,7 @@ fn fader_and_meter(
             }
             // Thin dark gaps every few pixels make the bar look segmented.
             let mut y = bottom - 2.0;
-            while y > y_of(f) {
+            while y > bar_y_of(f) {
                 g.line_segment(
                     [pos2(bar.left(), y), pos2(bar.right(), y)],
                     Stroke::new(0.8, Color32::from_black_alpha(110)),
@@ -502,7 +722,7 @@ fn fader_and_meter(
             }
         }
         if hd > -60.0 {
-            let y = y_of(db_to_frac(hd));
+            let y = bar_y_of(db_to_frac(hd));
             g.line_segment(
                 [pos2(bar.left(), y), pos2(bar.right(), y)],
                 Stroke::new(
@@ -521,16 +741,17 @@ fn fader_and_meter(
         ui.ctx().request_repaint();
     }
 
-    // Fader cap: light grey block with a dark centre groove and fine ridges.
-    let cap_y = y_of(db_to_frac(db));
+    // Fader cap: metallic block with hover/drag glow, dark centre groove and tactile grip ridges.
     let cap = Rect::from_center_size(pos2(fader_x, cap_y), vec2(16.0, 27.0));
     let mut out = Moved::default();
+    let mut cap_hot = false;
     if editable {
         let hit = Rect::from_min_max(
             pos2(fader_x - 14.0, top - 17.0),
             pos2(fader_x + 14.0, bottom + 17.0),
         );
         let resp = ui.interact(hit, id, Sense::click_and_drag());
+        cap_hot = resp.hovered() || resp.dragged();
         if resp.dragged() {
             let f = db_to_frac(db) - resp.drag_delta().y / h;
             out.value = Some(frac_to_db(f).clamp(-60.0, 6.0));
@@ -543,27 +764,31 @@ fn fader_and_meter(
         out.started |= resp.drag_started();
         out.stopped |= resp.drag_stopped();
     }
-    // Logic's cap: a narrow metal block. Soft shadow, silver body that is a little darker at the
-    // edges, a dark groove across the middle with a bright line under it, and engraved ridges
-    // (a dark line with a light line under it) above and below.
     g.rect_filled(
-        cap.translate(vec2(0.5, 1.5)),
-        2.0,
-        Color32::from_black_alpha(110),
+        cap.translate(vec2(0.5, 1.8)),
+        2.5,
+        Color32::from_black_alpha(125),
     );
-    g.rect_filled(cap, 2.0, Color32::from_gray(0x9c));
+    if cap_hot {
+        g.rect_filled(
+            cap.expand(1.5),
+            3.5,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65),
+        );
+    }
+    g.rect_filled(cap, 2.5, Color32::from_gray(0x9a));
     g.rect_filled(
         Rect::from_min_max(
             pos2(cap.left() + 1.5, cap.top() + 1.0),
             pos2(cap.right() - 1.5, cap.center().y),
         ),
         egui::CornerRadius {
-            nw: 1,
-            ne: 1,
+            nw: 2,
+            ne: 2,
             sw: 0,
             se: 0,
         },
-        Color32::from_gray(0xd4),
+        Color32::from_gray(0xd8),
     );
     g.rect_filled(
         Rect::from_min_max(
@@ -573,15 +798,22 @@ fn fader_and_meter(
         egui::CornerRadius {
             nw: 0,
             ne: 0,
-            sw: 1,
-            se: 1,
+            sw: 2,
+            se: 2,
         },
-        Color32::from_gray(0xb2),
+        Color32::from_gray(0xb0),
     );
     g.rect_stroke(
         cap,
-        2.0,
-        Stroke::new(1.0, Color32::from_gray(0x44)),
+        2.5,
+        Stroke::new(
+            1.0,
+            if cap_hot {
+                accent.lerp_to_gamma(Color32::WHITE, 0.35)
+            } else {
+                Color32::from_gray(0x40)
+            },
+        ),
         StrokeKind::Inside,
     );
     for dy in [-9.0f32, -6.0, -3.0, 4.5, 7.5, 10.5] {
@@ -590,14 +822,14 @@ fn fader_and_meter(
                 pos2(cap.left() + 2.5, cap_y + dy),
                 pos2(cap.right() - 2.5, cap_y + dy),
             ],
-            Stroke::new(0.8, Color32::from_gray(0x80)),
+            Stroke::new(0.8, Color32::from_gray(0x7c)),
         );
         g.line_segment(
             [
                 pos2(cap.left() + 2.5, cap_y + dy + 1.0),
                 pos2(cap.right() - 2.5, cap_y + dy + 1.0),
             ],
-            Stroke::new(0.6, Color32::from_gray(0xe4)),
+            Stroke::new(0.6, Color32::from_gray(0xe6)),
         );
     }
     g.line_segment(
@@ -605,14 +837,21 @@ fn fader_and_meter(
             pos2(cap.left() + 1.0, cap_y),
             pos2(cap.right() - 1.0, cap_y),
         ],
-        Stroke::new(1.8, Color32::from_gray(0x24)),
+        Stroke::new(
+            2.0,
+            if cap_hot {
+                accent
+            } else {
+                Color32::from_gray(0x22)
+            },
+        ),
     );
     g.line_segment(
         [
-            pos2(cap.left() + 1.0, cap_y + 1.4),
-            pos2(cap.right() - 1.0, cap_y + 1.4),
+            pos2(cap.left() + 1.0, cap_y + 1.5),
+            pos2(cap.right() - 1.0, cap_y + 1.5),
         ],
-        Stroke::new(0.8, Color32::from_gray(0xee)),
+        Stroke::new(0.8, Color32::from_gray(0xf0)),
     );
     out
 }
@@ -757,7 +996,36 @@ fn send_slots(
             }
         } else if k == sends.len() && sends.len() < MAX_SENDS {
             let resp = ui.interact(r, uid.with(("empty", k)), Sense::click());
-            slot(g, r, "", SLOT_EMPTY, TEXT);
+            slot(
+                g,
+                r,
+                "",
+                if resp.hovered() {
+                    Color32::from_rgb(0x22, 0x22, 0x29)
+                } else {
+                    SLOT_EMPTY
+                },
+                TEXT,
+            );
+            g.rect_stroke(
+                r,
+                3.0,
+                Stroke::new(
+                    0.8,
+                    if resp.hovered() {
+                        Color32::from_rgb(0x4a, 0x7a, 0xc8)
+                    } else {
+                        Color32::from_rgb(0x28, 0x28, 0x30)
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            if resp.hovered() {
+                let c = r.center();
+                let ps = Stroke::new(1.2, Color32::from_gray(0xa8));
+                g.line_segment([c + vec2(-3.0, 0.0), c + vec2(3.0, 0.0)], ps);
+                g.line_segment([c + vec2(0.0, -3.0), c + vec2(0.0, 3.0)], ps);
+            }
             let mut picked = None;
             egui::Popup::menu(&resp).show(|ui| {
                 ui.set_min_width(110.0);
@@ -835,7 +1103,7 @@ fn send_slot(
             ui.close();
         }
     });
-    // Level knob: drag vertically; the indicator sweeps like a pan knob.
+    // Level knob: drag vertically; miniature LED level arc sweeps around the bezel.
     let kresp = ui.interact(
         Rect::from_center_size(knob_c, vec2(16.0, 16.0)),
         uid.with("level"),
@@ -847,8 +1115,28 @@ fn send_slot(
     if kresp.double_clicked() {
         send.level = 0.0;
     }
-    g.circle_filled(knob_c, 6.5, Color32::from_gray(0x5e));
-    g.circle_stroke(knob_c, 6.5, Stroke::new(1.0, Color32::from_gray(0x26)));
+    g.circle_filled(knob_c, 6.5, Color32::from_rgb(0x46, 0x48, 0x52));
+    g.circle_stroke(knob_c, 6.5, Stroke::new(1.0, Color32::from_gray(0x20)));
+    // Active level arc around the knob rim.
+    if send.level > 0.02 {
+        let start = -std::f32::consts::FRAC_PI_2 - 2.3;
+        let end = start + send.level * 4.6;
+        let steps = ((send.level * 12.0).ceil() as usize).max(3);
+        let pts: Vec<egui::Pos2> = (0..=steps)
+            .map(|i| {
+                let a = start + (end - start) * (i as f32 / steps as f32);
+                knob_c + vec2(a.cos(), a.sin()) * 7.4
+            })
+            .collect();
+        let arc_col = if inactive {
+            TEXT_DIM
+        } else if send.pre {
+            READ_GREEN
+        } else {
+            Color32::from_rgb(0x4a, 0xb0, 0xff)
+        };
+        g.add(Shape::line(pts, Stroke::new(1.5, arc_col)));
+    }
     let a = -std::f32::consts::FRAC_PI_2 - 2.3 + send.level * 4.6;
     g.line_segment(
         [
@@ -932,14 +1220,75 @@ fn insert_slot(
     let missing =
         have.is_some_and(|fx| fx.hosted != 0 && crate::hosted_plugins::missing(fx.hosted));
     let ink = if off { TEXT_DIM } else { Color32::WHITE };
+    let interactive = !(k > count || (have.is_none() && count >= prowave_engine::MAX_INSERTS));
+    let resp = interactive.then(|| ui.interact(r, uid, Sense::click()));
+    let hovered = resp.as_ref().is_some_and(|res| res.hovered());
     match have {
-        Some(fx) => slot(g, r, fx.name(), insert_fill(off, missing), ink),
-        None => slot(g, r, "", SLOT_EMPTY, TEXT),
+        Some(fx) => {
+            let fill = insert_fill(off, missing);
+            let shown_fill = if hovered {
+                fill.lerp_to_gamma(Color32::WHITE, 0.1)
+            } else {
+                fill
+            };
+            g.rect_filled(r, 3.0, shown_fill);
+            // Subtle top highlight bevel on active insert slots.
+            if !off {
+                g.line_segment(
+                    [pos2(r.left() + 3.0, r.top() + 0.8), pos2(r.right() - 3.0, r.top() + 0.8)],
+                    Stroke::new(0.8, shown_fill.lerp_to_gamma(Color32::WHITE, 0.3)),
+                );
+            }
+            // Power/bypass LED indicator dot on the left edge.
+            let led_c = pos2(r.left() + 6.0, r.center().y);
+            if off {
+                g.circle_stroke(led_c, 2.2, Stroke::new(1.0, TEXT_DIM));
+            } else if missing {
+                g.circle_filled(led_c, 2.3, Color32::from_rgb(0xff, 0xd1, 0x66));
+            } else {
+                g.circle_filled(led_c, 2.3, Color32::from_rgb(0x8c, 0xe8, 0xff));
+            }
+            let text_r = Rect::from_min_max(pos2(r.left() + 10.0, r.top()), r.max);
+            let font = FontId::proportional(10.0);
+            let shown = elide(g, fx.name(), &font, (text_r.width() - 4.0).max(8.0));
+            g.text(text_r.center(), Align2::CENTER_CENTER, shown, font, ink);
+        }
+        None => {
+            slot(
+                g,
+                r,
+                "",
+                if hovered {
+                    Color32::from_rgb(0x22, 0x22, 0x29)
+                } else {
+                    SLOT_EMPTY
+                },
+                TEXT,
+            );
+            g.rect_stroke(
+                r,
+                3.0,
+                Stroke::new(
+                    0.8,
+                    if hovered {
+                        Color32::from_rgb(0x4a, 0x7a, 0xc8)
+                    } else {
+                        Color32::from_rgb(0x28, 0x28, 0x30)
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            if hovered {
+                let c = r.center();
+                let ps = Stroke::new(1.2, Color32::from_gray(0xa8));
+                g.line_segment([c + vec2(-3.0, 0.0), c + vec2(3.0, 0.0)], ps);
+                g.line_segment([c + vec2(0.0, -3.0), c + vec2(0.0, 3.0)], ps);
+            }
+        }
     }
-    if k > count || (have.is_none() && count >= prowave_engine::MAX_INSERTS) {
+    let Some(resp) = resp else {
         return;
-    }
-    let resp = ui.interact(r, uid, Sense::click());
+    };
     if let (true, Some(fx)) = (missing, have) {
         resp.clone().on_hover_text(missing_note(fx.hosted));
     }
@@ -1217,6 +1566,26 @@ pub fn channel_strip(
         ),
         StripKey::Master => (tr("Master").to_string(), MASTER_PINK, vec![], None, None),
     };
+    // Color-coded top accent bar + subtle header tint (macOS/KDE channel strip chrome).
+    if name_style == NameStyle::Coloured {
+        let cap_bar = Rect::from_min_size(strip.min, vec2(strip.width(), 3.0));
+        g.rect_filled(
+            cap_bar,
+            egui::CornerRadius {
+                nw: 2,
+                ne: 2,
+                sw: 0,
+                se: 0,
+            },
+            color,
+        );
+        g.rect_stroke(
+            strip,
+            2.0,
+            Stroke::new(0.8, Color32::from_rgb(0x2d, 0x2d, 0x35)),
+            StrokeKind::Inside,
+        );
+    }
     let beat = p.position_beats;
     let eq_params = match key {
         StripKey::Track(i) => p.tracks[i]
@@ -1485,25 +1854,58 @@ pub fn channel_strip(
     let half = (inner_w - 4.0) / 2.0;
     let vol_r = Rect::from_min_size(pos2(sx, r.db), vec2(half, 14.0));
     let pk_r = Rect::from_min_size(pos2(sx + half + 4.0, r.db), vec2(half, 14.0));
-    slot(
-        g,
+    let mono = FontId::monospace(9.0);
+    g.rect_filled(vol_r, 3.0, Color32::from_rgb(0x16, 0x16, 0x1a));
+    g.rect_stroke(
         vol_r,
-        &format!("{vol_db:.1}"),
-        Color32::from_gray(0x24),
+        3.0,
+        Stroke::new(0.8, Color32::from_rgb(0x2c, 0x2c, 0x34)),
+        StrokeKind::Inside,
+    );
+    g.text(
+        vol_r.center(),
+        Align2::CENTER_CENTER,
+        format!("{vol_db:.1}"),
+        mono.clone(),
         TEXT,
     );
     let hold_db = lin_to_db(*hold);
     let pk_text = if *hold <= 1e-5 {
-        String::new()
+        "—".to_string()
     } else {
         format!("{hold_db:.1}")
     };
-    let pk_col = if hold_db > 0.0 {
+    let clipped = hold_db > 0.0;
+    let pk_col = if clipped {
         Color32::from_rgb(0xff, 0x5a, 0x4a)
+    } else if *hold <= 1e-5 {
+        TEXT_DIM
     } else {
         READ_GREEN
     };
-    slot(g, pk_r, &pk_text, Color32::from_gray(0x24), pk_col);
+    g.rect_filled(
+        pk_r,
+        3.0,
+        if clipped {
+            Color32::from_rgb(0x3a, 0x16, 0x16)
+        } else {
+            Color32::from_rgb(0x16, 0x16, 0x1a)
+        },
+    );
+    g.rect_stroke(
+        pk_r,
+        3.0,
+        Stroke::new(
+            0.8,
+            if clipped {
+                Color32::from_rgb(0xe8, 0x3a, 0x2c)
+            } else {
+                Color32::from_rgb(0x2c, 0x2c, 0x34)
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    g.text(pk_r.center(), Align2::CENTER_CENTER, pk_text, mono, pk_col);
     if ui
         .interact(pk_r, id(ns, (key, "peak")), Sense::click())
         .clicked()
@@ -1524,6 +1926,11 @@ pub fn channel_strip(
         StripKey::StereoOut => true,
         StripKey::Master => false,
     };
+    let fader_accent = if send_bus.is_some() {
+        Color32::from_rgb(0xf5, 0x9e, 0x0b)
+    } else {
+        color
+    };
     let moved = fader_and_meter(
         ui,
         g,
@@ -1533,6 +1940,7 @@ pub fn channel_strip(
         fader_free,
         peaks,
         inactive,
+        fader_accent,
     );
     if let Some(db) = moved.value {
         match key {
@@ -1558,22 +1966,42 @@ pub fn channel_strip(
         }
     }
 
-    // M / S
+    // M / S / R tactile pill buttons with active glow.
     let by = strip.bottom() - 22.0 - name_h;
-    let bw = (inner_w - 6.0) / 2.0;
-    let m_r = Rect::from_min_size(pos2(sx, by), vec2(bw, 16.0));
-    let s_r = Rect::from_min_size(pos2(sx + bw + 6.0, by), vec2(bw, 16.0));
     match key {
         StripKey::Track(i) => {
             let t = &mut p.tracks[i];
-            if small_button(ui, g, m_r, id(ns, (key, "m")), "M", t.mute, MUTE_ON) {
-                t.mute = !t.mute;
-            }
-            if small_button(ui, g, s_r, id(ns, (key, "s")), "S", t.solo, SOLO_ON) {
-                t.solo = !t.solo;
+            if strip_recordable(t.kind) {
+                let gap = 3.0;
+                let bw = (inner_w - 2.0 * gap) / 3.0;
+                let m_r = Rect::from_min_size(pos2(sx, by), vec2(bw, 16.0));
+                let s_r = Rect::from_min_size(pos2(sx + bw + gap, by), vec2(bw, 16.0));
+                let r_r = Rect::from_min_size(pos2(sx + 2.0 * (bw + gap), by), vec2(bw, 16.0));
+                if small_button(ui, g, m_r, id(ns, (key, "m")), "M", t.mute, MUTE_ON) {
+                    t.mute = !t.mute;
+                }
+                if small_button(ui, g, s_r, id(ns, (key, "s")), "S", t.solo, SOLO_ON) {
+                    t.solo = !t.solo;
+                }
+                if small_button(ui, g, r_r, id(ns, (key, "r")), "R", t.rec, REC_ON) {
+                    t.rec = !t.rec;
+                }
+            } else {
+                let bw = (inner_w - 6.0) / 2.0;
+                let m_r = Rect::from_min_size(pos2(sx, by), vec2(bw, 16.0));
+                let s_r = Rect::from_min_size(pos2(sx + bw + 6.0, by), vec2(bw, 16.0));
+                if small_button(ui, g, m_r, id(ns, (key, "m")), "M", t.mute, MUTE_ON) {
+                    t.mute = !t.mute;
+                }
+                if small_button(ui, g, s_r, id(ns, (key, "s")), "S", t.solo, SOLO_ON) {
+                    t.solo = !t.solo;
+                }
             }
         }
         _ => {
+            let bw = (inner_w - 6.0) / 2.0;
+            let m_r = Rect::from_min_size(pos2(sx, by), vec2(bw, 16.0));
+            let s_r = Rect::from_min_size(pos2(sx + bw + 6.0, by), vec2(bw, 16.0));
             slot(g, m_r, "M", SLOT_GRAY, TEXT_DIM);
             if key == StripKey::StereoOut {
                 slot(g, s_r, tr("Bnc"), SLOT_GRAY, TEXT_DIM);
@@ -1581,15 +2009,22 @@ pub fn channel_strip(
         }
     }
 
-    // Name.
+    // Name footer with vector track-kind glyph.
     let name_r = Rect::from_min_max(pos2(strip.left(), strip.bottom() - name_h), strip.max);
     let font = FontId::proportional(10.5);
-    let shown = elide(g, &name, &font, name_r.width() - 6.0);
     match name_style {
         NameStyle::Coloured => {
             g.rect_filled(name_r, 2.0, color);
+            g.line_segment(
+                [pos2(name_r.left() + 2.0, name_r.top() + 0.8), pos2(name_r.right() - 2.0, name_r.top() + 0.8)],
+                Stroke::new(0.8, color.lerp_to_gamma(Color32::WHITE, 0.32)),
+            );
+            let icon_c = pos2(name_r.left() + 10.0, name_r.center().y);
+            draw_strip_kind_icon(g, icon_c, kind, key, Color32::from_white_alpha(230));
+            let text_r = Rect::from_min_max(pos2(name_r.left() + 18.0, name_r.top()), name_r.max);
+            let shown = elide(g, &name, &font, (text_r.width() - 4.0).max(8.0));
             g.text(
-                name_r.center(),
+                text_r.center(),
                 Align2::CENTER_CENTER,
                 shown,
                 font,
@@ -1597,6 +2032,7 @@ pub fn channel_strip(
             );
         }
         NameStyle::Plain => {
+            let shown = elide(g, &name, &font, name_r.width() - 6.0);
             g.text(name_r.center(), Align2::CENTER_CENTER, shown, font, TEXT);
         }
     }
@@ -2004,10 +2440,10 @@ fn toolbar(ui: &Ui, p: &mut Project, s: &mut UiState, bar: Rect) {
     let filter_widths: Vec<f32> = FILTERS
         .iter()
         .map(|label| {
-            g.layout_no_wrap(tr(label).into(), FontId::proportional(12.5), TEXT)
+            g.layout_no_wrap(tr(label).into(), FontId::proportional(11.5), TEXT)
                 .size()
                 .x
-                + 16.0
+                + 22.0
         })
         .collect();
     let filters_w = filter_widths.iter().map(|w| w + 3.0).sum::<f32>();
@@ -2019,12 +2455,44 @@ fn toolbar(ui: &Ui, p: &mut Project, s: &mut UiState, bar: Rect) {
             let r = Rect::from_min_size(pos2(rx - w, cy - 10.0), vec2(w, 20.0));
             let resp = ui.interact(r, id(NS, ("filter", i)), Sense::click());
             let on = v.filters[i];
-            g.rect_filled(r, 4.0, if on { BLUE } else { Color32::from_gray(0x50) });
+            let dot_col = FILTER_COLORS[i];
+            let bg = if on {
+                Color32::from_rgb(0x2c, 0x35, 0x48)
+            } else if resp.hovered() {
+                Color32::from_rgb(0x36, 0x36, 0x3e)
+            } else {
+                Color32::from_rgb(0x28, 0x28, 0x2f)
+            };
+            g.rect_filled(r, 9.0, bg);
+            g.rect_stroke(
+                r,
+                9.0,
+                Stroke::new(
+                    1.0,
+                    if on {
+                        dot_col.lerp_to_gamma(Color32::WHITE, 0.1)
+                    } else {
+                        Color32::from_rgb(0x3a, 0x3a, 0x44)
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            let dot_c = pos2(r.left() + 8.0, r.center().y);
+            if on {
+                g.circle_filled(
+                    dot_c,
+                    4.0,
+                    Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 70),
+                );
+                g.circle_filled(dot_c, 2.6, dot_col);
+            } else {
+                g.circle_stroke(dot_c, 2.4, Stroke::new(1.0, TEXT_DIM));
+            }
             g.text(
-                r.center(),
-                Align2::CENTER_CENTER,
+                pos2(r.left() + 14.5, r.center().y),
+                Align2::LEFT_CENTER,
                 tr(label),
-                FontId::proportional(12.5),
+                FontId::proportional(11.5),
                 if on { Color32::WHITE } else { TEXT_DIM },
             );
             if resp.clicked() {
@@ -2054,31 +2522,49 @@ fn toolbar(ui: &Ui, p: &mut Project, s: &mut UiState, bar: Rect) {
     }
     let left = fit.modes_left;
 
-    // Single | Tracks | All
+    // Single | Tracks | All inside a unified macOS-style segmented control pill with vector glyphs.
+    let seg_frame = Rect::from_min_size(pos2(left - 2.0, cy - 11.0), vec2(MODE_W + 2.0, 22.0));
+    g.rect_filled(seg_frame, 6.0, Color32::from_rgb(0x16, 0x16, 0x1a));
+    g.rect_stroke(
+        seg_frame,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgb(0x32, 0x32, 0x3a)),
+        StrokeKind::Inside,
+    );
     let modes = [
-        (MixerMode::Single, tr("Single")),
-        (MixerMode::Tracks, tr("Tracks")),
-        (MixerMode::All, tr("All")),
+        (MixerMode::Single, tr("Single"), 1usize),
+        (MixerMode::Tracks, tr("Tracks"), 2usize),
+        (MixerMode::All, tr("All"), 3usize),
     ];
     let seg_w = MODE_W / 3.0;
-    for (i, (m, label)) in modes.iter().enumerate() {
+    for (i, (m, label, bars)) in modes.iter().enumerate() {
         let r = Rect::from_min_size(
-            pos2(left + i as f32 * seg_w, cy - 10.0),
-            vec2(seg_w - 2.0, 20.0),
+            pos2(left + i as f32 * seg_w, cy - 9.5),
+            vec2(seg_w - 2.0, 19.0),
         );
         let resp = ui.interact(r, id(NS, ("mode", *label)), Sense::click());
         let on = v.mode == *m;
         if on {
-            g.rect_filled(r, 4.0, BLUE);
+            g.rect_filled(r, 4.5, BLUE);
         } else if resp.hovered() {
-            g.rect_filled(r, 4.0, Color32::from_white_alpha(14));
+            g.rect_filled(r, 4.5, Color32::from_white_alpha(14));
+        }
+        let ink = if on { Color32::WHITE } else { TEXT };
+        // Mini strip-count vector icon on the left of each segment.
+        let gx = r.left() + 6.0;
+        for b in 0..*bars {
+            let bx = gx + b as f32 * 3.0;
+            g.line_segment(
+                [pos2(bx, r.center().y - 3.5), pos2(bx, r.center().y + 3.5)],
+                Stroke::new(1.3, ink),
+            );
         }
         g.text(
-            r.center(),
+            pos2(r.center().x + 4.0, r.center().y),
             Align2::CENTER_CENTER,
             *label,
-            FontId::proportional(12.5),
-            if on { Color32::WHITE } else { TEXT },
+            FontId::proportional(11.5),
+            ink,
         );
         if resp.clicked() {
             v.mode = *m;
@@ -2672,5 +3158,56 @@ mod tests {
         );
         assert_eq!(insert_fill(true, true), PLUGIN_OFF, "bypass wins");
         assert_eq!(insert_fill(true, false), PLUGIN_OFF);
+    }
+
+    #[test]
+    fn pan_label_formats_center_left_and_right() {
+        assert_eq!(format_pan_label(0.0), "C");
+        assert_eq!(format_pan_label(0.01), "C");
+        assert_eq!(format_pan_label(-0.5), "L 32");
+        assert_eq!(format_pan_label(-1.0), "L 64");
+        assert_eq!(format_pan_label(0.5), "R 32");
+        assert_eq!(format_pan_label(1.0), "R 64");
+    }
+
+    #[test]
+    fn clip_led_reflects_headroom_and_inactive_state() {
+        let clip = clip_led_color(1.5, false);
+        let warn = clip_led_color(-3.0, false);
+        let ok = clip_led_color(-18.0, false);
+        let idle = clip_led_color(-72.0, false);
+        let muted = clip_led_color(2.0, true);
+        assert!(clip.r() > 220 && clip.g() < 80, "clipping LED is red");
+        assert!(warn.r() > 200 && warn.g() > 180, "hot LED is amber");
+        assert!(ok.g() > 160 && ok.r() < 80, "signal LED is green");
+        assert_ne!(idle, ok);
+        assert_eq!(muted, Color32::from_gray(0x28), "muted strip dims LED");
+    }
+
+    #[test]
+    fn record_arm_pill_only_appears_on_recordable_tracks_and_toggles() {
+        assert!(strip_recordable(TrackKind::Audio));
+        assert!(strip_recordable(TrackKind::Instrument));
+        assert!(strip_recordable(TrackKind::Drummer));
+        assert!(strip_recordable(TrackKind::ExternalMidi));
+        assert!(!strip_recordable(TrackKind::Aux));
+        assert!(!strip_recordable(TrackKind::Vca));
+        assert!(!strip_recordable(TrackKind::Bus));
+
+        // Clicking the R pill on strip 0 arms recording on track 0.
+        let mut h = crate::ui_test::Harness::new(1400.0, 700.0);
+        let mut s = UiState::new();
+        let mut p = mixer_project();
+        assert!(!p.tracks[0].rec);
+        run(&mut h, &mut p, &mut s, 2);
+        let strip_left = LABEL_W + 4.0;
+        let sx = strip_left + 4.0;
+        let inner_w = 80.0 - 8.0;
+        let gap = 3.0;
+        let bw = (inner_w - 2.0 * gap) / 3.0;
+        let by = (700.0 - 2.0) - 22.0 - 22.0;
+        let r_center = pos2(sx + 2.0 * (bw + gap) + bw * 0.5, by + 8.0);
+        h.click(r_center, |ui| show(ui, &mut p, &mut s, &Meters::default()));
+        assert!(p.tracks[0].rec, "clicking R pill arms the track");
     }
 }

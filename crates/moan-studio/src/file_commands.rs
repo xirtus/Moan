@@ -19,6 +19,8 @@ pub enum FileCmd {
     SaveAs,
     /// Writes the project to another file, which does not become the current one.
     SaveCopy,
+    /// Writes the project as a reusable template file without changing the current file.
+    SaveTemplate,
     /// Reloads the project from its file, after asking.
     Revert,
     /// Opens `UiState::recent_pick` (File > Open Recent).
@@ -41,6 +43,7 @@ impl FileCmd {
             FileCmd::SaveAs => (Modifiers::COMMAND | Modifiers::SHIFT, Key::S),
             FileCmd::Close
             | FileCmd::SaveCopy
+            | FileCmd::SaveTemplate
             | FileCmd::Revert
             | FileCmd::OpenRecent
             | FileCmd::NewFrom(_) => return None,
@@ -52,15 +55,61 @@ impl FileCmd {
     pub fn from_menu(label: &str) -> Option<Self> {
         match label {
             "New…" => Some(FileCmd::New),
-            "Close Project" => Some(FileCmd::Close),
+            "Close" | "Close Project" => Some(FileCmd::Close),
             "Open…" => Some(FileCmd::Open),
             "Save" => Some(FileCmd::Save),
             "Save As…" => Some(FileCmd::SaveAs),
             "Save A Copy As…" => Some(FileCmd::SaveCopy),
+            "Save as Template…" => Some(FileCmd::SaveTemplate),
             "Revert to Saved" => Some(FileCmd::Revert),
             _ => None,
         }
     }
+}
+
+/// Display name for the active document: prefers the saved file's stem, falling back to
+/// `project_name` or `"Untitled"`.
+pub fn document_display_name(project_name: &str, path: Option<&Path>) -> String {
+    if let Some(stem) = path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return stem.to_string();
+    }
+    let trimmed = project_name.trim();
+    if trimmed.is_empty() {
+        "Untitled".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Native window title with dirty-state `*` marker, e.g. `"Moan Studio — Night Drive*"`.
+pub fn document_title(project_name: &str, path: Option<&Path>, dirty: bool) -> String {
+    let name = document_display_name(project_name, path);
+    if dirty {
+        format!("Moan Studio — {name}*")
+    } else {
+        format!("Moan Studio — {name}")
+    }
+}
+
+/// Compact document badge for the toolbar pill, e.g. `"Night Drive*"` or `"Untitled"`.
+pub fn document_badge(project_name: &str, path: Option<&Path>, dirty: bool) -> String {
+    let name = document_display_name(project_name, path);
+    if dirty {
+        format!("{name}*")
+    } else {
+        name
+    }
+}
+
+/// Parent folder of the current project file, used as the starting directory for native
+/// Open / Save As dialogs when available.
+pub fn default_save_dir(path: Option<&Path>) -> Option<&Path> {
+    path.and_then(|p| p.parent())
+        .filter(|dir| !dir.as_os_str().is_empty())
 }
 
 /// The file command whose key command was pressed this frame, if any (consumes the keys).
@@ -130,6 +179,24 @@ enum Answer {
 }
 
 impl App {
+    /// Whether the project has unsaved edits relative to the last open or save.
+    pub fn is_dirty(&self) -> bool {
+        content(&self.project) != self.saved
+    }
+
+    /// Syncs dirty state, current file path and native window title (`Moan Studio — <name>*`).
+    pub fn sync_document_state(&mut self, ctx: &egui::Context) {
+        let dirty = self.is_dirty();
+        self.ui.dirty = dirty;
+        self.ui.has_path = self.path.is_some();
+        self.ui.current_path = self.path.clone();
+        let title = document_title(&self.project.name, self.path.as_deref(), dirty);
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
     /// Runs a File menu command. New / Open / Open Recent first ask what to do with unsaved
     /// changes, and Revert asks before throwing them away.
     pub fn run_file_cmd(&mut self, cmd: FileCmd, ctx: &egui::Context) {
@@ -143,7 +210,7 @@ impl App {
         );
         if cmd == FileCmd::Revert {
             self.request_revert();
-        } else if discards && content(&self.project) != self.saved {
+        } else if discards && self.is_dirty() {
             self.ui.ask_save = Some(cmd);
         } else {
             self.do_file_cmd(cmd, ctx);
@@ -156,7 +223,11 @@ impl App {
             FileCmd::New | FileCmd::Close => self.replace(Project::empty(), None),
             FileCmd::NewFrom(t) => self.replace(t.project(), None),
             FileCmd::Open => {
-                if let Some(path) = open_dialog().set_title(tr("Open Project")).pick_file() {
+                let mut dlg = open_dialog().set_title(tr("Open Project"));
+                if let Some(dir) = default_save_dir(self.path.as_deref()) {
+                    dlg = dlg.set_directory(dir);
+                }
+                if let Some(path) = dlg.pick_file() {
                     self.open(&path, ctx);
                 }
             }
@@ -168,6 +239,9 @@ impl App {
             }
             FileCmd::SaveCopy => {
                 self.save_copy();
+            }
+            FileCmd::SaveTemplate => {
+                self.save_template();
             }
             FileCmd::OpenRecent => {
                 if let Some(path) = self.ui.recent_pick.take() {
@@ -187,7 +261,7 @@ impl App {
         let mut answer = None;
         let modal = egui::Modal::new(egui::Id::unique(("file", "save_prompt"))).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Pro Wave");
+            ui.heading("Moan Studio");
             ui.add_space(6.0);
             ui.label(trf(
                 "Do you want to save the changes made to the project \"{}\"?",
@@ -200,7 +274,11 @@ impl App {
                     answer = Some(Answer::DontSave);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(tr("Save")).clicked() {
+                    let save_btn = egui::Button::new(
+                        egui::RichText::new(tr("Save")).color(egui::Color32::WHITE),
+                    )
+                    .fill(crate::theme::ACCENT_BLUE);
+                    if ui.add(save_btn).clicked() {
                         answer = Some(Answer::Save);
                     }
                     if ui.button(tr("Cancel")).clicked() {
@@ -237,7 +315,7 @@ impl App {
         let mut answer = None;
         let modal = egui::Modal::new(egui::Id::unique(("file", "revert_prompt"))).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Pro Wave");
+            ui.heading("Moan Studio");
             ui.add_space(6.0);
             ui.label(trf(
                 "Do you want to revert the project \"{}\" to the last saved version?",
@@ -335,11 +413,11 @@ impl App {
 
     fn save_as(&mut self) -> bool {
         let name = format!("{}.{}", self.project.name, prowave_project::EXTENSION);
-        match dialog()
-            .set_title(tr("Save As"))
-            .set_file_name(name)
-            .save_file()
-        {
+        let mut dlg = dialog().set_title(tr("Save As")).set_file_name(name);
+        if let Some(dir) = default_save_dir(self.path.as_deref()) {
+            dlg = dlg.set_directory(dir);
+        }
+        match dlg.save_file() {
             Some(path) => self.save_to(&path),
             None => false,
         }
@@ -348,11 +426,32 @@ impl App {
     /// Save A Copy As…: writes the project elsewhere and keeps working in the current file.
     fn save_copy(&mut self) -> bool {
         let name = format!("{} copy.{}", self.project.name, prowave_project::EXTENSION);
-        match dialog()
+        let mut dlg = dialog()
             .set_title(tr("Save A Copy As"))
-            .set_file_name(name)
-            .save_file()
-        {
+            .set_file_name(name);
+        if let Some(dir) = default_save_dir(self.path.as_deref()) {
+            dlg = dlg.set_directory(dir);
+        }
+        match dlg.save_file() {
+            Some(path) => self.save_copy_to(&path),
+            None => false,
+        }
+    }
+
+    /// Save as Template…: writes a reusable `.prowave` template without changing the current file.
+    fn save_template(&mut self) -> bool {
+        let name = format!(
+            "{} Template.{}",
+            self.project.name,
+            prowave_project::EXTENSION
+        );
+        let mut dlg = dialog()
+            .set_title(tr("Save as Template…"))
+            .set_file_name(name);
+        if let Some(dir) = default_save_dir(self.path.as_deref()) {
+            dlg = dlg.set_directory(dir);
+        }
+        match dlg.save_file() {
             Some(path) => self.save_copy_to(&path),
             None => false,
         }
@@ -380,9 +479,14 @@ impl App {
                     self.project.name = stem.to_string();
                 }
                 self.ui.recent.add(&path);
+                let saved_display = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| path.display().to_string());
                 self.path = Some(path);
                 self.saved = content(&self.project);
-                self.ui.status = None;
+                self.ui.status = Some(trf("saved {}", &[&saved_display]));
                 true
             }
             Err(e) => {
@@ -463,6 +567,7 @@ mod tests {
             bounce: None,
             region_bounce: None,
             path: None,
+            last_title: "Moan Studio".into(),
             native_menu: None,
             bench: None,
             shots: None,
@@ -702,5 +807,65 @@ mod tests {
         a.open(&dir.path().join("Waltz.prowave"), &ctx);
         assert_eq!(a.project.sig, (6, 8));
         assert_eq!(a.project.bar_len(0), 3.0);
+    }
+
+    #[test]
+    fn document_title_and_badge_track_dirty_state_and_file_path() {
+        assert_eq!(document_title("", None, false), "Moan Studio — Untitled");
+        assert_eq!(document_title("Untitled", None, true), "Moan Studio — Untitled*");
+        let path = Path::new("/Users/me/Music/Midnight.prowave");
+        assert_eq!(
+            document_title("Other", Some(path), false),
+            "Moan Studio — Midnight"
+        );
+        assert_eq!(
+            document_title("Other", Some(path), true),
+            "Moan Studio — Midnight*"
+        );
+        assert_eq!(document_badge("Untitled", None, false), "Untitled");
+        assert_eq!(document_badge("Untitled", None, true), "Untitled*");
+        assert_eq!(document_badge("Other", Some(path), true), "Midnight*");
+        assert_eq!(default_save_dir(Some(path)), Some(Path::new("/Users/me/Music")));
+        assert_eq!(default_save_dir(None), None);
+    }
+
+    #[test]
+    fn sync_document_state_tracks_dirty_flag_path_and_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut a = app();
+        a.sync_document_state(&ctx);
+        assert!(!a.ui.dirty);
+        assert!(!a.ui.has_path);
+        assert!(a.ui.current_path.is_none());
+
+        a.project.tempo += 2.0;
+        a.sync_document_state(&ctx);
+        assert!(a.ui.dirty);
+        assert!(a.last_title.ends_with('*'));
+
+        assert!(a.save_to(&dir.path().join("Neon")));
+        a.sync_document_state(&ctx);
+        assert!(!a.ui.dirty);
+        assert!(a.ui.has_path);
+        assert_eq!(
+            a.ui.current_path.as_deref(),
+            Some(dir.path().join("Neon.prowave").as_path())
+        );
+        assert_eq!(a.last_title, "Moan Studio — Neon");
+        assert!(
+            a.ui.status.as_deref().is_some_and(|s| s.contains("Neon.prowave")),
+            "saving sets clean status confirmation"
+        );
+    }
+
+    #[test]
+    fn close_and_save_as_template_map_to_file_commands() {
+        assert_eq!(FileCmd::from_menu("Close"), Some(FileCmd::Close));
+        assert_eq!(
+            FileCmd::from_menu("Save as Template…"),
+            Some(FileCmd::SaveTemplate)
+        );
+        assert!(FileCmd::SaveTemplate.shortcut().is_none());
     }
 }

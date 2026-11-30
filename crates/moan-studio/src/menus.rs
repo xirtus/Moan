@@ -1221,16 +1221,30 @@ pub fn has_status(p: &Project, s: &crate::UiState) -> bool {
     s.status.is_some() || p.tracks.len() > prowave_engine::MAX_TRACKS
 }
 
-/// The last error or warning, after the menus (or on its own line on macOS, where the menus
-/// are in the system menu bar).
-pub fn status_line(ui: &mut egui::Ui, p: &Project, s: &crate::UiState) {
+/// The last error, confirmation or warning, after the menus (or on its own line on macOS, where
+/// the menus are in the system menu bar).
+pub fn status_line(ui: &mut egui::Ui, p: &Project, s: &mut crate::UiState) {
     let warn = if s.light_menus {
         Color32::from_rgb(0xb0, 0x5a, 0x00)
     } else {
         Color32::from_rgb(0xff, 0xb0, 0x40)
     };
+    let ok = if s.light_menus {
+        Color32::from_rgb(0x16, 0x7c, 0x3c)
+    } else {
+        Color32::from_rgb(0x4e, 0xd4, 0x66)
+    };
+    let mut clear_status = false;
     if let Some(msg) = &s.status {
-        ui.colored_label(warn, msg);
+        let is_ok = msg.starts_with("saved ") || msg.starts_with("imported ") || msg.starts_with("exported ");
+        let col = if is_ok { ok } else { warn };
+        ui.colored_label(col, msg);
+        if ui.small_button("×").clicked() {
+            clear_status = true;
+        }
+    }
+    if clear_status {
+        s.status = None;
     }
     // The engine plays only its first MAX_TRACKS tracks; say so instead of failing silently.
     let max = prowave_engine::MAX_TRACKS;
@@ -1385,7 +1399,7 @@ mod tests {
             );
         }
         // And unimplemented ones are greyed, like the ones from the GitHub report.
-        for label in ["Close", "Export", "Stem Splitter…"] {
+        for label in ["Page Setup…", "Export", "Stem Splitter…"] {
             assert!(!enabled(label, &p, &s), "{label}");
         }
     }

@@ -516,9 +516,25 @@ fn draw_hardware_faceplate(
         Color32::from_rgb(0x98, 0xa4, 0xb8)
     };
 
+    let use_gpu = crate::symp_gpu::is_available();
+    let time_sec = ctx.input(|i| i.time) as f32;
+    if use_gpu {
+        // Keep the GPU phosphor OLED/CRT scope animated smoothly while the SYMP rack is open.
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    let bg_fill = if use_gpu { Color32::TRANSPARENT } else { bg_col };
+    let border_stroke = if use_gpu {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.2, border_glow)
+    };
+
+    let bg_idx = ui.painter().add(Shape::Noop);
+
     let frame = egui::Frame::new()
-        .fill(bg_col)
-        .stroke(Stroke::new(1.2, border_glow))
+        .fill(bg_fill)
+        .stroke(border_stroke)
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(if theme.wood_cheeks { 18 } else { 12 }, 10));
 
@@ -656,7 +672,7 @@ fn draw_hardware_faceplate(
         ui.add_space(6.0);
 
         // ── Hero OLED Telemetry Display Bay ──
-        draw_hero_display(ui, theme, accent, accent2, &state.param_values);
+        draw_hero_display(ui, theme, accent, accent2, &state.param_values, time_sec);
 
         ui.add_space(8.0);
 
@@ -706,8 +722,13 @@ fn draw_hardware_faceplate(
         }
     });
 
-    // Paint walnut/spruce wood end-cheeks over the left & right borders when enabled.
-    if theme.wood_cheeks {
+    // Paint GPU-accelerated Liquid Glass + Photoreal Hardware Chassis behind the controls,
+    // or fall back to 2D wood end-cheeks when running headless / without wgpu.
+    if use_gpu {
+        let r = resp.response.rect;
+        ui.painter()
+            .set(bg_idx, crate::symp_gpu::chassis_shape(r, theme, time_sec));
+    } else if theme.wood_cheeks {
         let r = resp.response.rect;
         let g = ui.painter();
         let wood_dark = Color32::from_rgb(0x4a, 0x2b, 0x16);
@@ -733,10 +754,23 @@ fn draw_hero_display(
     accent: Color32,
     accent2: Color32,
     params: &[f32],
+    time_sec: f32,
 ) {
     let w = ui.available_width().max(260.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 64.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 68.0), Sense::hover());
     let g = ui.painter();
+
+    if crate::symp_gpu::is_available() {
+        crate::symp_gpu::paint_hero_scope(ui, rect, theme, time_sec, params);
+        g.text(
+            rect.right_top() + vec2(-8.0, 6.0),
+            Align2::RIGHT_TOP,
+            format!("{:?} · GPU", theme.hero_display),
+            FontId::proportional(9.0),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 200),
+        );
+        return;
+    }
 
     // Recessed dark OLED glass screen
     g.rect(

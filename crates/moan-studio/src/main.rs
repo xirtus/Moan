@@ -78,6 +78,7 @@ mod stack_dialog;
 mod start_screen;
 mod step_editor;
 mod sync_menu;
+mod symp_gpu;
 mod symp_ui;
 mod sysex;
 mod takes;
@@ -2043,6 +2044,7 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
+            symp_gpu::init(cc.wgpu_render_state.as_ref());
             // Cmd/Ctrl + = / - / 0 resize the interface through `ui_scale` instead, which
             // also keeps the fit for small windows.
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);

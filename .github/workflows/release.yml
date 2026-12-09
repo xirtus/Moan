@@ -26,29 +26,35 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon (arm64)
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             artifact: moan-studio-macos-arm64
             bin: moan
-            archive: tar.gz
           - label: macOS Intel (x86_64)
-            os: macos-13
+            os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: moan-studio-macos-x86_64
             bin: moan
-            archive: tar.gz
           - label: Linux x86_64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: moan-studio-linux-x86_64
             bin: moan
-            archive: tar.gz
+          - label: Linux ARM64 (aarch64)
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: moan-studio-linux-arm64
+            bin: moan
           - label: Windows x86_64
             os: windows-2022
             target: x86_64-pc-windows-msvc
             artifact: moan-studio-windows-x86_64
             bin: moan.exe
-            archive: zip
+          - label: Windows ARM64 (aarch64)
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            artifact: moan-studio-windows-arm64
+            bin: moan.exe
 
     steps:
       - name: Checkout repository
@@ -123,19 +129,19 @@ jobs:
             dist/*.sha256
 
   build-sexos-bundle:
-    name: Package SexOS #![no_std] SASOS Bundle
+    name: Package SexOS x86_64 #![no_std] SASOS Bundle
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Package SexOS native #![no_std] bundle
+      - name: Package SexOS x86_64 native #![no_std] bundle
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG="${{ github.event.inputs.tag }}"
           fi
-          OUT_DIR="dist/moan-symp-sexos-nostd-${TAG}"
+          OUT_DIR="dist/moan-symp-sexos-x86_64-${TAG}"
           mkdir -p "${OUT_DIR}/crates"
           cp -R crates/moan-core crates/moan-gen crates/moan-modular crates/symp-model crates/symp-dsp "${OUT_DIR}/crates/"
           if [ -d apps/moan ]; then
@@ -143,10 +149,10 @@ jobs:
             cp -R apps/moan "${OUT_DIR}/apps/"
           fi
           cp README.md SYMP_THIRD_PARTY_NOTICES.md "${OUT_DIR}/" 2>/dev/null || true
-          tar -czf "dist/moan-symp-sexos-nostd-${TAG}.tar.gz" -C dist "moan-symp-sexos-nostd-${TAG}"
-          shasum -a 256 "dist/moan-symp-sexos-nostd-${TAG}.tar.gz" > "dist/moan-symp-sexos-nostd-${TAG}.tar.gz.sha256"
+          tar -czf "dist/moan-symp-sexos-x86_64-${TAG}.tar.gz" -C dist "moan-symp-sexos-x86_64-${TAG}"
+          shasum -a 256 "dist/moan-symp-sexos-x86_64-${TAG}.tar.gz" > "dist/moan-symp-sexos-x86_64-${TAG}.tar.gz.sha256"
 
-      - name: Upload SexOS bundle to GitHub Release
+      - name: Upload SexOS x86_64 bundle to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}

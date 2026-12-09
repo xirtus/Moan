@@ -27,10 +27,10 @@ Prebuilt binaries and native OS packages are published on the [**Moan GitHub Rel
 
 | Platform | Architecture | Package / Format | Audio &amp; GPU Backend | Download |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) &amp; Intel (`x86_64`) | `.dmg` Universal App Bundle + `.clap` | CoreAudio · Metal (`wgpu`) | [Download for macOS](https://github.com/xirtus/Moan/releases/latest) |
-| **Linux** | `x86_64` &amp; `aarch64` | `.AppImage` · `.tar.gz` · `.clap` | PipeWire / ALSA / JACK · Vulkan | [Download for Linux](https://github.com/xirtus/Moan/releases/latest) |
-| **Windows** | `x86_64` (`win64`) | `.msi` Installer · Portable `.zip` · `.clap` | WASAPI Exclusive/Shared · DX12/Vulkan | [Download for Windows](https://github.com/xirtus/Moan/releases/latest) |
-| **SexOS** | `x86_64` &amp; `aarch64` SASOS | Native `.pdx` Bundle (`sex-pdx` / `sexbell`) | Native `#![no_std]` Kernel Audio · `UiIR` | [Download for SexOS](https://github.com/xirtus/Moan/releases/latest) |
+| **macOS** | Apple Silicon (`arm64`) &amp; Intel (`x86_64`) | `moan-studio-macos-arm64.tar.gz` · `x86_64.tar.gz` | CoreAudio · Metal (`wgpu`) | [Download for macOS](https://github.com/xirtus/Moan/releases/latest) |
+| **Linux** | `x86_64` &amp; `ARM64` (`aarch64`) | `moan-studio-linux-x86_64.tar.gz` · `arm64.tar.gz` | PipeWire / ALSA / JACK · Vulkan | [Download for Linux](https://github.com/xirtus/Moan/releases/latest) |
+| **Windows** | `x86_64` &amp; `ARM64` (`aarch64`) | `moan-studio-windows-x86_64.zip` · `arm64.zip` | WASAPI Exclusive/Shared · DX12/Vulkan | [Download for Windows](https://github.com/xirtus/Moan/releases/latest) |
+| **SexOS** | `x86_64` SASOS (`x86_64` only) | `moan-symp-sexos-x86_64.tar.gz` (`#![no_std]` bundle) | Native `#![no_std]` Kernel Audio · `UiIR` | [Download for SexOS](https://github.com/xirtus/Moan/releases/latest) |
 
 > **Zero Sample Bloat:** Every one of Moan's 67 **SYMP** instruments and studio FX is synthesized mathematically in real time — no 80 GB sample libraries, no DRM dongles, no cloud logins.
 

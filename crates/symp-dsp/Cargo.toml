@@ -11,3 +11,6 @@ std = ["symp-model/std"]
 
 [dependencies]
 symp-model = { path = "../symp-model", default-features = false }
+
+[dev-dependencies]
+assert_no_alloc = "1.1.2"

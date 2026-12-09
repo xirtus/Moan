@@ -39,11 +39,90 @@ use core::f32::consts::{PI, TAU};
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
 
-use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, SrDcBlocker, SvfMode};
+use crate::body_ir::{
+    grand_piano_ir_48k, BodyIrConvolver, PitchSyncResidualShaper, ResidualShaperParams,
+};
+use crate::primitives::{Adaa1Tanh, PlateReverb, SrDcBlocker};
 use crate::rng::DetRng;
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
 use crate::waveguide::{Allpass1, FracDelayLine, LossFilter, MAX_DELAY};
+
+/// Calibrated physics & residual-shaping parameters for [`SympUnsampledGrandEngine`].
+///
+/// Exposed for closed-loop acoustic calibration via `moan-vibe-forge` without
+/// heap allocations on the audio thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrandV3Calibration {
+    /// Multiplier for nonlinear hammer felt stiffness `K`.
+    pub hammer_stiffness_scale: f32,
+    /// Additive offset for Hunt-Crossley felt hysteresis exponent `p`.
+    pub hammer_exponent_offset: f32,
+    /// Multiplier for felt internal hysteresis damping.
+    pub hammer_damping_scale: f32,
+    /// Multiplier for hammer strike position ratio along the string.
+    pub strike_position_scale: f32,
+    /// Multiplier for wire stiffness inharmonicity `B`.
+    pub inharmonicity_scale: f32,
+    /// Multiplier for string high-frequency sustain brightness.
+    pub brightness_scale: f32,
+    /// Velocity brightness floor at *pp* (`0.40..=0.95`), blooming to `1.0` at *ff*.
+    pub vel_bright_floor: f32,
+    /// Base hammer stiffness multiplier at *pp*.
+    pub vel_stiff_floor: f32,
+    /// Velocity-driven hammer stiffness slope for *pp*-to-*ff* harmonic bloom.
+    pub vel_stiff_slope: f32,
+    /// Sustain action residual floor in dB relative to fundamental RMS (`<= -45.0 dB`).
+    pub residual_sustain_db: f32,
+    /// Hammer strike thump transient gain.
+    pub thump_gain: f32,
+    /// Damper release noise transient gain.
+    pub damper_noise_gain: f32,
+    /// Pitch-tracking low-pass ceiling for hammer/damper action transients (`Hz`).
+    pub residual_ceiling_hz: f32,
+    /// Boxed dual L/R deconvolved soundboard IR blend (`0.0..=1.0`).
+    pub body_ir_mix: f32,
+}
+
+impl GrandV3Calibration {
+    /// Return the committed, M1/M3-calibrated Concert Grand Piano physics profile.
+    pub const fn concert_grand() -> Self {
+        Self {
+            hammer_stiffness_scale: 1.05,
+            hammer_exponent_offset: 0.0,
+            hammer_damping_scale: 0.92,
+            strike_position_scale: 0.98,
+            inharmonicity_scale: 1.0,
+            brightness_scale: 0.94,
+            vel_bright_floor: 0.58,
+            vel_stiff_floor: 0.55,
+            vel_stiff_slope: 1.0,
+            residual_sustain_db: -48.0,
+            thump_gain: 0.095,
+            damper_noise_gain: 0.065,
+            residual_ceiling_hz: 1800.0,
+            body_ir_mix: 0.28,
+        }
+    }
+
+    #[inline]
+    pub fn residual_params(&self) -> ResidualShaperParams {
+        ResidualShaperParams {
+            sustain_floor_db: self.residual_sustain_db.clamp(-60.0, -45.0),
+            transient_gain: self.thump_gain.clamp(0.0, 0.5),
+            k_max: 5.0,
+            ceiling_hz: self.residual_ceiling_hz.clamp(200.0, 4200.0),
+            mod_depth: 0.12,
+            q: 0.78,
+        }
+    }
+}
+
+impl Default for GrandV3Calibration {
+    fn default() -> Self {
+        Self::concert_grand()
+    }
+}
 
 // ============================================================================
 // Shared Sample-Rate-Invariant DSP Helpers (Zero-Allocation in `process()`)
@@ -170,16 +249,26 @@ impl UnsampledSoundboard {
 /// Dedicated 12-string open-string sympathetic resonator bank excited when `CC64` pedal lifts dampers.
 #[derive(Clone)]
 struct SympatheticStringBank {
-    delays: [FracDelayLine; SYMP_OPEN_STRINGS],
+    delays: Vec<FracDelayLine>,
     losses: [LossFilter; SYMP_OPEN_STRINGS],
     dcs: [SrDcBlocker; SYMP_OPEN_STRINGS],
 }
 
 impl SympatheticStringBank {
+    #[inline(never)]
+    fn push_delay(delays: &mut Vec<FracDelayLine>) {
+        delays.push(FracDelayLine::new());
+    }
+
+    #[inline(never)]
     fn new(sample_rate: f32) -> Self {
         let fs = sample_rate.max(8000.0);
+        let mut delays = Vec::with_capacity(SYMP_OPEN_STRINGS);
+        for _ in 0..SYMP_OPEN_STRINGS {
+            Self::push_delay(&mut delays);
+        }
         Self {
-            delays: core::array::from_fn(|_| FracDelayLine::new()),
+            delays,
             losses: [LossFilter::new(); SYMP_OPEN_STRINGS],
             dcs: core::array::from_fn(|_| SrDcBlocker::new(fs, 20.0)),
         }
@@ -472,7 +561,6 @@ struct UnsampledVoice {
     // Mechanical action noise envelopes (hammer strike + damper release)
     thump_env: f32,
     damper_noise_env: f32,
-    action_svf: CytomicSvf,
     // 3-string unison waveguides + loss + 4-stage cascaded allpass dispersion + DC blockers
     strings: [FracDelayLine; 3],
     losses: [LossFilter; 3],
@@ -501,7 +589,6 @@ impl UnsampledVoice {
             strike_comb: FracDelayLine::new(),
             thump_env: 0.0,
             damper_noise_env: 0.0,
-            action_svf: CytomicSvf::new(),
             strings: core::array::from_fn(|_| FracDelayLine::new()),
             losses: [LossFilter::new(); 3],
             disps: [[Allpass1::new(); DISP_STAGES]; 3],
@@ -528,7 +615,6 @@ impl UnsampledVoice {
         self.strike_comb.clear();
         self.thump_env = 0.0;
         self.damper_noise_env = 0.0;
-        self.action_svf.clear();
         for s in 0..3 {
             self.strings[s].clear();
             self.losses[s].clear();
@@ -541,7 +627,14 @@ impl UnsampledVoice {
         self.energy_env = 0.0;
     }
 
-    fn note_on(&mut self, note: u8, velocity: f32, age: u64, preset: &UnsampledGrandPreset) {
+    fn note_on(
+        &mut self,
+        note: u8,
+        velocity: f32,
+        age: u64,
+        preset: &UnsampledGrandPreset,
+        cal: &GrandV3Calibration,
+    ) {
         let vel = velocity.clamp(0.04, 1.0);
         self.active = true;
         self.held = true;
@@ -549,11 +642,12 @@ impl UnsampledVoice {
         self.velocity = vel;
         self.age = age;
 
-        // Register-scaled hammer mass & velocity-dependent contact stiffness
+        // Register-scaled hammer mass & velocity-dependent contact stiffness (pp-to-ff bloom)
         let reg = ((note as f32 - 21.0) / 87.0).clamp(0.0, 1.0);
         self.hammer_mass = (1.42 - 0.92 * reg).clamp(0.32, 1.50);
-        let vel_stiff = 0.68 + 0.82 * vel;
-        self.hammer_k = preset.hammer_stiffness * (0.72 + 1.30 * reg) * vel_stiff;
+        let vel_stiff = (cal.vel_stiff_floor + cal.vel_stiff_slope * vel).clamp(0.25, 2.20);
+        self.hammer_k =
+            (preset.hammer_stiffness * cal.hammer_stiffness_scale) * (0.76 + 1.22 * reg) * vel_stiff;
         self.hammer_y = 0.001;
         self.hammer_v = 0.30 + 1.55 * vel.powf(1.22);
         self.hammer_prev_delta = 0.0;
@@ -562,7 +656,6 @@ impl UnsampledVoice {
         self.thump_env = vel;
         self.damper_noise_env = 0.0;
         self.energy_env = vel;
-        self.action_svf.clear();
         self.strike_comb.clear();
     }
 
@@ -589,21 +682,46 @@ pub struct SympUnsampledGrandEngine {
     sympathetic_bus: f32,
     symp_lp: f32,
     pedal_thump_env: f32,
-    pedal_svf: CytomicSvf,
+    action_phase: f32,
+    fund_lp: f32,
+    residual_shaper: PitchSyncResidualShaper,
+    calibration: GrandV3Calibration,
     rng: DetRng,
     symp_bank: Box<SympatheticStringBank>,
     soundboard: UnsampledSoundboard,
+    body_ir_l: Box<BodyIrConvolver>,
+    body_ir_r: Box<BodyIrConvolver>,
     plate: Box<PlateReverb>,
     out_dc_l: SrDcBlocker,
     out_dc_r: SrDcBlocker,
 }
 
 impl SympUnsampledGrandEngine {
+    #[inline(never)]
+    fn push_voice(voices: &mut Vec<UnsampledVoice>, fs: f32) {
+        voices.push(UnsampledVoice::new(fs));
+    }
+
+    #[inline(never)]
+    fn alloc_symp_bank(fs: f32) -> Box<SympatheticStringBank> {
+        Box::new(SympatheticStringBank::new(fs))
+    }
+
+    #[inline(never)]
+    fn alloc_grand_body_ir(fs: f32) -> Box<BodyIrConvolver> {
+        Box::new(BodyIrConvolver::with_ir_48k(grand_piano_ir_48k(), fs))
+    }
+
+    #[inline(never)]
+    fn alloc_plate(fs: f32) -> Box<PlateReverb> {
+        Box::new(PlateReverb::new(fs))
+    }
+
     pub fn new(sample_rate: f32, preset: UnsampledGrandPreset) -> Self {
         let fs = sample_rate.max(8000.0);
         let mut voices = Vec::with_capacity(UNSAMPLED_VOICES);
         for _ in 0..UNSAMPLED_VOICES {
-            voices.push(UnsampledVoice::new(fs));
+            Self::push_voice(&mut voices, fs);
         }
         Self {
             sample_rate: fs,
@@ -616,11 +734,16 @@ impl SympUnsampledGrandEngine {
             sympathetic_bus: 0.0,
             symp_lp: 0.0,
             pedal_thump_env: 0.0,
-            pedal_svf: CytomicSvf::new(),
+            action_phase: 0.0,
+            fund_lp: 0.0,
+            residual_shaper: PitchSyncResidualShaper::new(fs),
+            calibration: GrandV3Calibration::concert_grand(),
             rng: DetRng::new(0x554E_5341_4D50_4C01),
-            symp_bank: Box::new(SympatheticStringBank::new(fs)),
+            symp_bank: Self::alloc_symp_bank(fs),
             soundboard: UnsampledSoundboard::new(fs),
-            plate: Box::new(PlateReverb::new(fs)),
+            body_ir_l: Self::alloc_grand_body_ir(fs),
+            body_ir_r: Self::alloc_grand_body_ir(fs),
+            plate: Self::alloc_plate(fs),
             out_dc_l: SrDcBlocker::new(fs, 14.0),
             out_dc_r: SrDcBlocker::new(fs, 14.0),
         }
@@ -634,6 +757,16 @@ impl SympUnsampledGrandEngine {
         self.preset = preset;
     }
 
+    #[inline]
+    pub fn calibration(&self) -> &GrandV3Calibration {
+        &self.calibration
+    }
+
+    #[inline]
+    pub fn set_calibration(&mut self, cal: GrandV3Calibration) {
+        self.calibration = cal;
+    }
+
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
         let fs = sample_rate.max(8000.0);
         self.sample_rate = fs;
@@ -643,6 +776,9 @@ impl SympUnsampledGrandEngine {
         self.sustain_smooth.set_time_ms(10.0, fs);
         self.symp_bank.set_sample_rate(fs);
         self.soundboard.configure(fs);
+        self.body_ir_l.load_ir_48k(grand_piano_ir_48k(), fs);
+        self.body_ir_r.load_ir_48k(grand_piano_ir_48k(), fs);
+        self.residual_shaper.set_sample_rate(fs);
         self.plate.set_sample_rate(fs);
         self.out_dc_l.set_sample_rate(fs, 14.0);
         self.out_dc_r.set_sample_rate(fs, 14.0);
@@ -658,9 +794,13 @@ impl SympUnsampledGrandEngine {
         self.sympathetic_bus = 0.0;
         self.symp_lp = 0.0;
         self.pedal_thump_env = 0.0;
-        self.pedal_svf.clear();
+        self.action_phase = 0.0;
+        self.fund_lp = 0.0;
+        self.residual_shaper.clear();
         self.symp_bank.clear();
         self.soundboard.clear();
+        self.body_ir_l.clear();
+        self.body_ir_r.clear();
         self.plate.clear();
         self.out_dc_l.clear();
         self.out_dc_r.clear();
@@ -692,7 +832,7 @@ impl SympUnsampledGrandEngine {
                         slot = i;
                     }
                 }
-                self.voices[slot].note_on(note, velocity, age, &self.preset);
+                self.voices[slot].note_on(note, velocity, age, &self.preset, &self.calibration);
             }
             SympEventKind::NoteOff { note } => {
                 self.release_note(note);
@@ -735,6 +875,8 @@ impl SympUnsampledGrandEngine {
         let pedal_thump_decay = sr_decay(0.032, fs);
         let env_decay = sr_decay(0.035, fs);
         let symp_pole = lp_pole(2400.0, fs);
+        let res_params = self.calibration.residual_params();
+        let cal = self.calibration;
         // 2x sub-stepped Hunt-Crossley/Stulov felt hammer integration
         let dt_sub = (48_000.0 / (2.0 * fs)) * 0.040;
         let sr_impulse_scale = (48_000.0 / fs).clamp(0.25, 2.0);
@@ -751,28 +893,25 @@ impl SympUnsampledGrandEngine {
             let mut bridge_sum = 0.0_f32;
             let mut dry_l = 0.0_f32;
             let mut dry_r = 0.0_f32;
+            let mut max_action_env = 0.0_f32;
+            let mut dom_f0 = 220.0_f32;
+            let mut dom_energy = 0.0_f32;
 
-            // Subtle damper-bar lift/drop thump when CC64 moves
+            // Subtle damper-bar lift/drop thump envelope when CC64 moves
             self.pedal_thump_env *= pedal_thump_decay;
-            let pedal_thump = if self.pedal_thump_env > 1e-5 && self.preset.action_noise > 1e-4 {
-                let n = self.rng.next_bipolar() * self.pedal_thump_env;
-                self.pedal_svf.process(n, 115.0, 1.4, SvfMode::Bp12, fs)
-                    * self.preset.action_noise
-                    * 0.16
-            } else {
-                0.0
-            };
+            let white = self.rng.next_bipolar();
 
             for v in &mut self.voices {
                 if !v.active {
                     continue;
                 }
                 let reg = ((v.note as f32 - 21.0) / 87.0).clamp(0.0, 1.0);
+                let inharm_b = (self.preset.inharmonicity_b * cal.inharmonicity_scale).clamp(0.02, 1.20);
                 // Subtle Railsback stretch at extreme bass & treble
                 let railsback_cents = if reg > 0.65 {
-                    (reg - 0.65) * (reg - 0.65) * 28.0 * self.preset.inharmonicity_b
+                    (reg - 0.65) * (reg - 0.65) * 28.0 * inharm_b
                 } else if reg < 0.25 {
-                    -(0.25 - reg) * (0.25 - reg) * 18.0 * self.preset.inharmonicity_b
+                    -(0.25 - reg) * (0.25 - reg) * 18.0 * inharm_b
                 } else {
                     0.0
                 };
@@ -786,9 +925,14 @@ impl SympUnsampledGrandEngine {
                     midi_note_to_hz(midi_f + dt_semi * 0.65),
                 ];
 
+                if v.energy_env > dom_energy {
+                    dom_energy = v.energy_env;
+                    dom_f0 = freqs[1];
+                }
+
                 // Pitch-scaled inharmonicity B -> 4-stage cascaded allpass dispersion coeff
                 let b_pitch = 0.12 + 0.72 * reg * reg + 0.16 * (1.0 - reg) * (1.0 - reg);
-                let disp_c = (self.preset.inharmonicity_b * b_pitch * 0.52).clamp(0.015, 0.56);
+                let disp_c = (inharm_b * b_pitch * 0.52).clamp(0.015, 0.56);
                 let disp_delay = (DISP_STAGES as f32) * Allpass1::phase_delay_samples(disp_c);
 
                 // Damper mechanics: top octave above MIDI 88 is naturally undamped
@@ -799,11 +943,13 @@ impl SympUnsampledGrandEngine {
                     (1.0 - pedal).clamp(0.0, 1.0)
                 };
 
-                // Velocity-dependent brightness & damper HF absorption
-                let vel_bright = 0.88 + 0.12 * v.velocity;
-                let base_bright =
-                    (self.preset.string_brightness * vel_bright - 0.20 * reg).clamp(0.22, 0.96);
-                let bright = (base_bright * (1.0 - 0.58 * damper)).clamp(0.10, 0.96);
+                // Velocity-dependent brightness & damper HF absorption (pp-to-ff bloom)
+                let floor_b = cal.vel_bright_floor.clamp(0.35, 0.98);
+                let vel_bright = floor_b + (1.0 - floor_b) * v.velocity;
+                let base_bright = (self.preset.string_brightness * cal.brightness_scale * vel_bright
+                    - 0.20 * reg)
+                    .clamp(0.18, 0.97);
+                let bright = (base_bright * (1.0 - 0.58 * damper)).clamp(0.10, 0.97);
                 let loss_delay = LossFilter::phase_delay_samples(bright);
 
                 // Sample-rate-invariant RT60 per register
@@ -825,14 +971,14 @@ impl SympUnsampledGrandEngine {
                 let mut hammer_force = 0.0_f32;
                 if v.hammer_active {
                     let y_string = (raw[0] + raw[1] + raw[2]) * (1.0 / 3.0);
-                    let p_exp = self.preset.hammer_exponent.clamp(2.0, 3.4);
+                    let p_exp = (self.preset.hammer_exponent + cal.hammer_exponent_offset).clamp(1.9, 3.5);
+                    let h_damp_coeff = (self.preset.hammer_damping * cal.hammer_damping_scale).clamp(0.02, 1.0);
                     for _ in 0..2 {
                         let delta = (v.hammer_y - y_string).max(0.0);
                         let delta_dot = (delta - v.hammer_prev_delta) / dt_sub.max(1e-4);
                         v.hammer_prev_delta = delta;
                         if delta > 0.0 {
-                            let h_damp =
-                                (1.0 + self.preset.hammer_damping * delta_dot).clamp(0.15, 2.6);
+                            let h_damp = (1.0 + h_damp_coeff * delta_dot).clamp(0.15, 2.6);
                             let f_hc = (v.hammer_k * delta.powf(p_exp) * h_damp).min(2.4);
                             hammer_force += f_hc * 0.5;
                             v.hammer_v -= (f_hc / v.hammer_mass) * dt_sub;
@@ -846,26 +992,18 @@ impl SympUnsampledGrandEngine {
                 }
 
                 // Strike-position feedforward comb shapes excitation harmonics (1/8th length notch)
-                let comb_d =
-                    ((fs / freqs[1].max(24.0)) * self.preset.strike_position.clamp(0.05, 0.30))
-                        .clamp(1.5, (MAX_DELAY - 8) as f32);
+                let strike_pos = (self.preset.strike_position * cal.strike_position_scale).clamp(0.05, 0.30);
+                let comb_d = ((fs / freqs[1].max(24.0)) * strike_pos)
+                    .clamp(1.5, (MAX_DELAY - 8) as f32);
                 v.strike_comb.push(hammer_force);
                 let comb_force = hammer_force - 0.62 * v.strike_comb.read(comb_d);
 
-                // Mechanical hammer-thump + damper-release action noise
+                // Mechanical hammer-thump + damper-release envelopes (transient impulse only)
                 v.thump_env *= thump_decay;
                 v.damper_noise_env *= damper_noise_decay;
-                let action_in =
-                    self.rng.next_bipolar() * (v.thump_env + v.damper_noise_env * 0.65);
-                let action_fc = (220.0 + 420.0 * reg).clamp(160.0, 1200.0);
-                let action_sig = if self.preset.action_noise > 1e-4 {
-                    v.action_svf
-                        .process(action_in, action_fc, 1.5, SvfMode::Bp12, fs)
-                        * self.preset.action_noise
-                        * 0.32
-                } else {
-                    0.0
-                };
+                max_action_env = max_action_env.max(
+                    v.thump_env + v.damper_noise_env * (cal.damper_noise_gain / cal.thump_gain.max(1e-3)),
+                );
 
                 // Optional metallic preparation / tack buzz
                 let exc_base = comb_force * 0.25 * sr_impulse_scale
@@ -904,7 +1042,7 @@ impl SympUnsampledGrandEngine {
                 // Smoothly blend 3rd string in above bass (authentic bichord bass -> trichord mid/treble)
                 let tri_w = ((v.note as f32 - 36.0) / 14.0).clamp(0.25, 1.0);
                 let norm = 1.0 / (2.0 + tri_w);
-                let voice_sig = (raw[0] + raw[1] + raw[2] * tri_w) * norm + action_sig;
+                let voice_sig = (raw[0] + raw[1] + raw[2] * tri_w) * norm;
 
                 v.energy_env = v.energy_env * env_decay + voice_sig.abs() * (1.0 - env_decay);
                 if !v.hammer_active
@@ -926,8 +1064,38 @@ impl SympUnsampledGrandEngine {
                 dry_r += voice_sig * gr;
             }
 
+            // Transient-only hammer thump & damper-release action noise via PitchSyncResidualShaper
+            // (strict sustain floor <= -45 dB below fundamental)
+            self.action_phase += TAU * dom_f0 / fs;
+            if self.action_phase >= TAU {
+                self.action_phase -= TAU;
+            }
+            let fund_pole = lp_pole((dom_f0 * 1.35).clamp(40.0, fs * 0.40), fs);
+            self.fund_lp = (1.0 - fund_pole) * bridge_sum + fund_pole * self.fund_lp;
+            let fund_rms = self.fund_lp.abs() * 1.1;
+
+            let total_action_env = (max_action_env + self.pedal_thump_env * 0.5).clamp(0.0, 2.0);
+            let action_res = if self.preset.action_noise > 1e-4 && total_action_env > 1e-5 {
+                let depth = (self.preset.action_noise * total_action_env.min(1.0)).clamp(0.0, 1.0);
+                self.residual_shaper.process(
+                    white,
+                    dom_f0,
+                    self.action_phase,
+                    fund_rms,
+                    total_action_env,
+                    depth,
+                    &res_params,
+                    fs,
+                )
+            } else {
+                0.0
+            };
+
+            let dry_l_act = dry_l + action_res * 0.7071;
+            let dry_r_act = dry_r + action_res * 0.7071;
+
             // Shared bridge sympathetic bus + dedicated 12-string open-string sympathetic bank
-            self.sympathetic_bus = bridge_sum * 0.28 + pedal_thump;
+            self.sympathetic_bus = bridge_sum * 0.28 + action_res * 0.5;
             self.symp_lp = (1.0 - symp_pole) * self.sympathetic_bus + symp_pole * self.symp_lp;
             let (symp_l, symp_r) = self.symp_bank.process(
                 self.symp_lp,
@@ -936,11 +1104,16 @@ impl SympUnsampledGrandEngine {
                 fs,
             );
 
-            // 16-mode spruce soundboard radiation
-            let (sb_l, sb_r) = self.soundboard.process(bridge_sum + pedal_thump);
+            // Boxed dual L/R deconvolved concert grand soundboard IR + 16-mode spruce soundboard
+            let (sb_l, sb_r) = self.soundboard.process(bridge_sum + action_res * 0.5);
+            let ir_l = self.body_ir_l.process_sample(dry_l_act);
+            let ir_r = self.body_ir_r.process_sample(dry_r_act);
             let sbm = self.preset.soundboard_mix.clamp(0.0, 1.0);
-            let mix_l = dry_l * (1.0 - 0.34 * sbm) + sb_l * sbm * 1.42 + symp_l;
-            let mix_r = dry_r * (1.0 - 0.34 * sbm) + sb_r * sbm * 1.42 + symp_r;
+            let ir_w = cal.body_ir_mix.clamp(0.0, 1.0);
+            let board_l = ir_l * ir_w * 0.74 + sb_l * 1.42 * (1.0 - 0.55 * ir_w);
+            let board_r = ir_r * ir_w * 0.74 + sb_r * 1.42 * (1.0 - 0.55 * ir_w);
+            let mix_l = dry_l_act * (1.0 - 0.34 * sbm) + board_l * sbm + symp_l;
+            let mix_r = dry_r_act * (1.0 - 0.34 * sbm) + board_r * sbm + symp_r;
 
             // Concert / Studio Plate Reverb
             let (pl, pr) =
@@ -2215,5 +2388,164 @@ mod tests {
                 pipa.process(e, &mut out_l, &mut out_r);
             }
         });
+    }
+
+    #[test]
+    fn grand_and_pipa_sustain_noise_floor_le_minus_45_db_and_pp_ff_bloom() {
+        fn fft_mag_db_floor(samples: &[f32], f0_hz: f32, fs: f32) -> f32 {
+            let n = 2048usize;
+            let mut re = alloc::vec![0.0_f32; n];
+            let mut im = alloc::vec![0.0_f32; n];
+            for i in 0..n {
+                let w = 0.5 * (1.0 - (TAU * i as f32 / (n - 1) as f32).cos());
+                re[i] = samples[i] * w;
+            }
+            let mut j = 0usize;
+            for i in 1..n {
+                let mut bit = n >> 1;
+                while j & bit != 0 {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j ^= bit;
+                if i < j {
+                    re.swap(i, j);
+                }
+            }
+            let mut len = 2usize;
+            while len <= n {
+                let half = len >> 1;
+                let ang = -TAU / len as f32;
+                let (wlen_i, wlen_r) = ang.sin_cos();
+                let mut i = 0usize;
+                while i < n {
+                    let (mut wr, mut wi) = (1.0_f32, 0.0_f32);
+                    for k in 0..half {
+                        let e = i + k;
+                        let o = e + half;
+                        let tr = wr * re[o] - wi * im[o];
+                        let ti = wr * im[o] + wi * re[o];
+                        re[o] = re[e] - tr;
+                        im[o] = im[e] - ti;
+                        re[e] += tr;
+                        im[e] += ti;
+                        let nwr = wr * wlen_r - wi * wlen_i;
+                        wi = wr * wlen_i + wi * wlen_r;
+                        wr = nwr;
+                    }
+                    i += len;
+                }
+                len <<= 1;
+            }
+            let bin_hz = fs / n as f32;
+            let lo_b = ((0.80 * f0_hz / bin_hz) as usize).max(1);
+            let hi_b = ((1.20 * f0_hz / bin_hz) as usize).min(n / 2);
+            let mut f0_pk = 1e-12_f32;
+            for b in lo_b..=hi_b {
+                let m = (re[b] * re[b] + im[b] * im[b]).sqrt();
+                if m > f0_pk {
+                    f0_pk = m;
+                }
+            }
+            let mut res_e = 0.0_f32;
+            let mut res_cnt = 0usize;
+            for b in 1..=(n / 2) {
+                let f = b as f32 * bin_hz;
+                if f < 0.5 * f0_hz || f > 16_000.0 {
+                    continue;
+                }
+                let k_near = (f / f0_hz).round().max(1.0);
+                if (f - k_near * f0_hz).abs() > 0.30 * f0_hz {
+                    let m = (re[b] * re[b] + im[b] * im[b]).sqrt();
+                    res_e += m * m;
+                    res_cnt += 1;
+                }
+            }
+            let res_rms = (res_e / res_cnt.max(1) as f32).sqrt();
+            20.0 * (res_rms / f0_pk).max(1e-6).log10()
+        }
+
+        let fs = 48_000.0_f32;
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 60,
+                velocity: 0.86,
+            },
+        }];
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+        let mut sustain = alloc::vec![0.0_f32; 2048];
+
+        let grand_floor_db = {
+            let mut grand = SympUnsampledGrandEngine::default_at(fs);
+            grand.set_param(14, 0.0); // Reverb Mix = 0 for dry harmonic-comb sustain check
+            let mut s_pos = 0usize;
+            for blk in 0..240 {
+                let evs: &[SympEvent] = if blk == 0 { &note_on } else { &[] };
+                grand.process(evs, &mut out_l, &mut out_r);
+                if blk >= 208 && s_pos < 2048 {
+                    sustain[s_pos..s_pos + 64].copy_from_slice(&out_l);
+                    s_pos += 64;
+                }
+            }
+            fft_mag_db_floor(&sustain, 261.6256, fs)
+        };
+        assert!(
+            grand_floor_db <= -45.0,
+            "Grand Piano sustain floor too loud: {grand_floor_db:.2} dB (> -45 dB)"
+        );
+
+        // Verify SympPipaPluckEngine also produces <= -45 dB sustain floor (zero broadband hiss)
+        let pipa_floor_db = {
+            let mut pipa = SympPipaPluckEngine::default_at(fs);
+            pipa.set_param(15, 0.0); // Reverb Mix = 0
+            let mut p_pos = 0usize;
+            for blk in 0..240 {
+                let evs: &[SympEvent] = if blk == 0 { &note_on } else { &[] };
+                pipa.process(evs, &mut out_l, &mut out_r);
+                if blk >= 208 && p_pos < 2048 {
+                    sustain[p_pos..p_pos + 64].copy_from_slice(&out_l);
+                    p_pos += 64;
+                }
+            }
+            fft_mag_db_floor(&sustain, 261.6256, fs)
+        };
+        assert!(
+            pipa_floor_db <= -45.0,
+            "Pipa Pluck sustain floor too loud: {pipa_floor_db:.2} dB (> -45 dB)"
+        );
+
+        // Verify pp-to-ff harmonic brightness bloom on Concert Grand Piano
+        let mut measure_zcr = |vel: f32| -> f32 {
+            let mut g = SympUnsampledGrandEngine::default_at(fs);
+            g.set_param(14, 0.0);
+            let ev = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn {
+                    note: 60,
+                    velocity: vel,
+                },
+            }];
+            let mut prev = 0.0_f32;
+            let mut zcr = 0usize;
+            for blk in 0..60 {
+                let e: &[SympEvent] = if blk == 0 { &ev } else { &[] };
+                g.process(e, &mut out_l, &mut out_r);
+                for &s in &out_l {
+                    if (prev <= 0.0 && s > 0.0) || (prev >= 0.0 && s < 0.0) {
+                        zcr += 1;
+                    }
+                    prev = s;
+                }
+            }
+            zcr as f32
+        };
+        let zcr_pp = measure_zcr(0.25);
+        let zcr_ff = measure_zcr(0.95);
+        assert!(
+            zcr_ff > zcr_pp,
+            "Expected Concert Grand ff ZCR ({zcr_ff}) > pp ZCR ({zcr_pp})"
+        );
     }
 }

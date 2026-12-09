@@ -37,10 +37,144 @@ use symp_model::{
     midi_note_to_hz, ParamId, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument,
 };
 
+use crate::body_ir::{
+    bowed_acoustic_profile, bowed_body_ir_48k, BodyIrConvolver, PitchSyncResidualShaper,
+    ResidualShaperParams, DDSP_ATTACK_KNOTS,
+};
 use crate::primitives::{Adaa1Tanh, CytomicSvf, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
+
+const ATTACK_WINDOW_S: f32 = 0.080;
+
+#[inline]
+fn eval_curve_16(curve: &[f32; DDSP_ATTACK_KNOTS], t_norm: f32) -> f32 {
+    let pos = t_norm.clamp(0.0, 1.0) * ((DDSP_ATTACK_KNOTS - 1) as f32);
+    let idx = (pos as usize).min(DDSP_ATTACK_KNOTS - 2);
+    let frac = pos - (idx as f32);
+    curve[idx] + frac * (curve[idx + 1] - curve[idx])
+}
+
+/// Calibrated physics & residual-shaping parameters for [`SympBowedV3Engine`].
+///
+/// Exposed for closed-loop acoustic calibration via `moan-vibe-forge` without
+/// heap allocations on the audio thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BowedV3Calibration {
+    /// Multiplier for the M1/M2 `[0, 80 ms]` startup pitch-glide curve.
+    pub startup_glide_scale: f32,
+    /// Multiplier for the `[0, 80 ms]` subharmonic startup scratch depth.
+    pub startup_subharm_depth: f32,
+    /// Nonlinear *pp*-to-*ff* bow-pressure harmonic bloom factor.
+    pub bow_pressure_bloom: f32,
+    /// Sustain rosin residual floor in dB relative to fundamental RMS (`<= -35.0 dB`).
+    pub rosin_sustain_db: f32,
+    /// Transient rosin burst gain during bow capture, reversals, spiccato, and string crossings.
+    pub rosin_transient_gain: f32,
+    /// Pitch-tracking harmonic ceiling multiplier (`cutoff <= min(k_max * f0, ceiling_hz)`).
+    pub rosin_k_max: f32,
+    /// Absolute sustain low-pass ceiling for rosin turbulence in Hz.
+    pub rosin_ceiling_hz: f32,
+    /// Pitch-synchronous AM modulation depth for rosin turbulence.
+    pub rosin_mod_depth: f32,
+    /// Deconvolved body IR blend weight (`0.0..=1.0`).
+    pub body_ir_mix: f32,
+    /// Legacy 16-mode parallel modal body blend alongside the deconvolved IR.
+    pub modal_body_mix: f32,
+    /// Multiplier for bridge compliance low-pass cutoff (`Hz`).
+    pub bridge_bright_scale: f32,
+    /// Multiplier for string damping control.
+    pub string_damp_scale: f32,
+    /// Bow-hair ribbon compliance low-pass cutoff at *mf* (`Hz`).
+    pub hair_compliance_hz: f32,
+}
+
+impl BowedV3Calibration {
+    /// Return the committed, M1/M3-calibrated physics profile for `inst`.
+    pub const fn for_instrument(inst: BowedInstrument) -> Self {
+        match inst {
+            BowedInstrument::Violin => Self {
+                startup_glide_scale: 1.0,
+                startup_subharm_depth: 1.0,
+                bow_pressure_bloom: 1.158,
+                rosin_sustain_db: -44.5,
+                rosin_transient_gain: 0.0421,
+                rosin_k_max: 6.5,
+                rosin_ceiling_hz: 4500.0,
+                rosin_mod_depth: 0.22,
+                body_ir_mix: 0.24,
+                modal_body_mix: 0.88,
+                bridge_bright_scale: 0.62,
+                string_damp_scale: 1.2124,
+                hair_compliance_hz: 6600.0,
+            },
+            BowedInstrument::Viola => Self {
+                startup_glide_scale: 1.0,
+                startup_subharm_depth: 1.0,
+                bow_pressure_bloom: 1.08,
+                rosin_sustain_db: -39.5,
+                rosin_transient_gain: 0.072,
+                rosin_k_max: 6.2,
+                rosin_ceiling_hz: 3600.0,
+                rosin_mod_depth: 0.32,
+                body_ir_mix: 0.45,
+                modal_body_mix: 0.48,
+                bridge_bright_scale: 1.12,
+                string_damp_scale: 0.92,
+                hair_compliance_hz: 4800.0,
+            },
+            BowedInstrument::Cello => Self {
+                startup_glide_scale: 1.0,
+                startup_subharm_depth: 0.65,
+                bow_pressure_bloom: 1.32,
+                rosin_sustain_db: -42.0,
+                rosin_transient_gain: 0.064,
+                rosin_k_max: 6.0,
+                rosin_ceiling_hz: 2100.0,
+                rosin_mod_depth: 0.30,
+                body_ir_mix: 0.38,
+                modal_body_mix: 0.86,
+                bridge_bright_scale: 0.80,
+                string_damp_scale: 1.09,
+                hair_compliance_hz: 4000.0,
+            },
+            BowedInstrument::Contrabass => Self {
+                startup_glide_scale: 1.0,
+                startup_subharm_depth: 0.55,
+                bow_pressure_bloom: 1.05,
+                rosin_sustain_db: -40.5,
+                rosin_transient_gain: 0.065,
+                rosin_k_max: 6.0,
+                rosin_ceiling_hz: 2100.0,
+                rosin_mod_depth: 0.34,
+                body_ir_mix: 0.44,
+                modal_body_mix: 0.52,
+                bridge_bright_scale: 1.12,
+                string_damp_scale: 0.94,
+                hair_compliance_hz: 3400.0,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn residual_params(&self) -> ResidualShaperParams {
+        ResidualShaperParams {
+            sustain_floor_db: self.rosin_sustain_db.clamp(-60.0, -35.0),
+            transient_gain: self.rosin_transient_gain.clamp(0.0, 0.5),
+            k_max: self.rosin_k_max.clamp(2.0, 12.0),
+            ceiling_hz: self.rosin_ceiling_hz.clamp(200.0, 4600.0),
+            mod_depth: self.rosin_mod_depth.clamp(0.0, 0.75),
+            q: 0.78,
+        }
+    }
+}
+
+impl Default for BowedV3Calibration {
+    fn default() -> Self {
+        Self::for_instrument(BowedInstrument::Violin)
+    }
+}
 
 const MAX_STRING_DELAY: usize = 4096; // Supports down to ~23.4 Hz at 96 kHz (Contrabass C1/E1)
 const STRING_MASK: usize = MAX_STRING_DELAY - 1;
@@ -377,8 +511,10 @@ impl HystereticBow {
     /// Solve the coupled nonlinear hysteretic Friedlander / Woodhouse stick-slip
     /// friction junction.
     ///
-    /// Returns `(v_delta, rosin_tap)` where `v_delta` is the transverse velocity wave
-    /// injected equally into both bridge-going and nut-going string segments.
+    /// Returns `v_delta` (the transverse velocity wave injected equally into both
+    /// bridge-going and nut-going string segments). Continuous broadband sustain noise
+    /// is eliminated here; transient micro-asperities are driven only on capture/accel,
+    /// while bridge rosin turbulence is shaped via `PitchSyncResidualShaper`.
     #[inline]
     fn excite(
         &mut self,
@@ -389,10 +525,12 @@ impl HystereticBow {
         freq_hz: f32,
         rosin_amount: f32,
         rosin_center_hz: f32,
+        transient_drive: f32,
+        hair_compliance_hz: f32,
         fs: f32,
         rng: &mut DetRng,
-    ) -> (f32, f32) {
-        // Band-passed rosin micro-turbulence noise
+    ) -> f32 {
+        // Band-passed rosin micro-asperity noise (strictly transient/accel gated)
         let white = rng.next_bipolar();
         let rosin_bp = self
             .rosin_svf
@@ -409,7 +547,7 @@ impl HystereticBow {
             self.hair_compliance_lp *= rel;
             self.last_friction_force *= rel;
             self.is_sticking = false;
-            return (0.0, 0.0);
+            return 0.0;
         }
 
         // Pitch- & position-dependent Schelleng bow-force window:
@@ -422,9 +560,10 @@ impl HystereticBow {
         let pitch_trim = (freq_hz / 440.0).clamp(0.2, 4.0).powf(0.06);
         let f_norm = f_opt * pitch_trim * (0.45 + 1.10 * force_clamped);
 
-        // Rosin micro-asperities modulate bow velocity & friction threshold
-        let rosin_vel_mod =
-            rosin_bp * rosin_amount * (0.024 * (0.08 + bow_speed) + 0.95 * bow_accel);
+        // Rosin micro-asperities perturb bow capture/reversals without broadband sustain hiss
+        let rosin_vel_mod = rosin_bp
+            * rosin_amount
+            * (0.0012 * (0.08 + bow_speed) + 0.016 * transient_drive + 0.85 * bow_accel);
         let v_b = bow_vel + rosin_vel_mod;
 
         // Static and dynamic friction force limits normalized by 2*Z0
@@ -482,22 +621,14 @@ impl HystereticBow {
         let stick_pole = lp_pole(1800.0, fs);
         self.stick_blend = (1.0 - stick_pole) * target_stick + stick_pole * self.stick_blend;
 
-        // Finite bow-hair width compliance LP (~4.2 kHz sample-rate-invariant):
-        // Rounds razor-sharp single-sample Helmholtz corners to match real horsehair ribbon width.
-        let hair_pole = lp_pole(4200.0, fs);
+        // Finite bow-hair width compliance LP (sample-rate-invariant, blooms with bow force)
+        let hair_pole = lp_pole(hair_compliance_hz.clamp(2200.0, 9500.0), fs);
         self.hair_compliance_lp =
             (1.0 - hair_pole) * raw_delta + hair_pole * self.hair_compliance_lp;
         let v_delta = self.hair_compliance_lp;
         self.last_friction_force = v_delta;
 
-        // Direct horsehair rosin scrape radiated to the bridge
-        let slip_factor = 1.0 + 0.55 * (1.0 - self.stick_blend);
-        let rosin_tap = rosin_bp
-            * rosin_amount
-            * slip_factor
-            * (bow_speed * (0.014 + 0.026 * force_clamped) + 0.72 * bow_accel);
-
-        (v_delta, rosin_tap)
+        v_delta
     }
 }
 
@@ -694,6 +825,9 @@ impl DispersiveString {
         damping: f32,
         stiffness: f32,
         rosin: f32,
+        transient_drive: f32,
+        bridge_cutoff_scale: f32,
+        hair_compliance_hz: f32,
         active_bow: bool,
         fs: f32,
         rng: &mut DetRng,
@@ -755,7 +889,7 @@ impl DispersiveString {
         self.denormal_flip = -self.denormal_flip;
         let v_incoming = v_from_bridge + v_from_nut + self.denormal_flip;
 
-        let (v_delta, rosin_tap) = if active_bow {
+        let v_delta = if active_bow {
             bow.excite(
                 v_incoming,
                 bow_vel,
@@ -764,24 +898,27 @@ impl DispersiveString {
                 freq_hz,
                 rosin,
                 inst.rosin_center_hz(),
+                transient_drive,
+                hair_compliance_hz,
                 fs,
                 rng,
             )
         } else {
-            (0.0, 0.0)
+            0.0
         };
 
         // Soft anti-blowup saturation on the injected wave (preserve unidirectional bow DC force!)
-        let inj = self.loop_sat.process((v_delta + pluck_exc) * 0.45) / 0.45;
+        let inj = self.loop_sat.process((v_delta + pluck_exc) * 0.32) / 0.32;
         let v_to_bridge = (v_from_nut + inj).clamp(-3.2, 3.2);
         let v_to_nut = (v_from_bridge + inj).clamp(-3.2, 3.2);
 
         self.delay_bridge.push(v_to_bridge);
         self.delay_nut.push(v_to_nut);
 
-        // Bridge transverse force pickup + wooden bridge compliance LP
-        let bridge_raw = self.bridge_dc.process(raw_br + rosin_tap);
-        let br_pole = lp_pole(inst.bridge_cutoff_hz(), fs);
+        // Bridge transverse force pickup + wooden bridge compliance LP (no unshaped rosin hiss)
+        let bridge_raw = self.bridge_dc.process(raw_br);
+        let br_fc = (inst.bridge_cutoff_hz() * bridge_cutoff_scale).clamp(420.0, fs * 0.43);
+        let br_pole = lp_pole(br_fc, fs);
         self.bridge_lp = (1.0 - br_pole) * bridge_raw + br_pole * self.bridge_lp;
 
         // 4 sympathetic open-string comb resonators
@@ -1075,12 +1212,12 @@ impl BowedV3Preset {
             expression: 0.82,
             bow_velocity: 0.66,
             bow_force: 0.56,
-            bow_position: 0.28,
+            bow_position: 0.3167,
             rosin_grit: 0.28,
             vibrato_depth: 0.28,
             vibrato_rate_hz: 5.6,
             portamento: 0.20,
-            string_damping: 0.30,
+            string_damping: 0.284,
             stiffness: 0.18,
             body_resonance: 0.84,
             body_size: 0.50,
@@ -1222,7 +1359,7 @@ impl BowedV3Preset {
             expression: 0.84,
             bow_velocity: 0.64,
             bow_force: 0.62,
-            bow_position: 0.32,
+            bow_position: 0.3829,
             rosin_grit: 0.30,
             vibrato_depth: 0.26,
             vibrato_rate_hz: 4.7,
@@ -1336,6 +1473,9 @@ pub struct SympBowedV3Engine {
     bow: HystereticBow,
     string: DispersiveString,
     body: ModalBody16,
+    body_ir: BodyIrConvolver,
+    residual_shaper: PitchSyncResidualShaper,
+    calibration: BowedV3Calibration,
     chamber: ChamberSpace,
 
     // Raw parameters matching BOWED_V3_PARAM_SPECS
@@ -1391,6 +1531,13 @@ pub struct SympBowedV3Engine {
     vibrato_phase: f32,
     vibrato_onset: f32,
     human_drift_lp: f32,
+
+    // M1/M2 [0, 80 ms] attack trajectory & pitch-sync fundamental tracking
+    attack_age_s: f32,
+    legato_attack: bool,
+    osc_phase: f32,
+    sub_phase: f32,
+    fund_lp: f32,
 }
 
 impl SympBowedV3Engine {
@@ -1404,6 +1551,9 @@ impl SympBowedV3Engine {
             bow: HystereticBow::new(),
             string: DispersiveString::new(fs),
             body: ModalBody16::new(fs, instrument),
+            body_ir: BodyIrConvolver::with_ir_48k(bowed_body_ir_48k(instrument.as_index()), fs),
+            residual_shaper: PitchSyncResidualShaper::new(fs),
+            calibration: BowedV3Calibration::for_instrument(instrument),
             chamber: ChamberSpace::new(fs),
             p_expression: 0.80,
             p_bow_velocity: 0.64,
@@ -1451,6 +1601,11 @@ impl SympBowedV3Engine {
             vibrato_phase: 0.0,
             vibrato_onset: 0.0,
             human_drift_lp: 0.0,
+            attack_age_s: ATTACK_WINDOW_S,
+            legato_attack: false,
+            osc_phase: 0.0,
+            sub_phase: 0.0,
+            fund_lp: 0.0,
         };
         let default_preset = match instrument {
             BowedInstrument::Violin => 0,
@@ -1478,9 +1633,20 @@ impl SympBowedV3Engine {
         self.articulation
     }
 
+    #[inline]
+    pub fn calibration(&self) -> &BowedV3Calibration {
+        &self.calibration
+    }
+
+    #[inline]
+    pub fn set_calibration(&mut self, cal: BowedV3Calibration) {
+        self.calibration = cal;
+    }
+
     fn apply_preset_immediate(&mut self, p: BowedV3Preset) {
         self.instrument = p.instrument;
         self.articulation = p.articulation;
+        self.calibration = BowedV3Calibration::for_instrument(p.instrument);
         self.p_expression = p.expression;
         self.p_bow_velocity = p.bow_velocity;
         self.p_bow_force = p.bow_force;
@@ -1511,6 +1677,10 @@ impl SympBowedV3Engine {
         self.s_master_gain.reset(p.master_gain);
 
         self.body.update_coeffs(p.instrument, p.body_size, true);
+        self.body_ir
+            .load_ir_48k(bowed_body_ir_48k(p.instrument.as_index()), self.sample_rate);
+        self.body_ir.clear();
+        self.residual_shaper.clear();
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
@@ -1518,6 +1688,9 @@ impl SympBowedV3Engine {
         self.sample_rate = fs;
         self.string.set_sample_rate(fs);
         self.body.set_sample_rate(fs);
+        self.body_ir
+            .load_ir_48k(bowed_body_ir_48k(self.instrument.as_index()), fs);
+        self.residual_shaper.set_sample_rate(fs);
         self.chamber.set_sample_rate(fs);
 
         self.s_expression.set_time_ms(5.0, fs);
@@ -1542,6 +1715,8 @@ impl SympBowedV3Engine {
         self.bow.clear();
         self.string.clear();
         self.body.clear();
+        self.body_ir.clear();
+        self.residual_shaper.clear();
         self.chamber.clear();
         self.active_note = None;
         self.pitch_bend_semitones = 0.0;
@@ -1558,6 +1733,11 @@ impl SympBowedV3Engine {
         self.vibrato_phase = 0.0;
         self.vibrato_onset = 0.0;
         self.human_drift_lp = 0.0;
+        self.attack_age_s = ATTACK_WINDOW_S;
+        self.legato_attack = false;
+        self.osc_phase = 0.0;
+        self.sub_phase = 0.0;
+        self.fund_lp = 0.0;
     }
 
     fn note_on(&mut self, note: u8, velocity: f32) {
@@ -1571,7 +1751,7 @@ impl SympBowedV3Engine {
         self.target_midi = note as f32;
         self.note_velocity = velocity.clamp(0.05, 1.0);
 
-        // Fingerboard micro-intonation settle (±3..6 cents settling into true pitch)
+        // Fingerboard micro-intonation settle (±3..6 cents settling into true pitch within 80 ms)
         let micro_dir = if self.rng.next_bipolar() >= 0.0 { 1.0 } else { -1.0 };
         self.micro_intonation_env = micro_dir * 0.045;
 
@@ -1582,6 +1762,8 @@ impl SympBowedV3Engine {
                 self.pizz_active = true;
                 self.spiccato_env = 0.0;
                 self.vibrato_onset = 0.0;
+                self.attack_age_s = ATTACK_WINDOW_S;
+                self.legato_attack = false;
                 self.gate_env.reset(1.0);
                 self.gate_env.set_target(1.0);
                 return;
@@ -1593,6 +1775,8 @@ impl SympBowedV3Engine {
                 self.bow_change_env = 0.85;
                 self.pizz_active = false;
                 self.vibrato_onset = 0.0;
+                self.attack_age_s = 0.0;
+                self.legato_attack = false;
                 self.gate_env.set_time_ms(8.0, self.sample_rate);
                 self.gate_env.set_target(1.0);
                 return;
@@ -1612,6 +1796,8 @@ impl SympBowedV3Engine {
             self.pitch_smoother.set_target(self.target_midi);
 
             self.legato_dip_env = 0.85;
+            self.attack_age_s = 0.045;
+            self.legato_attack = true;
             if crossed_string {
                 self.string_cross_env = 1.0;
                 self.bow_change_env = 0.65;
@@ -1624,6 +1810,8 @@ impl SympBowedV3Engine {
             self.legato_dip_env = 0.0;
             self.string_cross_env = 0.0;
             self.vibrato_onset = 0.0;
+            self.attack_age_s = 0.0;
+            self.legato_attack = false;
 
             // Instrument- & velocity-scaled bow-arm attack choreography
             let base_ms = match self.instrument {
@@ -1774,7 +1962,28 @@ impl SympBowedV3Engine {
         self.bow_change_env *= sr_decay(0.024, fs);
         self.legato_dip_env *= sr_decay(0.030, fs);
         self.string_cross_env *= sr_decay(0.022, fs);
-        self.micro_intonation_env *= sr_decay(0.048, fs);
+        self.micro_intonation_env *= sr_decay(0.028, fs);
+
+        // M1/M2 [0, 80 ms] startup pitch-glide, rosin burst & subharmonic (strictly 0 by 80 ms)
+        let profile = bowed_acoustic_profile(self.instrument.as_index());
+        let (attack_cents, attack_burst, attack_sub, micro_gate) =
+            if self.attack_age_s < ATTACK_WINDOW_S && self.articulation != BowedArticulation::Pizzicato
+            {
+                let t_norm = (self.attack_age_s / ATTACK_WINDOW_S).clamp(0.0, 1.0);
+                let leg_scale = if self.legato_attack { 0.25 } else { 1.0 };
+                let tail_fade = ((1.0 - t_norm) * 4.0).clamp(0.0, 1.0);
+                let c = eval_curve_16(&profile.attack_pitch_cents, t_norm)
+                    * leg_scale
+                    * self.calibration.startup_glide_scale;
+                let b = eval_curve_16(&profile.attack_noise_burst, t_norm) * leg_scale * tail_fade;
+                let s = eval_curve_16(&profile.attack_subharmonic, t_norm)
+                    * leg_scale
+                    * self.calibration.startup_subharm_depth;
+                self.attack_age_s += 1.0 / fs;
+                (c, b, s, 1.0 - t_norm)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
 
         // Vibrato LFO coupled to CC11 Expression (blooms with expression)
         if self.active_note.is_some() && self.articulation == BowedArticulation::Legato {
@@ -1796,7 +2005,8 @@ impl SympBowedV3Engine {
         let midi_pitch = self.pitch_smoother.next()
             + self.pitch_bend_semitones
             + vib_semi
-            + self.micro_intonation_env;
+            + self.micro_intonation_env * micro_gate
+            + attack_cents * 0.01;
         let freq_hz = midi_note_to_hz(midi_pitch).clamp(fmin, fmax);
 
         // Bow position beta: 0.05 (sul ponticello) .. 0.32 (sul tasto) + subtle arm drift
@@ -1863,8 +2073,27 @@ impl SympBowedV3Engine {
             }
         };
 
-        // Effective string damping: slightly brighter under strong CC11 expression
-        let eff_damping = (damping - 0.12 * expr).clamp(0.04, 0.96);
+        // Effective pp-to-ff bow-pressure harmonic bloom:
+        // higher bow force & expression reduce string HF damping and open bridge & hair bandwidth
+        let bloom = self.calibration.bow_pressure_bloom.clamp(0.2, 2.5);
+        let dyn_drive =
+            (expr * (0.45 + 0.55 * bow_force_p) * (0.42 + 0.58 * self.note_velocity))
+                .clamp(0.0, 1.2);
+        let eff_damping = (damping * self.calibration.string_damp_scale
+            - bloom * 0.20 * (dyn_drive - 0.32))
+            .clamp(0.03, 0.96);
+        let bridge_cutoff_scale = (self.calibration.bridge_bright_scale
+            * (0.40 + 0.94 * dyn_drive * bloom))
+            .clamp(0.28, 2.2);
+        let hair_compliance_hz = (self.calibration.hair_compliance_hz
+            * (0.38 + 0.90 * dyn_drive * bloom))
+            .clamp(1100.0, 9500.0);
+
+        let rosin_trans_env = (attack_burst * 0.75 * gate
+            + self.bow_change_env * 1.15
+            + self.spiccato_env * 1.10
+            + self.string_cross_env * 0.95)
+            .clamp(0.0, 2.0);
 
         let bridge_sig = self.string.process_sample(
             &mut self.bow,
@@ -1877,13 +2106,58 @@ impl SympBowedV3Engine {
             eff_damping,
             stiffness,
             rosin + 0.25 * self.bow_change_env,
+            rosin_trans_env,
+            bridge_cutoff_scale,
+            hair_compliance_hz,
             active_bow,
             fs,
             &mut self.rng,
         );
 
-        let body_sig = self.body.process(bridge_sig);
-        let mixed = bridge_sig * (1.0 - body_mix) * 0.42 + body_sig * body_mix * 2.4;
+        // Track phase & fundamental RMS for PitchSyncResidualShaper + [0, 80 ms] subharmonic
+        self.osc_phase += TAU * freq_hz / fs;
+        if self.osc_phase >= TAU {
+            self.osc_phase -= TAU;
+        }
+        let sub_f0 = (0.5 * freq_hz).clamp(20.0, fs * 0.42);
+        self.sub_phase += TAU * sub_f0 / fs;
+        if self.sub_phase >= TAU {
+            self.sub_phase -= TAU;
+        }
+
+        let fund_pole = lp_pole((freq_hz * 1.35).clamp(40.0, fs * 0.40), fs);
+        self.fund_lp = (1.0 - fund_pole) * bridge_sig + fund_pole * self.fund_lp;
+        let fund_rms = self.fund_lp.abs() * 1.1;
+
+        let res_params = self.calibration.residual_params();
+        let rosin_res = if gate > 1e-4 {
+            self.residual_shaper.process(
+                white,
+                freq_hz,
+                self.osc_phase,
+                fund_rms,
+                rosin_trans_env,
+                (rosin * 2.2).clamp(0.0, 1.5),
+                &res_params,
+                fs,
+            )
+        } else {
+            0.0
+        };
+
+        let sub_sig = if attack_sub > 1e-5 {
+            attack_sub * fund_rms * self.sub_phase.sin()
+        } else {
+            0.0
+        };
+
+        let bridge_total = bridge_sig + rosin_res + sub_sig;
+        let ir_sig = self.body_ir.process_sample(bridge_total);
+        let modal_sig = self.body.process(bridge_total);
+        let ir_w = self.calibration.body_ir_mix.clamp(0.0, 1.0);
+        let modal_w = self.calibration.modal_body_mix.clamp(0.0, 1.5);
+        let body_combined = ir_sig * ir_w * 0.65 + modal_sig * modal_w * 2.2;
+        let mixed = bridge_total * (1.0 - body_mix) * 0.42 + body_combined * body_mix;
 
         if mixed.is_finite() {
             mixed
@@ -1891,6 +2165,8 @@ impl SympBowedV3Engine {
             self.string.clear();
             self.bow.clear();
             self.body.clear();
+            self.body_ir.clear();
+            self.residual_shaper.clear();
             0.0
         }
     }
@@ -1973,9 +2249,14 @@ impl SympInstrument for SympBowedV3Engine {
                 let next = BowedInstrument::from_index(v as usize);
                 if next != self.instrument {
                     self.instrument = next;
+                    self.calibration = BowedV3Calibration::for_instrument(next);
                     self.string.clear();
                     self.bow.clear();
                     self.body.update_coeffs(next, self.p_body_size, true);
+                    self.body_ir
+                        .load_ir_48k(bowed_body_ir_48k(next.as_index()), self.sample_rate);
+                    self.body_ir.clear();
+                    self.residual_shaper.clear();
                 }
             }
             1 => {
@@ -2092,8 +2373,13 @@ impl SympInstrument for SympBowedV3Engine {
 
         self.body.update_coeffs(p.instrument, p.body_size, inst_changed);
         if inst_changed {
+            self.calibration = BowedV3Calibration::for_instrument(p.instrument);
             self.string.clear();
             self.bow.clear();
+            self.body_ir
+                .load_ir_48k(bowed_body_ir_48k(p.instrument.as_index()), self.sample_rate);
+            self.body_ir.clear();
+            self.residual_shaper.clear();
         }
     }
 
@@ -2422,5 +2708,130 @@ mod tests {
             (0.60..=1.65).contains(&ratio),
             "96k/48k RMS drift: rms48={rms48}, rms96={rms96}, ratio={ratio}"
         );
+    }
+
+    #[test]
+    fn sustain_rosin_floor_le_minus_35_db_and_zero_alloc_model_switch() {
+        fn fft_mag_db_floor(samples: &[f32], f0_hz: f32, fs: f32) -> f32 {
+            let n = 4096usize;
+            let mut re = [0.0_f32; 4096];
+            let mut im = [0.0_f32; 4096];
+            for i in 0..n {
+                let w = 0.5 * (1.0 - (TAU * i as f32 / (n - 1) as f32).cos());
+                re[i] = samples[i] * w;
+            }
+            let mut j = 0usize;
+            for i in 1..n {
+                let mut bit = n >> 1;
+                while j & bit != 0 {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j ^= bit;
+                if i < j {
+                    re.swap(i, j);
+                }
+            }
+            let mut len = 2usize;
+            while len <= n {
+                let half = len >> 1;
+                let ang = -TAU / len as f32;
+                let (wlen_i, wlen_r) = ang.sin_cos();
+                let mut i = 0usize;
+                while i < n {
+                    let (mut wr, mut wi) = (1.0_f32, 0.0_f32);
+                    for k in 0..half {
+                        let e = i + k;
+                        let o = e + half;
+                        let tr = wr * re[o] - wi * im[o];
+                        let ti = wr * im[o] + wi * re[o];
+                        re[o] = re[e] - tr;
+                        im[o] = im[e] - ti;
+                        re[e] += tr;
+                        im[e] += ti;
+                        let nwr = wr * wlen_r - wi * wlen_i;
+                        wi = wr * wlen_i + wi * wlen_r;
+                        wr = nwr;
+                    }
+                    i += len;
+                }
+                len <<= 1;
+            }
+            let bin_hz = fs / n as f32;
+            let lo_b = ((0.80 * f0_hz / bin_hz) as usize).max(1);
+            let hi_b = ((1.20 * f0_hz / bin_hz) as usize).min(n / 2);
+            let mut f0_pk = 1e-12_f32;
+            for b in lo_b..=hi_b {
+                let m = (re[b] * re[b] + im[b] * im[b]).sqrt();
+                if m > f0_pk {
+                    f0_pk = m;
+                }
+            }
+            let mut res_e = 0.0_f32;
+            let mut res_cnt = 0usize;
+            for b in 1..=(n / 2) {
+                let f = b as f32 * bin_hz;
+                if f < 0.5 * f0_hz || f > 16_000.0 {
+                    continue;
+                }
+                let k_near = (f / f0_hz).round().max(1.0);
+                if (f - k_near * f0_hz).abs() > 0.24 * f0_hz {
+                    let m = (re[b] * re[b] + im[b] * im[b]).sqrt();
+                    res_e += m * m;
+                    res_cnt += 1;
+                }
+            }
+            let res_rms = (res_e / res_cnt.max(1) as f32).sqrt();
+            20.0 * (res_rms / f0_pk).max(1e-6).log10()
+        }
+
+        let fs = 48_000.0_f32;
+        for &(preset_idx, note, f0) in &[(0usize, 69u8, 440.0_f32), (7usize, 50u8, 146.83_f32)] {
+            let mut eng = SympBowedV3Engine::from_preset(fs, BowedV3Preset::ALL[preset_idx]);
+            eng.set_param(7, 0.0); // Vibrato Depth = 0
+            eng.set_param(14, 0.0); // Chamber Space = 0
+
+            let note_on = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn {
+                    note,
+                    velocity: 0.85,
+                },
+            }];
+            let mut out_l = [0.0_f32; 64];
+            let mut out_r = [0.0_f32; 64];
+            let mut sustain = [0.0_f32; 4096];
+            let mut s_pos = 0usize;
+
+            for blk in 0..320 {
+                let evs: &[SympEvent] = if blk == 0 { &note_on } else { &[] };
+                eng.process(evs, &mut out_l, &mut out_r);
+                if blk >= 256 && s_pos < 4096 {
+                    sustain[s_pos..s_pos + 64].copy_from_slice(&out_l);
+                    s_pos += 64;
+                }
+            }
+            let floor_db = fft_mag_db_floor(&sustain, f0, fs);
+            assert!(
+                floor_db <= -35.0,
+                "Preset {} sustain rosin floor too loud: {floor_db:.2} dB (> -35 dB)",
+                BowedV3Preset::ALL[preset_idx].name
+            );
+        }
+
+        // Verify zero-alloc model/preset switching across Violin, Viola, Cello, Contrabass
+        let mut eng = std::boxed::Box::new(SympBowedV3Engine::new(fs, BowedInstrument::Violin));
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+        crate::tests::assert_zero_allocs("SympBowedV3Engine::model_switch", || {
+            for inst_idx in 0..4 {
+                eng.set_param(0, inst_idx as f32);
+                eng.process(&[], &mut out_l, &mut out_r);
+            }
+            for p_idx in 0..BOWED_V3_PRESET_COUNT {
+                eng.load_preset(p_idx);
+                eng.process(&[], &mut out_l, &mut out_r);
+            }
+        });
     }
 }

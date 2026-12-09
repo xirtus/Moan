@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Project SYMP — Zero-dependency, zero-allocation physical & modal modeling DSP core.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -11,6 +12,7 @@ pub mod no_std_math;
 pub mod acoustic_v2;
 pub mod analog;
 pub mod band;
+pub mod body_ir;
 pub mod bow;
 pub mod bowed_v3;
 pub mod brass;
@@ -213,11 +215,20 @@ pub use winds_v3::{
     BoreGeometry, BoreProfile, SympWindsV3Engine, WindsV3Exciter, WindsV3Model, WindsV3Mute,
     WindsV3Preset, WINDS_V3_PARAM_COUNT, WINDS_V3_PARAM_SPECS, WINDS_V3_PRESET_COUNT,
 };
+pub use body_ir::{
+    bowed_acoustic_profile, bowed_body_ir_48k, ddsp_preset_profile, grand_piano_acoustic_profile,
+    grand_piano_ir_48k, winds_acoustic_profile, winds_body_ir_48k, AcousticTargetProfile,
+    BodyIrConvolver, PitchSyncResidualShaper, ResidualShaperParams, DDSP_ATTACK_KNOTS,
+    DDSP_RESIDUAL_BANDS, DDSP_TILT_BANDS, DEFAULT_IR_TAPS_48K, MAX_ACTIVE_IR_TAPS,
+    MAX_IR_TAPS_48K,
+};
 pub use ddsp_neural::{
-    parse_sympddsp_weights, preset_mlp_weights, DdspMlpDecoder, DdspMlpWeights, DdspPreset,
-    DdspWeightError, SympDdspEngine, DDSP_HARMONICS, DDSP_MAX_VOICES, DDSP_NOISE_BANDS,
-    DDSP_PARAM_COUNT, DDSP_PARAM_SPECS, DDSP_PRESET_COUNT, SYMPDDSP_BYTE_LEN, SYMPDDSP_MAGIC,
-    SYMPDDSP_VERSION,
+    parse_sympddsp_v2_into, parse_sympddsp_weights, preset_mlp_weights, DdspMlpDecoder,
+    DdspMlpWeights, DdspPreset, DdspV2Profile, DdspWeightError, SympDdspEngine, DDSP_HARMONICS,
+    DDSP_MAX_VOICES, DDSP_NOISE_BANDS, DDSP_PARAM_COUNT, DDSP_PARAM_SPECS, DDSP_PRESET_COUNT,
+    SYMPDDSP_BYTE_LEN, SYMPDDSP_MAGIC, SYMPDDSP_V2_ATTACK_KNOTS, SYMPDDSP_V2_FIXED_FLOATS,
+    SYMPDDSP_V2_HEADER_LEN, SYMPDDSP_V2_MAGIC, SYMPDDSP_V2_MAX_IR_TAPS, SYMPDDSP_V2_MIN_IR_TAPS,
+    SYMPDDSP_V2_RESIDUAL_BANDS, SYMPDDSP_V2_TILT_BANDS, SYMPDDSP_V2_VERSION, SYMPDDSP_VERSION,
 };
 pub use fdtd_plate::{
     FdtdBoundary, FdtdExciterKind, FdtdGrid16x16, FdtdPlatePreset, FdtdStepParams,
@@ -492,54 +503,75 @@ mod tests {
 
     #[test]
     fn all_16_symp_instruments_control_surface_presets_and_zero_trademarks() {
-        let sr = 48_000.0_f32;
-        let mut wave = SympWaveEngine::new(sr, WavePreset::cyber_lead());
-        let mut poly60 = SympPoly60Engine::new(sr, Poly60Preset::synthwave_pluck());
-        let mut monod = SympMonoDEngine::new(sr, MonoDPreset::sub_bass_1971());
-        let mut poly5 = SympPoly5Engine::new(sr, Poly5Preset::blade_swell());
-        let mut tine = SympTineEngine::new(sr, TinePreset::neo_soul_butter());
-        let mut grand = SympGrandEngine::new(sr, GrandPreset::concert_grand());
-        let mut guitar = SympGuitarEngine::new(sr, GuitarPreset::humbucker_vintage());
-        let mut bass = SympBassEngine::new(sr, BassPreset::split_coil_70s());
-        let mut fm6 = SympFm6Engine::new(sr, Fm6Preset::epiano_1());
-        let mut drums = SympDrumsEngine::new(sr, DrumKitPreset::studio_maple());
-        let mut cloud = SympCloudEngine::new(sr, CloudPreset::glass_cathedral());
-        let mut world = SympWorldEngine::new(sr, WorldPreset::samurai_shakuhachi());
-        let mut trombone = SympTromboneEngine::new(sr, TrombonePreset::orchestral_tenor());
-        let mut trumpet = SympTrumpetEngine::new(sr, TrumpetPreset::concert_bb());
-        let mut sax = SympSaxEngine::new(sr, SaxPreset::tenor_jazz());
-        let mut strings = SympStringsEngine::new(sr, StringsPreset::solo_violin());
+        const SR: f32 = 48_000.0_f32;
+        macro_rules! check_engine {
+            ($name:ident, $ctor:expr) => {{
+                #[inline(never)]
+                fn $name() {
+                    let mut eng = $ctor;
+                    verify_instrument_surface_and_trademarks(&mut eng);
+                }
+                $name();
+            }};
+        }
+        check_engine!(check_wave, SympWaveEngine::new(SR, WavePreset::cyber_lead()));
+        check_engine!(check_poly60, SympPoly60Engine::new(SR, Poly60Preset::synthwave_pluck()));
+        check_engine!(check_monod, SympMonoDEngine::new(SR, MonoDPreset::sub_bass_1971()));
+        check_engine!(check_poly5, SympPoly5Engine::new(SR, Poly5Preset::blade_swell()));
+        check_engine!(check_tine, SympTineEngine::new(SR, TinePreset::neo_soul_butter()));
+        check_engine!(check_grand, SympGrandEngine::new(SR, GrandPreset::concert_grand()));
+        check_engine!(check_guitar, SympGuitarEngine::new(SR, GuitarPreset::humbucker_vintage()));
+        check_engine!(check_bass, SympBassEngine::new(SR, BassPreset::split_coil_70s()));
+        check_engine!(check_fm6, SympFm6Engine::new(SR, Fm6Preset::epiano_1()));
+        check_engine!(check_drums, SympDrumsEngine::new(SR, DrumKitPreset::studio_maple()));
+        check_engine!(check_cloud, SympCloudEngine::new(SR, CloudPreset::glass_cathedral()));
+        check_engine!(check_world, SympWorldEngine::new(SR, WorldPreset::samurai_shakuhachi()));
+        check_engine!(check_trombone, SympTromboneEngine::new(SR, TrombonePreset::orchestral_tenor()));
+        check_engine!(check_trumpet, SympTrumpetEngine::new(SR, TrumpetPreset::concert_bb()));
+        check_engine!(check_sax, SympSaxEngine::new(SR, SaxPreset::tenor_jazz()));
+        check_engine!(check_strings, SympStringsEngine::new(SR, StringsPreset::solo_violin()));
+    }
 
-        let mut instruments: [&mut dyn SympInstrument; 16] = [
-            &mut wave,
-            &mut poly60,
-            &mut monod,
-            &mut poly5,
-            &mut tine,
-            &mut grand,
-            &mut guitar,
-            &mut bass,
-            &mut fm6,
-            &mut drums,
-            &mut cloud,
-            &mut world,
-            &mut trombone,
-            &mut trumpet,
-            &mut sax,
-            &mut strings,
-        ];
-
+    #[inline(never)]
+    fn verify_instrument_surface_and_trademarks(inst: &mut dyn SympInstrument) {
         const FORBIDDEN: &[&str] = &[
-            "swam", "modo", "juno", "moog", "prophet", "rhodes", "dx7",
-            "fender", "les paul", "p-bass", "j-bass", "miles",
-            "wurlitzer", "marshall", "ampeg", "suitcase",
+            "swam", "modo", "stradivari", "guarneri", "steinway", "yamaha", "selmer",
+            "vincent bach", "bach", "c.g. conn", "conn", "spitfire", "vsl", "kontakt",
+            "pianoteq", "juno", "moog", "prophet", "rhodes", "dx7", "fender",
+            "les paul", "p-bass", "j-bass", "miles", "wurlitzer", "marshall",
+            "ampeg", "suitcase",
         ];
+
+        fn contains_forbidden_token(text: &str, bad: &str) -> bool {
+            let lower = text.to_ascii_lowercase();
+            let bad_lower = bad.to_ascii_lowercase();
+            let text_tokens: std::vec::Vec<&str> = lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let bad_tokens: std::vec::Vec<&str> = bad_lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if bad_tokens.is_empty() || text_tokens.len() < bad_tokens.len() {
+                return false;
+            }
+            text_tokens
+                .windows(bad_tokens.len())
+                .any(|w| w == bad_tokens.as_slice())
+        }
+
+        // Verify ASCII word-bounded matching avoids false positives like "connect" for "conn"
+        assert!(!contains_forbidden_token("Harmonic Connect Disconnect", "conn"));
+        assert!(contains_forbidden_token("C.G. Conn Trumpet", "conn"));
+        assert!(contains_forbidden_token("C.G. Conn Trumpet", "c.g. conn"));
+        assert!(contains_forbidden_token("Vincent Bach Brass", "vincent bach"));
+        assert!(!contains_forbidden_token("Playback Engine", "bach"));
 
         let check_clean = |label: &str, text: &str| {
-            let lower = text.to_ascii_lowercase();
             for &bad in FORBIDDEN {
                 assert!(
-                    !lower.contains(bad),
+                    !contains_forbidden_token(text, bad),
                     "Forbidden trademark '{bad}' found in {label}: '{text}'"
                 );
             }
@@ -556,92 +588,122 @@ mod tests {
             kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 },
         }];
 
-        for inst in &mut instruments {
-            let id = inst.instrument_id();
-            let name = inst.display_name();
-            check_clean("instrument_id", id);
-            check_clean("display_name", name);
-            check_clean("category", inst.category());
+        let id = inst.instrument_id();
+        let name = inst.display_name();
+        check_clean("instrument_id", id);
+        check_clean("display_name", name);
+        check_clean("category", inst.category());
 
-            let specs = inst.param_specs();
+        let specs = inst.param_specs();
+        assert!(
+            specs.len() >= 10,
+            "{name} has only {} params (< 10)",
+            specs.len()
+        );
+
+        // Verify every parameter round-trips cleanly with 0 heap allocations
+        ALLOC_COUNT.with(|c| c.set(0));
+        TRACKING.with(|t| t.set(true));
+        for spec in specs {
+            let test_val = if spec.is_stepped {
+                spec.clamp((spec.min + spec.max) * 0.5)
+            } else {
+                spec.clamp(spec.min + (spec.max - spec.min) * 0.37)
+            };
+            inst.set_param(spec.id, test_val);
+            let got = inst.get_param(spec.id);
             assert!(
-                specs.len() >= 10,
-                "{name} has only {} params (< 10)",
-                specs.len()
+                (got - test_val).abs() <= 1e-3,
+                "{name} param {} ('{}') round-trip failed: set={test_val}, got={got}",
+                spec.id,
+                spec.name
             );
+        }
+        TRACKING.with(|t| t.set(false));
+        let param_allocs = ALLOC_COUNT.with(|c| c.get());
+        assert_eq!(param_allocs, 0, "{name} set_param/get_param performed {param_allocs} allocations");
 
-            // Verify every parameter round-trips cleanly with 0 heap allocations
+        for spec in specs {
+            check_clean("param_name", spec.name);
+        }
+
+        // Verify every factory preset loads with 0 allocs and renders finite, bounded audio
+        let pcount = inst.preset_count();
+        assert!(pcount >= 8, "{name} has only {pcount} presets (< 8)");
+
+        for idx in 0..pcount {
+            let meta = inst.preset_meta(idx);
+            check_clean("preset_name", meta.name);
+            check_clean("preset_category", meta.category);
+            check_clean("preset_author", meta.author);
+
             ALLOC_COUNT.with(|c| c.set(0));
             TRACKING.with(|t| t.set(true));
-            for spec in specs {
-                let test_val = if spec.is_stepped {
-                    spec.clamp((spec.min + spec.max) * 0.5)
-                } else {
-                    spec.clamp(spec.min + (spec.max - spec.min) * 0.37)
-                };
-                inst.set_param(spec.id, test_val);
-                let got = inst.get_param(spec.id);
-                assert!(
-                    (got - test_val).abs() <= 1e-3,
-                    "{name} param {} ('{}') round-trip failed: set={test_val}, got={got}",
-                    spec.id,
-                    spec.name
-                );
-            }
-            TRACKING.with(|t| t.set(false));
-            let param_allocs = ALLOC_COUNT.with(|c| c.get());
-            assert_eq!(param_allocs, 0, "{name} set_param/get_param performed {param_allocs} allocations");
 
-            for spec in specs {
-                check_clean("param_name", spec.name);
-            }
-
-            // Verify every factory preset loads with 0 allocs and renders finite, bounded audio
-            let pcount = inst.preset_count();
-            assert!(pcount >= 8, "{name} has only {pcount} presets (< 8)");
-
-            for idx in 0..pcount {
-                let meta = inst.preset_meta(idx);
-                check_clean("preset_name", meta.name);
-                check_clean("preset_category", meta.category);
-                check_clean("preset_author", meta.author);
-
-                ALLOC_COUNT.with(|c| c.set(0));
-                TRACKING.with(|t| t.set(true));
-
-                inst.load_preset(idx);
-                let evs = if id == "org.symp.drums" || id == "org.symp.bass" {
-                    &note_on
-                } else {
-                    &note_mid
-                };
-                let mut peak = 0.0_f32;
-                for blk in 0..16 {
-                    let e: &[SympEvent] = if blk == 0 { evs } else { &[] };
-                    inst.process(e, &mut out_l, &mut out_r);
-                    for (&l, &r) in out_l.iter().zip(out_r.iter()) {
-                        assert!(
-                            l.is_finite() && r.is_finite(),
-                            "{name} preset '{}' produced non-finite output",
-                            meta.name
-                        );
-                        peak = peak.max(l.abs()).max(r.abs());
-                    }
+            inst.load_preset(idx);
+            let evs = if id == "org.symp.drums" || id == "org.symp.bass" {
+                &note_on
+            } else {
+                &note_mid
+            };
+            let mut peak = 0.0_f32;
+            for blk in 0..16 {
+                let e: &[SympEvent] = if blk == 0 { evs } else { &[] };
+                inst.process(e, &mut out_l, &mut out_r);
+                for (&l, &r) in out_l.iter().zip(out_r.iter()) {
+                    assert!(
+                        l.is_finite() && r.is_finite(),
+                        "{name} preset '{}' produced non-finite output",
+                        meta.name
+                    );
+                    peak = peak.max(l.abs()).max(r.abs());
                 }
-
-                TRACKING.with(|t| t.set(false));
-                let allocs = ALLOC_COUNT.with(|c| c.get());
-                assert_eq!(
-                    allocs, 0,
-                    "{name} preset '{}' load_preset/process performed {allocs} allocations!",
-                    meta.name
-                );
-                assert!(
-                    peak <= 1.0,
-                    "{name} preset '{}' exceeded peak 1.0: peak={peak}",
-                    meta.name
-                );
             }
+
+            TRACKING.with(|t| t.set(false));
+            let allocs = ALLOC_COUNT.with(|c| c.get());
+            assert_eq!(
+                allocs, 0,
+                "{name} preset '{}' load_preset/process performed {allocs} allocations!",
+                meta.name
+            );
+            assert!(
+                peak <= 1.0,
+                "{name} preset '{}' exceeded peak 1.0: peak={peak}",
+                meta.name
+            );
         }
+    }
+
+    #[test]
+    fn v3_and_ddsp_engines_control_surface_presets_and_zero_trademarks() {
+        let sr = 48_000.0_f32;
+        #[inline(never)]
+        fn check_bowed(sr: f32) {
+            let mut eng = std::boxed::Box::new(SympBowedV3Engine::new(sr, BowedInstrument::Violin));
+            verify_instrument_surface_and_trademarks(eng.as_mut());
+        }
+        #[inline(never)]
+        fn check_winds(sr: f32) {
+            let mut eng = std::boxed::Box::new(SympWindsV3Engine::new(sr));
+            verify_instrument_surface_and_trademarks(eng.as_mut());
+        }
+        #[inline(never)]
+        fn check_grand(sr: f32) {
+            let mut eng = std::boxed::Box::new(SympUnsampledGrandEngine::new(
+                sr,
+                UnsampledGrandPreset::concert_grand_9ft(),
+            ));
+            verify_instrument_surface_and_trademarks(eng.as_mut());
+        }
+        #[inline(never)]
+        fn check_ddsp(sr: f32) {
+            let mut eng = std::boxed::Box::new(SympDdspEngine::new(sr, DdspPreset::SoloViolinNeural));
+            verify_instrument_surface_and_trademarks(eng.as_mut());
+        }
+        check_bowed(sr);
+        check_winds(sr);
+        check_grand(sr);
+        check_ddsp(sr);
     }
 }

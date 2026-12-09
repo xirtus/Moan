@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Project SYMP — Parameter schema, expressive MPE/CC curves, events, and lock-free UI telemetry.
 //!
 //! Designed with zero external dependencies and zero heap allocations in real-time structures
@@ -8,7 +9,7 @@
 #[cfg(test)]
 extern crate std;
 
-#[cfg(not(feature = "std"))]
+#[cfg(all(not(feature = "std"), not(test)))]
 mod no_std_math {
     pub trait FloatExt {
         fn abs(self) -> f32;
@@ -108,7 +109,7 @@ mod no_std_math {
     }
 }
 
-#[cfg(not(feature = "std"))]
+#[cfg(all(not(feature = "std"), not(test)))]
 use no_std_math::FloatExt;
 
 pub mod ui_skin;
@@ -239,7 +240,7 @@ impl ParamValues {
         self.values[id.index()] = norm.clamp(0.0, 1.0);
     }
 
-    /// Preset: Solo Violin (bright Stradivari-like body, expressive bow).
+    /// Preset: Solo Violin (bright classical Cremonese-style body, expressive bow).
     pub fn solo_violin() -> Self {
         Self::default()
     }

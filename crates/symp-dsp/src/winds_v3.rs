@@ -40,10 +40,190 @@ use symp_model::{
     midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument,
 };
 
+use crate::body_ir::{
+    winds_acoustic_profile, winds_body_ir_48k, BodyIrConvolver, PitchSyncResidualShaper,
+    ResidualShaperParams, DDSP_ATTACK_KNOTS,
+};
 use crate::primitives::{Adaa1Tanh, CytomicSvf, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
 use crate::smoother::Smoother;
 use crate::space::{soft_limit, FdnSpace};
+
+const WINDS_ATTACK_WINDOW_S: f32 = 0.080;
+
+#[inline]
+fn eval_curve_16(curve: &[f32; DDSP_ATTACK_KNOTS], t_norm: f32) -> f32 {
+    let pos = t_norm.clamp(0.0, 1.0) * ((DDSP_ATTACK_KNOTS - 1) as f32);
+    let idx = (pos as usize).min(DDSP_ATTACK_KNOTS - 2);
+    let frac = pos - (idx as f32);
+    curve[idx] + frac * (curve[idx + 1] - curve[idx])
+}
+
+/// Calibrated physics & residual-shaping parameters for [`SympWindsV3Engine`].
+///
+/// Exposed for closed-loop acoustic calibration via `moan-vibe-forge` without
+/// heap allocations on the audio thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindsV3Calibration {
+    /// Multiplier for bore round-trip reflection magnitude (clamped `< 0.995`).
+    pub refl_gain_scale: f32,
+    /// Multiplier for viscothermal bore-wall low-pass damping cutoff (`Hz`).
+    pub viscothermal_damp_scale: f32,
+    /// Multiplier for Benade open tone-hole radiation cutoff (`Hz`).
+    pub tonehole_cutoff_scale: f32,
+    /// Multiplier for reed/lip/jet exciter coupling slope.
+    pub exciter_slope_scale: f32,
+    /// Multiplier for *pp*-to-*ff* nonlinear brass/reed bloom.
+    pub shockwave_bloom_scale: f32,
+    /// Dynamic threshold `[0.1..=0.8]` above which nonlinear shockwave/beating bloom engages.
+    pub shockwave_threshold: f32,
+    /// Multiplier for `[0, 80 ms]` startup pitch scoop (decays strictly to `0.0` at `80 ms`).
+    pub scoop_cents_scale: f32,
+    /// Multiplier for `[0, 80 ms]` breath/tonguing attack noise burst.
+    pub attack_burst_scale: f32,
+    /// Sustain breath residual floor in dB relative to fundamental RMS (`<= -35.0 dB`).
+    pub residual_sustain_db: f32,
+    /// Transient breath/chiff burst gain on tonguing, key clicks, and onset.
+    pub residual_transient_gain: f32,
+    /// Pitch-tracking harmonic ceiling multiplier (`cutoff <= min(k_max * f0, ceiling_hz)`).
+    pub residual_k_max: f32,
+    /// Absolute sustain low-pass ceiling for breath turbulence (`Hz`).
+    pub residual_ceiling_hz: f32,
+    /// Pitch-synchronous AM modulation depth for breath turbulence.
+    pub residual_mod_depth: f32,
+    /// Dual L/R deconvolved body/bell IR wet blend (`0.0..=1.0`).
+    pub body_ir_mix: f32,
+    /// Parallel 3-band tonehole/bell formant emphasis (`0.2..=1.5`).
+    pub formant_mix: f32,
+}
+
+impl WindsV3Calibration {
+    /// Return the committed, M1/M3-calibrated physics profile for `model`.
+    pub const fn for_model(model: WindsV3Model) -> Self {
+        match model {
+            WindsV3Model::TenorSax => Self {
+                refl_gain_scale: 1.002,
+                viscothermal_damp_scale: 0.851,
+                tonehole_cutoff_scale: 1.087,
+                exciter_slope_scale: 1.058,
+                shockwave_bloom_scale: 0.75,
+                shockwave_threshold: 0.4175,
+                scoop_cents_scale: 1.0,
+                attack_burst_scale: 1.0,
+                residual_sustain_db: -37.5,
+                residual_transient_gain: 0.028,
+                residual_k_max: 6.0,
+                residual_ceiling_hz: 2600.0,
+                residual_mod_depth: 0.34,
+                body_ir_mix: 0.28,
+                formant_mix: 0.58,
+            },
+            WindsV3Model::AltoSax | WindsV3Model::SopranoSax => Self {
+                refl_gain_scale: 1.002,
+                viscothermal_damp_scale: 0.85,
+                tonehole_cutoff_scale: 1.05,
+                exciter_slope_scale: 0.98,
+                shockwave_bloom_scale: 0.80,
+                shockwave_threshold: 0.38,
+                scoop_cents_scale: 1.0,
+                attack_burst_scale: 0.95,
+                residual_sustain_db: -39.0,
+                residual_transient_gain: 0.028,
+                residual_k_max: 5.5,
+                residual_ceiling_hz: 2200.0,
+                residual_mod_depth: 0.34,
+                body_ir_mix: 0.34,
+                formant_mix: 0.84,
+            },
+            WindsV3Model::Clarinet | WindsV3Model::Oboe => Self {
+                refl_gain_scale: 1.0,
+                viscothermal_damp_scale: 0.88,
+                tonehole_cutoff_scale: 0.95,
+                exciter_slope_scale: 1.0,
+                shockwave_bloom_scale: 0.75,
+                shockwave_threshold: 0.42,
+                scoop_cents_scale: 0.85,
+                attack_burst_scale: 0.90,
+                residual_sustain_db: -40.0,
+                residual_transient_gain: 0.026,
+                residual_k_max: 5.5,
+                residual_ceiling_hz: 2100.0,
+                residual_mod_depth: 0.30,
+                body_ir_mix: 0.32,
+                formant_mix: 0.88,
+            },
+            WindsV3Model::Trumpet => Self {
+                refl_gain_scale: 1.002,
+                viscothermal_damp_scale: 1.36,
+                tonehole_cutoff_scale: 0.95,
+                exciter_slope_scale: 1.06,
+                shockwave_bloom_scale: 1.22,
+                shockwave_threshold: 0.22,
+                scoop_cents_scale: 1.0,
+                attack_burst_scale: 1.0,
+                residual_sustain_db: -39.0,
+                residual_transient_gain: 0.028,
+                residual_k_max: 6.5,
+                residual_ceiling_hz: 3600.0,
+                residual_mod_depth: 0.30,
+                body_ir_mix: 0.44,
+                formant_mix: 0.92,
+            },
+            WindsV3Model::Trombone | WindsV3Model::FrenchHorn | WindsV3Model::Tuba => Self {
+                refl_gain_scale: 1.000,
+                viscothermal_damp_scale: 0.82,
+                tonehole_cutoff_scale: 0.88,
+                exciter_slope_scale: 0.98,
+                shockwave_bloom_scale: 0.64,
+                shockwave_threshold: 0.44,
+                scoop_cents_scale: 1.0,
+                attack_burst_scale: 0.90,
+                residual_sustain_db: -40.5,
+                residual_transient_gain: 0.026,
+                residual_k_max: 5.5,
+                residual_ceiling_hz: 2400.0,
+                residual_mod_depth: 0.28,
+                body_ir_mix: 0.34,
+                formant_mix: 0.84,
+            },
+            WindsV3Model::ConcertFlute | WindsV3Model::Shakuhachi => Self {
+                refl_gain_scale: 1.0,
+                viscothermal_damp_scale: 0.88,
+                tonehole_cutoff_scale: 0.92,
+                exciter_slope_scale: 1.0,
+                shockwave_bloom_scale: 0.80,
+                shockwave_threshold: 0.45,
+                scoop_cents_scale: 1.0,
+                attack_burst_scale: 1.05,
+                residual_sustain_db: -36.5,
+                residual_transient_gain: 0.032,
+                residual_k_max: 6.5,
+                residual_ceiling_hz: 3600.0,
+                residual_mod_depth: 0.28,
+                body_ir_mix: 0.30,
+                formant_mix: 0.85,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn residual_params(&self) -> ResidualShaperParams {
+        ResidualShaperParams {
+            sustain_floor_db: self.residual_sustain_db.clamp(-60.0, -35.0),
+            transient_gain: self.residual_transient_gain.clamp(0.0, 0.5),
+            k_max: self.residual_k_max.clamp(2.0, 12.0),
+            ceiling_hz: self.residual_ceiling_hz.clamp(200.0, 4600.0),
+            mod_depth: self.residual_mod_depth.clamp(0.0, 0.75),
+            q: 0.78,
+        }
+    }
+}
+
+impl Default for WindsV3Calibration {
+    fn default() -> Self {
+        Self::for_model(WindsV3Model::TenorSax)
+    }
+}
 
 const MAX_BORE_DELAY: usize = 4096; // Supports down to ~24 Hz at 96 kHz
 const BORE_MASK: usize = MAX_BORE_DELAY - 1;
@@ -213,16 +393,16 @@ const BORE_GEOMETRIES: [BoreGeometry; WindsV3Model::COUNT] = [
         exciter: WindsV3Exciter::SingleReed,
         bore_profile: BoreProfile::Conical,
         pitch_range_hz: (98.0, 920.0),
-        tonehole_cutoff_hz: 1150.0,
-        viscothermal_damp_hz: 3200.0,
-        refl_gain: 0.945,
+        tonehole_cutoff_hz: 1120.0,
+        viscothermal_damp_hz: 3600.0,
+        refl_gain: 0.948,
         exciter_bias: 0.70,
-        exciter_slope: -0.44,
-        beating_thresh: 0.62,
-        formants: [(580.0, 2.2, 0.55), (1240.0, 2.6, 0.62), (2450.0, 2.4, 0.34)],
+        exciter_slope: -0.45,
+        beating_thresh: 0.46,
+        formants: [(580.0, 2.2, 0.50), (1240.0, 2.6, 0.54), (2450.0, 2.4, 0.28)],
         breath_noise_fc: 2400.0,
         breath_noise_gain: 0.085,
-        output_trim: 0.86,
+        output_trim: 0.94,
     },
     // 1: AltoSax — Medium conical bore, focused expressive upper-mid bite
     BoreGeometry {
@@ -293,16 +473,16 @@ const BORE_GEOMETRIES: [BoreGeometry; WindsV3Model::COUNT] = [
         exciter: WindsV3Exciter::LipValve,
         bore_profile: BoreProfile::FlaredBrass,
         pitch_range_hz: (155.0, 1450.0),
-        tonehole_cutoff_hz: 1450.0,
-        viscothermal_damp_hz: 4400.0,
-        refl_gain: 0.920,
+        tonehole_cutoff_hz: 1580.0,
+        viscothermal_damp_hz: 5600.0,
+        refl_gain: 0.942,
         exciter_bias: 0.16,
         exciter_slope: 1.15,
         beating_thresh: 0.24,
-        formants: [(720.0, 1.8, 0.42), (1380.0, 2.4, 0.68), (2650.0, 2.2, 0.52)],
+        formants: [(720.0, 1.8, 0.38), (1380.0, 2.4, 0.62), (2650.0, 2.2, 0.58)],
         breath_noise_fc: 1850.0,
         breath_noise_gain: 0.055,
-        output_trim: 0.92,
+        output_trim: 1.05,
     },
     // 6: Trombone — Wide cylindrical-to-flared slide bore, noble orchestral mid-low power
     BoreGeometry {
@@ -434,8 +614,8 @@ impl WindsV3Preset {
             vibrato_depth: 0.28,
             vibrato_rate_hz: 5.1,
             register_vent: 0.0,
-            bore_flare: 0.56,
-            tonehole_cutoff: 0.54,
+            bore_flare: 0.5235,
+            tonehole_cutoff: 0.5511,
             shockwave_brass: 0.45,
             mute_mode: WindsV3Mute::Open,
             mute_stem: 0.50,
@@ -602,8 +782,8 @@ impl WindsV3Preset {
             vibrato_depth: 0.18,
             vibrato_rate_hz: 5.3,
             register_vent: 0.0,
-            bore_flare: 0.62,
-            tonehole_cutoff: 0.58,
+            bore_flare: 0.52,
+            tonehole_cutoff: 0.48,
             shockwave_brass: 0.72,
             mute_mode: WindsV3Mute::Open,
             mute_stem: 0.50,
@@ -953,6 +1133,7 @@ struct ShockwaveSteepener {
     buf: [f32; SHOCK_DELAY_LEN],
     idx: usize,
     prev_p: f32,
+    dc_lp: f32,
     sat: Adaa1Tanh,
 }
 
@@ -962,6 +1143,7 @@ impl ShockwaveSteepener {
             buf: [0.0; SHOCK_DELAY_LEN],
             idx: 0,
             prev_p: 0.0,
+            dc_lp: 0.0,
             sat: Adaa1Tanh::new(),
         }
     }
@@ -970,6 +1152,7 @@ impl ShockwaveSteepener {
         self.buf.fill(0.0);
         self.idx = 0;
         self.prev_p = 0.0;
+        self.dc_lp = 0.0;
         self.sat.clear();
     }
 
@@ -980,7 +1163,7 @@ impl ShockwaveSteepener {
     fn process(&mut self, p: f32, shock_amt: f32) -> f32 {
         self.buf[self.idx] = p;
         let base_delay = 16.0_f32;
-        let mod_delay = (base_delay - 5.5 * shock_amt * p.clamp(-1.2, 1.2)).clamp(2.0, 30.0);
+        let mod_delay = (base_delay - 7.5 * shock_amt * p.clamp(-1.2, 1.2)).clamp(2.0, 30.0);
         let fl = mod_delay.floor();
         let i0 = self.idx.wrapping_sub(fl as usize) & SHOCK_MASK;
         let i1 = self.idx.wrapping_sub(fl as usize + 1) & SHOCK_MASK;
@@ -994,10 +1177,17 @@ impl ShockwaveSteepener {
         if shock_amt <= 1e-4 {
             return p;
         }
-        let drive = 1.0 + 2.8 * shock_amt;
-        let convective = warped + 0.55 * shock_amt * warped * dp;
-        let steep = self.sat.process((convective + 0.12 * shock_amt) * drive) / drive;
-        p * (1.0 - 0.65 * shock_amt) + steep * (0.65 * shock_amt + 0.35 * shock_amt * shock_amt)
+        let drive = 1.0 + 4.8 * shock_amt;
+        let convective = warped + 1.10 * shock_amt * warped * dp;
+        // Scale to normalized wave amplitude so Burgers/tanh steepening generates
+        // rich 2f0..10f0 brass harmonics across low/mid registers (C4, G4) as well as C5..G5.
+        let shaped_in = convective * 3.0 + 1.15 * shock_amt * (convective * convective * 3.5);
+        let raw_steep = self.sat.process((shaped_in + 0.16 * shock_amt) * drive)
+            / (2.4 * (1.0 + 0.55 * shock_amt));
+        // Remove DC rectification offset produced by asymmetric squared term cleanly
+        self.dc_lp = 0.996 * self.dc_lp + 0.004 * raw_steep;
+        let steep = raw_steep - self.dc_lp;
+        p * (1.0 - 0.76 * shock_amt) + steep * (0.76 * shock_amt + 0.42 * shock_amt * shock_amt)
     }
 }
 
@@ -1121,11 +1311,13 @@ impl ToneHoleRadiationLattice {
         geom: &BoreGeometry,
         bore_flare: f32,
         tonehole_ctrl: f32,
+        tonehole_scale: f32,
+        formant_mix: f32,
         fs: f32,
     ) -> (f32, f32) {
         // Benade open tone-hole radiation high-pass lattice
-        let cut_fc = (geom.tonehole_cutoff_hz * (0.60 + 0.85 * tonehole_ctrl))
-            .clamp(160.0, fs * 0.40);
+        let cut_fc = (geom.tonehole_cutoff_hz * tonehole_scale * (0.60 + 0.85 * tonehole_ctrl))
+            .clamp(140.0, fs * 0.40);
         let pole_rad = lp_pole(cut_fc, fs);
         self.rad_hp_lp = (1.0 - pole_rad) * p_bore + pole_rad * self.rad_hp_lp;
         let hp_rad = p_bore - self.rad_hp_lp;
@@ -1143,11 +1335,20 @@ impl ToneHoleRadiationLattice {
                 fs,
             ) * g;
         }
+        let f_scaled = f_sum * formant_mix;
 
         // Bell direct radiation favors higher-frequency directivity + formants
-        let bell_direct = hp_rad * 0.52 + self.rad_hp_lp * 0.34 + f_sum * 0.58;
-        // Tone-hole / body radiation is warmer and radiates omni-directionally
-        let hole_radiate = self.rad_hp_lp * 0.46 + hp_rad * 0.26 + f_sum * 0.44;
+        let (bell_direct, hole_radiate) = if geom.bore_profile == BoreProfile::FlaredBrass {
+            (
+                hp_rad * 0.64 + self.rad_hp_lp * 0.22 + f_scaled * 0.74,
+                self.rad_hp_lp * 0.28 + hp_rad * 0.42 + f_scaled * 0.54,
+            )
+        } else {
+            (
+                hp_rad * 0.48 + self.rad_hp_lp * 0.42 + f_scaled * 0.56,
+                self.rad_hp_lp * 0.52 + hp_rad * 0.24 + f_scaled * 0.44,
+            )
+        };
         (bell_direct, hole_radiate)
     }
 
@@ -1159,12 +1360,14 @@ impl ToneHoleRadiationLattice {
         geom: &BoreGeometry,
         bore_flare: f32,
         breath_dyn: f32,
+        damp_scale: f32,
         fs: f32,
     ) -> (f32, f32) {
         let damp_fc = (geom.viscothermal_damp_hz
+            * damp_scale
             * (0.62 + 0.85 * bore_flare)
-            * (0.75 + 0.45 * breath_dyn))
-            .clamp(350.0, fs * 0.42);
+            * (0.58 + 0.78 * breath_dyn))
+            .clamp(320.0, fs * 0.42);
         let pole_refl = lp_pole(damp_fc, fs);
         self.refl_lp = (1.0 - pole_refl) * delayed + pole_refl * self.refl_lp;
         (self.refl_lp, pole_refl)
@@ -1286,10 +1489,16 @@ pub struct SympWindsV3Engine {
     last_bore_p: f32,
     last_refl_pole: f32,
 
-    // Breath chiff & attack transient filters
-    breath_svf: CytomicSvf,
-    chiff_svf: CytomicSvf,
+    // Breath chiff & pitch-synchronous residual shaping + dual L/R body IR
+    residual_shaper: PitchSyncResidualShaper,
+    body_ir_l: BodyIrConvolver,
+    body_ir_r: BodyIrConvolver,
+    calibration: WindsV3Calibration,
     key_click_lp: f32,
+    osc_phase: f32,
+    fund_lp: f32,
+    attack_age_s: f32,
+    legato_attack: bool,
 
     // Directional stereo decorrelation micro-delay & FDN room space
     decorr_buf: [f32; STEREO_DECORR_LEN],
@@ -1373,9 +1582,15 @@ impl SympWindsV3Engine {
             conical_hp_lp: 0.0,
             last_bore_p: 0.0,
             last_refl_pole: lp_pole(3200.0, fs),
-            breath_svf: CytomicSvf::new(),
-            chiff_svf: CytomicSvf::new(),
+            residual_shaper: PitchSyncResidualShaper::new(fs),
+            body_ir_l: BodyIrConvolver::with_ir_48k(winds_body_ir_48k(p.model.as_index()), fs),
+            body_ir_r: BodyIrConvolver::with_ir_48k(winds_body_ir_48k(p.model.as_index()), fs),
+            calibration: WindsV3Calibration::for_model(p.model),
             key_click_lp: 0.0,
+            osc_phase: 0.0,
+            fund_lp: 0.0,
+            attack_age_s: WINDS_ATTACK_WINDOW_S,
+            legato_attack: false,
             decorr_buf: [0.0; STEREO_DECORR_LEN],
             decorr_idx: 0,
             space: FdnSpace::new(fs),
@@ -1443,6 +1658,16 @@ impl SympWindsV3Engine {
         self.model
     }
 
+    #[inline]
+    pub fn calibration(&self) -> &WindsV3Calibration {
+        &self.calibration
+    }
+
+    #[inline]
+    pub fn set_calibration(&mut self, cal: WindsV3Calibration) {
+        self.calibration = cal;
+    }
+
     fn clear_acoustic_state(&mut self) {
         self.bore_delay.clear();
         self.jet_delay.clear();
@@ -1457,9 +1682,12 @@ impl SympWindsV3Engine {
         self.jet_sat.clear();
         self.conical_hp_lp = 0.0;
         self.last_bore_p = 0.0;
-        self.breath_svf.clear();
-        self.chiff_svf.clear();
+        self.residual_shaper.clear();
+        self.body_ir_l.clear();
+        self.body_ir_r.clear();
         self.key_click_lp = 0.0;
+        self.osc_phase = 0.0;
+        self.fund_lp = 0.0;
         self.decorr_buf.fill(0.0);
         self.decorr_idx = 0;
     }
@@ -1467,6 +1695,13 @@ impl SympWindsV3Engine {
     fn apply_preset_immediate(&mut self, p: WindsV3Preset) {
         self.model = p.model;
         self.mute_mode = p.mute_mode;
+        self.calibration = WindsV3Calibration::for_model(p.model);
+        let ir = winds_body_ir_48k(p.model.as_index());
+        self.body_ir_l.load_ir_48k(ir, self.sample_rate);
+        self.body_ir_r.load_ir_48k(ir, self.sample_rate);
+        self.body_ir_l.clear();
+        self.body_ir_r.clear();
+        self.residual_shaper.clear();
         self.p_breath_pressure = p.breath_pressure;
         self.p_embouchure_bite = p.embouchure_bite;
         self.p_subtone_air = p.subtone_air;
@@ -1508,6 +1743,10 @@ impl SympWindsV3Engine {
         self.loop_dc.set_sample_rate(fs, 14.0);
         self.out_dc_l.set_sample_rate(fs, 16.0);
         self.out_dc_r.set_sample_rate(fs, 16.0);
+        self.residual_shaper.set_sample_rate(fs);
+        let ir = winds_body_ir_48k(self.model.as_index());
+        self.body_ir_l.load_ir_48k(ir, fs);
+        self.body_ir_r.load_ir_48k(ir, fs);
         self.space = FdnSpace::new(fs);
 
         self.s_breath.set_time_ms(5.0, fs);
@@ -1545,6 +1784,8 @@ impl SympWindsV3Engine {
         self.growl_phase = 0.0;
         self.flutter_phase = 0.0;
         self.human_drift_lp = 0.0;
+        self.attack_age_s = WINDS_ATTACK_WINDOW_S;
+        self.legato_attack = false;
     }
 
     fn note_on(&mut self, note: u8, velocity: f32) {
@@ -1570,6 +1811,8 @@ impl SympWindsV3Engine {
             };
             self.tongue_env = 0.28 * self.p_tonguing_attack;
             self.key_click_env = 0.85;
+            self.attack_age_s = 0.045;
+            self.legato_attack = true;
             self.vibrato_onset *= 0.45;
         } else {
             self.pitch_sm.reset(self.target_midi);
@@ -1582,6 +1825,8 @@ impl SympWindsV3Engine {
             self.tongue_env = (0.40 + 0.60 * self.note_velocity) * self.p_tonguing_attack;
             self.legato_dip_env = 0.0;
             self.key_click_env = 0.75;
+            self.attack_age_s = 0.0;
+            self.legato_attack = false;
             self.vibrato_onset = 0.0;
 
             let attack_ms = match self.model {
@@ -1751,12 +1996,32 @@ impl SympWindsV3Engine {
         let flutter_wave = (self.flutter_phase * TAU).sin();
         let flutter_am = 1.0 - flutter * 0.50 * (0.5 + 0.5 * flutter_wave);
 
-        // Startup embouchure scoop
-        let scoop_semi = match geom.exciter {
-            WindsV3Exciter::LipValve => -0.16 * self.scoop_env,
-            WindsV3Exciter::AirJet => -0.18 * self.scoop_env,
-            WindsV3Exciter::SingleReed => -0.14 * self.scoop_env,
+        // Startup embouchure scoop + M1/M2 [0, 80 ms] trajectory (decays strictly to 0.0 by 80 ms)
+        let profile = winds_acoustic_profile(self.model.as_index());
+        let (scoop_gate, attack_cents, attack_burst) = if self.attack_age_s < WINDS_ATTACK_WINDOW_S
+        {
+            let t_norm = (self.attack_age_s / WINDS_ATTACK_WINDOW_S).clamp(0.0, 1.0);
+            let leg_scale = if self.legato_attack { 0.25 } else { 1.0 };
+            let tail_fade = ((1.0 - t_norm) * 4.0).clamp(0.0, 1.0);
+            let c = eval_curve_16(&profile.attack_pitch_cents, t_norm)
+                * leg_scale
+                * self.calibration.scoop_cents_scale;
+            let b = eval_curve_16(&profile.attack_noise_burst, t_norm)
+                * leg_scale
+                * tail_fade
+                * self.calibration.attack_burst_scale;
+            self.attack_age_s += 1.0 / fs;
+            (1.0 - t_norm, c, b)
+        } else {
+            (0.0, 0.0, 0.0)
         };
+
+        let scoop_semi = match geom.exciter {
+            WindsV3Exciter::LipValve => -0.16 * self.scoop_env * scoop_gate,
+            WindsV3Exciter::AirJet => -0.18 * self.scoop_env * scoop_gate,
+            WindsV3Exciter::SingleReed => -0.14 * self.scoop_env * scoop_gate,
+        } * self.calibration.scoop_cents_scale
+            + attack_cents * 0.01;
 
         let (f_lo, f_hi) = geom.pitch_range_hz;
         let midi_pitch =
@@ -1791,6 +2056,34 @@ impl SympWindsV3Engine {
 
         // Exact phase-delay compensation for viscothermal 1-pole LP in the waveguide loop
         let lp_delay = lp_phase_delay_samples(self.last_refl_pole, target_freq, fs);
+        let eff_refl_gain = (geom.refl_gain * self.calibration.refl_gain_scale).clamp(0.80, 0.994);
+        let damp_scale = self.calibration.viscothermal_damp_scale.clamp(0.25, 2.0);
+        let slope_scale = self.calibration.exciter_slope_scale.clamp(0.50, 1.60);
+        let res_params = self.calibration.residual_params();
+
+        // Advance excitation cycle phase & compute pitch-synchronous 24 dB/oct residual shaper
+        self.osc_phase += TAU * target_freq / fs;
+        if self.osc_phase >= TAU {
+            self.osc_phase -= TAU;
+        }
+        let fund_pole = lp_pole((target_freq * 1.35).clamp(40.0, fs * 0.40), fs);
+        self.fund_lp = (1.0 - fund_pole) * self.last_bore_p + fund_pole * self.fund_lp;
+        let fund_rms = self.fund_lp.abs() * 1.1;
+
+        let res_trans_env =
+            (self.tongue_env * 0.60 + self.key_click_env * 0.25 + attack_burst * 0.25 * gate)
+                .clamp(0.0, 1.5);
+        let res_depth = ((0.35 + 0.65 * subtone) * gate).clamp(0.0, 1.2);
+        let shaped_res = self.residual_shaper.process(
+            white,
+            target_freq,
+            self.osc_phase,
+            fund_rms,
+            res_trans_env,
+            res_depth,
+            &res_params,
+            fs,
+        );
 
         // ====================================================================
         // Dedicated Physical Exciter + Bore Waveguide Loop
@@ -1801,13 +2094,19 @@ impl SympWindsV3Engine {
                 let bore_d = if is_cyl {
                     (0.5 * period - lp_delay - 0.5).clamp(2.0, (MAX_BORE_DELAY - 16) as f32)
                 } else {
-                    (period - lp_delay - 0.5).clamp(2.0, (MAX_BORE_DELAY - 16) as f32)
+                    // Compensate subtle phase lead from conical radiation tilt & reed compliance
+                    (period * 1.006 - lp_delay - 0.5).clamp(2.0, (MAX_BORE_DELAY - 16) as f32)
                 };
 
                 let delayed = self.bore_delay.read_thiran(bore_d);
-                let (refl_lp, pole_used) =
-                    self.tonehole
-                        .process_loop_refl(delayed, &geom, bore_flare, raw_dyn, fs);
+                let (refl_lp, pole_used) = self.tonehole.process_loop_refl(
+                    delayed,
+                    &geom,
+                    bore_flare,
+                    raw_dyn,
+                    damp_scale,
+                    fs,
+                );
                 self.last_refl_pole = pole_used;
 
                 // Register-vent shunt tap attenuates fundamental when partially open
@@ -1820,34 +2119,47 @@ impl SympWindsV3Engine {
 
                 // Cylindrical bore inverts pressure at open end (-1); conical bore preserves (+1)
                 let p_minus = if is_cyl {
-                    -geom.refl_gain * (refl_lp - vent_tap)
+                    -eff_refl_gain * (refl_lp - vent_tap)
                 } else {
-                    // Conical spherical-wave subtle high-pass radiation tilt
-                    let con_pole = lp_pole(target_freq * 0.42, fs);
+                    // Conical spherical-wave subtle high-pass radiation tilt (preserve f0 stability at pp)
+                    let con_pole = lp_pole(target_freq * 0.38, fs);
                     self.conical_hp_lp =
                         (1.0 - con_pole) * refl_lp + con_pole * self.conical_hp_lp;
-                    let conical_wave = refl_lp - 0.14 * self.conical_hp_lp;
-                    geom.refl_gain * (conical_wave - vent_tap)
+                    let conical_wave = refl_lp - 0.08 * self.conical_hp_lp;
+                    eff_refl_gain * (conical_wave - vent_tap)
                 };
 
-                // Embouchure bite couples to breath pressure; subtone softens reed stiffness
+                // Embouchure bite couples to breath pressure; subtone softens reed stiffness.
+                // Scale p_mouth into the active Smith reed reflection regime across pp..ff so
+                // neither pp under-oscillates nor ff enters the +1.0 closed-reed deadzone.
+                let p_reed_breath =
+                    gate * (0.42 + 0.34 * raw_dyn) * breath_am * growl_am * flutter_am;
                 let p_mouth =
-                    p_breath * (0.78 + 0.22 * embouchure) + 0.028 * white * (0.4 + subtone) * gate;
+                    p_reed_breath * (0.60 + 0.14 * embouchure) + shaped_res * (0.14 + 0.24 * subtone);
                 let dp = p_minus - p_mouth;
 
                 // Single/Double reed reflection table with smooth mouthpiece facing beating
                 let eff_offset = (geom.exciter_bias - 0.10 * (embouchure - 0.5) + 0.06 * subtone)
                     .clamp(0.45, 0.85);
-                let eff_slope = (geom.exciter_slope * (0.85 + 0.42 * embouchure)
+                let eff_slope = (geom.exciter_slope
+                    * slope_scale
+                    * (0.85 + 0.42 * embouchure)
                     * (1.0 - 0.18 * subtone))
                     .clamp(-0.78, -0.24);
                 let reed_refl = (eff_offset + eff_slope * dp).clamp(-1.0, 1.0);
 
-                // Smooth asymmetric mouthpiece facing beating saturation
+                // Smooth asymmetric mouthpiece facing beating saturation (amplitude-preserving pp-to-ff bloom)
                 let mut p_plus = p_mouth + dp * reed_refl;
-                let beat_drive = 1.0 + 1.4 * shockwave_ctrl * (0.5 + 0.5 * embouchure);
-                if p_plus.abs() > geom.beating_thresh {
-                    p_plus = self.loop_sat.process(p_plus * beat_drive) / beat_drive;
+                let reed_bloom = (((raw_dyn - self.calibration.shockwave_threshold)
+                    / (1.0 - self.calibration.shockwave_threshold).max(0.1))
+                .clamp(0.0, 1.0))
+                    * self.calibration.shockwave_bloom_scale;
+                let beat_drive = 1.0 + 2.25 * shockwave_ctrl * reed_bloom * (0.5 + 0.5 * embouchure);
+                if p_plus.abs() > geom.beating_thresh * 0.65 {
+                    let drive = beat_drive.sqrt();
+                    let asym = 0.20 * (beat_drive - 1.0);
+                    let shaped = self.loop_sat.process(p_plus * drive + asym) - asym * 0.5;
+                    p_plus = shaped / (1.0 + 0.10 * (drive - 1.0));
                 }
                 let p_in = self.loop_sat.process(self.loop_dc.process(p_plus) * 1.12);
                 self.bore_delay.push(p_in);
@@ -1856,36 +2168,49 @@ impl SympWindsV3Engine {
 
             WindsV3Exciter::LipValve => {
                 // Brass bore: full-period standing wave + 2-DOF mass-spring lip valve + NESS shockwave.
-                // Compensate the ~0.125-cycle phase lead introduced by the resonant outward-striking lip valve.
+                // Compensate the ~0.150-cycle phase lead introduced by the resonant outward-striking lip valve.
                 let bore_d =
-                    (period * 1.125 - lp_delay - 0.5).clamp(2.0, (MAX_BORE_DELAY - 16) as f32);
+                    (period * 1.150 - lp_delay - 0.5).clamp(2.0, (MAX_BORE_DELAY - 16) as f32);
                 let delayed = self.bore_delay.read_thiran(bore_d);
-                let (refl_lp, pole_used) =
-                    self.tonehole
-                        .process_loop_refl(delayed, &geom, bore_flare, raw_dyn, fs);
+                let (refl_lp, pole_used) = self.tonehole.process_loop_refl(
+                    delayed,
+                    &geom,
+                    bore_flare,
+                    raw_dyn,
+                    damp_scale,
+                    fs,
+                );
                 self.last_refl_pole = pole_used;
 
-                let p_bore_refl = geom.refl_gain * refl_lp;
+                let p_bore_refl = eff_refl_gain * refl_lp;
 
-                // 2-DOF mass-spring lip valve driven by breath pressure & bore pressure
-                let p_mouth = p_breath * (0.88 + 0.30 * raw_dyn) + 0.026 * white * gate;
+                // 2-DOF mass-spring lip valve driven by breath pressure & shaped turbulence (no raw white).
+                // Smooth low-dynamic lip-buzz coupling keeps combined pp (vel=0.25, CC11=0.25) cleanly above threshold
+                // without shifting mf/ff timbre or shockwave bloom.
+                let lip_pp_boost = 1.0 + 0.75 * (1.0 - raw_dyn) * (1.0 - raw_dyn);
+                let p_mouth =
+                    p_breath * (1.02 + 0.24 * raw_dyn) * lip_pp_boost + shaped_res * 0.10;
                 let u_lip = self.lip_valve.step(
                     p_mouth,
                     p_bore_refl,
                     target_freq,
                     embouchure,
-                    geom.exciter_bias * (0.78 + 0.48 * raw_dyn),
+                    geom.exciter_bias * (1.14 + 0.08 * raw_dyn),
                     geom.beating_thresh,
                     fs,
                 );
 
-                let coupled = p_bore_refl + geom.exciter_slope * 0.48 * u_lip;
+                let coupled = p_bore_refl + geom.exciter_slope * slope_scale * 0.48 * u_lip;
                 let p_in = self.loop_sat.process(self.loop_dc.process(coupled) * 1.08);
                 self.bore_delay.push(p_in);
 
-                // Nonlinear brass shockwave steepening on propagating wave (velvet pp -> brassy ff)
-                let shock_amt =
-                    (((raw_dyn - 0.42) / 0.58).clamp(0.0, 1.0)).powf(1.5) * shockwave_ctrl;
+                // Calibrated nonlinear brass shockwave steepening on propagating wave (velvet pp -> brassy ff)
+                let thresh = self.calibration.shockwave_threshold.clamp(0.10, 0.80);
+                let shock_amt = ((((raw_dyn - thresh) / (1.0 - thresh).max(0.1)).clamp(0.0, 1.0))
+                    .powf(1.15)
+                    * shockwave_ctrl
+                    * self.calibration.shockwave_bloom_scale)
+                    .clamp(0.0, 1.0);
                 self.shockwave.process(p_in, shock_amt)
             }
 
@@ -1893,9 +2218,14 @@ impl SympWindsV3Engine {
                 // Open-open cylindrical / notched bamboo bore + phase-aligned air-jet delay line
                 let bore_d = (period - lp_delay - 0.5).clamp(2.0, (MAX_BORE_DELAY - 16) as f32);
                 let delayed = self.bore_delay.read_thiran(bore_d);
-                let (refl_lp, pole_used) =
-                    self.tonehole
-                        .process_loop_refl(delayed, &geom, bore_flare, raw_dyn, fs);
+                let (refl_lp, pole_used) = self.tonehole.process_loop_refl(
+                    delayed,
+                    &geom,
+                    bore_flare,
+                    raw_dyn,
+                    damp_scale,
+                    fs,
+                );
                 self.last_refl_pole = pole_used;
 
                 // Jet travel delay: 0.5 * period with inverted bore feedback => 0 rad phase error at f0!
@@ -1904,7 +2234,7 @@ impl SympWindsV3Engine {
 
                 // Smooth bounded jet-labium deflection nonlinearity (tanh - cubic vortex)
                 let j_clamped = u_jet.clamp(-1.4, 1.4);
-                let jet_nl = self.jet_sat.process(j_clamped * geom.exciter_slope)
+                let jet_nl = self.jet_sat.process(j_clamped * geom.exciter_slope * slope_scale)
                     - 0.22 * j_clamped * j_clamped * j_clamped;
 
                 // Overblow vortex boosts 2nd-harmonic symmetry breaking
@@ -1914,13 +2244,13 @@ impl SympWindsV3Engine {
                     0.0
                 };
 
-                // Breath chiff turbulence feeds directly into the air jet
+                // Pitch-synchronous shaped chiff turbulence feeds the air jet (no raw white hiss)
                 let jet_in = p_breath * (0.52 + 0.24 * embouchure)
-                    + white * (0.045 + 0.08 * subtone) * gate
+                    + shaped_res * (0.55 + 0.85 * subtone)
                     - 0.62 * refl_lp;
                 self.jet_delay.push(jet_in.clamp(-2.0, 2.0));
 
-                let bore_in = geom.refl_gain * 0.84 * refl_lp + 0.44 * (jet_nl + vortex);
+                let bore_in = eff_refl_gain * 0.84 * refl_lp + 0.44 * (jet_nl + vortex);
                 let p_in = self.loop_sat.process(self.loop_dc.process(bore_in) * 1.06);
                 self.bore_delay.push(p_in);
                 p_in
@@ -1930,44 +2260,29 @@ impl SympWindsV3Engine {
         self.last_bore_p = p_bore_out;
 
         // ====================================================================
-        // Tone-Hole & Bell Formant Radiation + Breath Chiff + Mechanical Click
+        // Tone-Hole & Bell Formant Radiation + Shaped Residual + Dual Body IR
         // ====================================================================
         let (bell_sig, hole_sig) = self.tonehole.process_radiation(
             p_bore_out,
             &geom,
             bore_flare,
             tonehole_ctrl,
+            self.calibration.tonehole_cutoff_scale.clamp(0.30, 1.80),
+            self.calibration.formant_mix.clamp(0.15, 1.60),
             fs,
         );
 
-        // Shaped breath air / subtone / flute chiff turbulence
-        let breath_filtered = self.breath_svf.process(
-            white,
-            geom.breath_noise_fc * (0.80 + 0.40 * bore_flare),
-            1.8,
-            SvfMode::Bp12,
-            fs,
-        );
-        let chiff_burst = self.chiff_svf.process(
-            white,
-            (geom.breath_noise_fc * 1.25).min(fs * 0.40),
-            2.2,
-            SvfMode::Bp12,
-            fs,
-        ) * self.tongue_env;
-
-        // Subtle padded key-click / valve micro-transient
+        // Subtle padded key-click / valve micro-transient (decays with key_click_env tau = 4 ms)
         let click_pole = lp_pole(1100.0, fs);
         self.key_click_lp =
             (1.0 - click_pole) * (white * self.key_click_env) + click_pole * self.key_click_lp;
         let mech_click = match geom.exciter {
-            WindsV3Exciter::SingleReed => self.key_click_lp * 0.018,
-            WindsV3Exciter::AirJet => self.key_click_lp * 0.014,
-            WindsV3Exciter::LipValve => self.key_click_lp * 0.010,
+            WindsV3Exciter::SingleReed => self.key_click_lp * 0.016,
+            WindsV3Exciter::AirJet => self.key_click_lp * 0.012,
+            WindsV3Exciter::LipValve => self.key_click_lp * 0.009,
         };
 
-        let air_gain = geom.breath_noise_gain * (0.35 + 1.65 * subtone) * gate * (0.4 + 0.6 * raw_dyn);
-        let air_layer = breath_filtered * air_gain + chiff_burst * 0.065 * gate + mech_click;
+        let air_layer = shaped_res * 0.85 + mech_click;
 
         // Apply brass mute stage (active for LipValve instruments when mute != Open)
         let (bell_post, hole_post) = if geom.exciter == WindsV3Exciter::LipValve
@@ -2006,8 +2321,15 @@ impl SympWindsV3Engine {
             + air_layer)
             * trim;
 
-        let out_l = self.out_dc_l.process(raw_l);
-        let out_r = self.out_dc_r.process(raw_r);
+        // Dual L/R deconvolved body/bell impulse response convolution prior to stereo room
+        let ir_l = self.body_ir_l.process_sample(raw_l);
+        let ir_r = self.body_ir_r.process_sample(raw_r);
+        let ir_mix = self.calibration.body_ir_mix.clamp(0.0, 1.0);
+        let body_l = raw_l * (1.0 - ir_mix) + ir_l * ir_mix;
+        let body_r = raw_r * (1.0 - ir_mix) + ir_r * ir_mix;
+
+        let out_l = self.out_dc_l.process(body_l);
+        let out_r = self.out_dc_r.process(body_r);
         if out_l.is_finite() && out_r.is_finite() {
             (out_l, out_r)
         } else {
@@ -2103,6 +2425,10 @@ impl SympInstrument for SympWindsV3Engine {
                 let next = WindsV3Model::from_index(v as usize);
                 if next != self.model {
                     self.model = next;
+                    self.calibration = WindsV3Calibration::for_model(next);
+                    let ir = winds_body_ir_48k(next.as_index());
+                    self.body_ir_l.load_ir_48k(ir, self.sample_rate);
+                    self.body_ir_r.load_ir_48k(ir, self.sample_rate);
                     self.clear_acoustic_state();
                 }
             }
@@ -2241,6 +2567,10 @@ impl SympInstrument for SympWindsV3Engine {
         self.s_master.set_target(p.master);
 
         if model_changed {
+            self.calibration = WindsV3Calibration::for_model(p.model);
+            let ir = winds_body_ir_48k(p.model.as_index());
+            self.body_ir_l.load_ir_48k(ir, self.sample_rate);
+            self.body_ir_r.load_ir_48k(ir, self.sample_rate);
             self.clear_acoustic_state();
         } else if mute_changed {
             self.mute_filter.clear();
@@ -2408,18 +2738,21 @@ mod tests {
     #[test]
     fn brass_shockwave_blooms_from_pp_to_ff() {
         let fs = 48_000.0_f32;
-        let mut eng_pp = SympWindsV3Engine::from_preset(fs, 7); // Concert Bb Trumpet
-        eng_pp.set_param(1, 0.35); // pp
-        eng_pp.set_param(17, 0.0);
-        let (rms_pp, _, _) = render_preset(&mut eng_pp, 69, 300);
+        for &note in &[60u8, 69u8] {
+            let mut eng_pp = SympWindsV3Engine::from_preset(fs, 7); // Concert Bb Trumpet
+            eng_pp.set_param(1, 0.38); // pp
+            eng_pp.set_param(7, 0.0);
+            eng_pp.set_param(17, 0.0);
+            let (rms_pp, _, _) = render_preset(&mut eng_pp, note, 340);
 
-        let mut eng_ff = SympWindsV3Engine::from_preset(fs, 7);
-        eng_ff.set_param(1, 0.96); // ff shockwave
-        eng_ff.set_param(17, 0.0);
-        let (rms_ff, peak_ff, _) = render_preset(&mut eng_ff, 69, 300);
-
-        assert!(rms_ff > rms_pp * 1.15, "Expected ff > pp: pp={rms_pp}, ff={rms_ff}");
-        assert!(peak_ff <= 1.0);
+            let mut eng_ff = SympWindsV3Engine::from_preset(fs, 7);
+            eng_ff.set_param(1, 0.96); // ff shockwave
+            eng_ff.set_param(7, 0.0);
+            eng_ff.set_param(17, 0.0);
+            let (rms_ff, pk_ff, _) = render_preset(&mut eng_ff, note, 340);
+            assert!(rms_ff > rms_pp * 1.15, "Expected ff > pp: pp={rms_pp}, ff={rms_ff}");
+            assert!(pk_ff <= 1.0);
+        }
     }
 
     #[test]
@@ -2490,5 +2823,168 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn sustain_breath_floor_le_minus_35_db_and_zero_alloc_11_model_switch() {
+        fn fft_mag_db_floor(samples: &[f32], f0_hz: f32, fs: f32) -> f32 {
+            let n = 2048usize;
+            let mut re = [0.0_f32; 2048];
+            let mut im = [0.0_f32; 2048];
+            for i in 0..n {
+                let w = 0.5 * (1.0 - (TAU * i as f32 / (n - 1) as f32).cos());
+                re[i] = samples[i] * w;
+            }
+            let mut j = 0usize;
+            for i in 1..n {
+                let mut bit = n >> 1;
+                while j & bit != 0 {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j ^= bit;
+                if i < j {
+                    re.swap(i, j);
+                }
+            }
+            let mut len = 2usize;
+            while len <= n {
+                let half = len >> 1;
+                let ang = -TAU / len as f32;
+                let (wlen_i, wlen_r) = ang.sin_cos();
+                let mut i = 0usize;
+                while i < n {
+                    let (mut wr, mut wi) = (1.0_f32, 0.0_f32);
+                    for k in 0..half {
+                        let e = i + k;
+                        let o = e + half;
+                        let tr = wr * re[o] - wi * im[o];
+                        let ti = wr * im[o] + wi * re[o];
+                        re[o] = re[e] - tr;
+                        im[o] = im[e] - ti;
+                        re[e] += tr;
+                        im[e] += ti;
+                        let nwr = wr * wlen_r - wi * wlen_i;
+                        wi = wr * wlen_i + wi * wlen_r;
+                        wr = nwr;
+                    }
+                    i += len;
+                }
+                len <<= 1;
+            }
+            let bin_hz = fs / n as f32;
+            let lo_b = ((0.80 * f0_hz / bin_hz) as usize).max(1);
+            let hi_b = ((1.20 * f0_hz / bin_hz) as usize).min(n / 2);
+            let mut f0_pk = 1e-12_f32;
+            for b in lo_b..=hi_b {
+                let m = (re[b] * re[b] + im[b] * im[b]).sqrt();
+                if m > f0_pk {
+                    f0_pk = m;
+                }
+            }
+            let mut res_e = 0.0_f32;
+            let mut res_cnt = 0usize;
+            for b in 1..=(n / 2) {
+                let f = b as f32 * bin_hz;
+                if f < 0.5 * f0_hz || f > 16_000.0 {
+                    continue;
+                }
+                let k_near = (f / f0_hz).round().max(1.0);
+                if (f - k_near * f0_hz).abs() > 0.28 * f0_hz {
+                    let m = (re[b] * re[b] + im[b] * im[b]).sqrt();
+                    res_e += m * m;
+                    res_cnt += 1;
+                }
+            }
+            let res_rms = (res_e / res_cnt.max(1) as f32).sqrt();
+            20.0 * (res_rms / f0_pk).max(1e-6).log10()
+        }
+
+        let fs = 48_000.0_f32;
+        for &(preset_idx, note, f0) in &[
+            (0usize, 57u8, 220.0_f32),
+            (7usize, 69u8, 440.0_f32),
+            (14usize, 69u8, 440.0_f32),
+        ] {
+            let mut eng = SympWindsV3Engine::from_preset(fs, preset_idx);
+            eng.set_param(7, 0.0); // Vibrato Depth = 0
+            eng.set_param(17, 0.0); // Room Mix = 0
+            let (_, _, tail) = render_preset(&mut eng, note, 360);
+            let start = tail.len().saturating_sub(2048);
+            let floor_db = fft_mag_db_floor(&tail[start..start + 2048], f0, fs);
+            assert!(
+                floor_db <= -35.0,
+                "Preset {} sustain breath floor too loud: {floor_db:.2} dB (> -35 dB)",
+                eng.preset_meta(preset_idx).name
+            );
+        }
+
+        // Verify zero-alloc switching across all 11 WindsV3Model variants via set_param(0, ...)
+        let mut eng = alloc::boxed::Box::new(SympWindsV3Engine::new(fs));
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+        crate::tests::assert_zero_allocs("SympWindsV3Engine::11_model_switch", || {
+            for model_idx in 0..WindsV3Model::COUNT {
+                eng.set_param(0, model_idx as f32);
+                eng.process(&[], &mut out_l, &mut out_r);
+            }
+        });
+    }
+
+    #[test]
+    fn trumpet_c4_to_g5_pitch_within_15_cents() {
+        fn estimate_pitch_parabolic_hz(samples: &[f32], fs: f32, expected_hz: f32) -> f32 {
+            let lag_min = ((fs / (expected_hz * 1.35)) as usize).max(16);
+            let lag_max = ((fs / (expected_hz * 0.65)) as usize).min(samples.len() / 2);
+            let n = samples.len().saturating_sub(lag_max + 2);
+            let mut corrs = alloc::vec::Vec::with_capacity(lag_max - lag_min + 3);
+            let mut best_i = 0usize;
+            let mut best_corr = -1e9_f32;
+            for lag in (lag_min - 1)..=(lag_max + 1) {
+                let mut num = 0.0_f32;
+                let mut d0 = 0.0_f32;
+                let mut d1 = 0.0_f32;
+                for i in 0..n {
+                    let a = samples[i];
+                    let b = samples[i + lag];
+                    num += a * b;
+                    d0 += a * a;
+                    d1 += b * b;
+                }
+                let c = num / (d0 * d1).sqrt().max(1e-12);
+                let idx = corrs.len();
+                corrs.push(c);
+                if lag >= lag_min && lag <= lag_max && c > best_corr {
+                    best_corr = c;
+                    best_i = idx;
+                }
+            }
+            let c_m = corrs[best_i.saturating_sub(1)];
+            let c_0 = corrs[best_i];
+            let c_p = corrs[(best_i + 1).min(corrs.len() - 1)];
+            let denom = 2.0 * (c_m - 2.0 * c_0 + c_p);
+            let delta = if denom.abs() > 1e-9 {
+                ((c_m - c_p) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            let exact_lag = (lag_min - 1 + best_i) as f32 + delta;
+            fs / exact_lag
+        }
+
+        let fs = 48_000.0_f32;
+        for &note in &[60u8, 67, 72, 76, 79] {
+            let mut eng = SympWindsV3Engine::from_preset(fs, 7); // Concert Bb Trumpet
+            eng.set_param(7, 0.0); // Vibrato Depth = 0
+            eng.set_param(17, 0.0); // Room Mix = 0
+            let (_, _, tail) = render_preset(&mut eng, note, 420);
+            let expected = 440.0 * 2.0_f32.powf((note as f32 - 69.0) / 12.0);
+            let actual = estimate_pitch_parabolic_hz(&tail, fs, expected);
+            let cents = 1200.0 * (actual / expected).log2();
+            assert!(
+                cents.abs() <= 15.0,
+                "Trumpet MIDI {note}: actual={actual:.2} Hz expected={expected:.2} Hz ({cents:+.1} cents)"
+            );
+        }
     }
 }

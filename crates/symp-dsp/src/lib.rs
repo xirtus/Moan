@@ -30,6 +30,7 @@ pub mod presets_imported;
 pub mod primitives;
 pub mod rng;
 pub mod sax;
+pub mod simd_core;
 pub mod smoother;
 pub mod sms;
 pub mod space;
@@ -140,6 +141,10 @@ pub use modal_physics::{
 };
 pub use primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
 pub use sax::{SaxEngine, SaxProfile, SaxVoice};
+pub use simd_core::{
+    AdaptiveOversampler2x, F32x4, F32x8, SimdCytomicSvf4, SimdCytomicSvf8, SimdModalBank64,
+    SimdPolyBlep4, VoiceSleepGate,
+};
 pub use sms::{SmsEngine, SmsModelData, SmsVoice, TENOR_SAX_MODEL};
 pub use strings_bass::{
     BassPlayStyle, BassPreset, StringModel, StringPlayMode, StringsPreset, SympBassEngine,
@@ -211,6 +216,15 @@ mod tests {
 
     #[global_allocator]
     static GLOBAL: CountingAlloc = CountingAlloc;
+
+    pub(crate) fn assert_zero_allocs(label: &str, f: impl FnOnce()) {
+        ALLOC_COUNT.with(|c| c.set(0));
+        TRACKING.with(|t| t.set(true));
+        f();
+        TRACKING.with(|t| t.set(false));
+        let allocs = ALLOC_COUNT.with(|c| c.get());
+        assert_eq!(allocs, 0, "{label} performed {allocs} heap allocations!");
+    }
 
     #[test]
     fn bowed_violin_oscillates_cleanly_with_zero_audio_thread_allocations() {

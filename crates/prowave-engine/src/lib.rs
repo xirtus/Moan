@@ -16,6 +16,7 @@ mod capture;
 mod clock;
 mod convolver;
 mod core;
+pub mod dag;
 mod disk;
 pub mod drum_machine;
 pub mod dustbowl;
@@ -60,6 +61,12 @@ pub use crate::core::{
     dsp_load, AudioClip, CaptureSink, ClipEdit, Command, ControlEvent, EngineCore, EngineState,
     FadeCurve, Garbage, MidiOutEvent, NoteEvent, Shared, Song, StateReader, TrackMix, MASTER_TRACK,
     MAX_TRACKS,
+};
+pub use crate::dag::{
+    BusNode, BusProcessor, DagError, DagPlan, DagScheduler, GatherInput, GatherSource,
+    InstrumentTrackProcessor, MasterNode, NodeId, OutputTarget, SendRoute, SilenceTracker,
+    StereoBlock, TrackNode, TrackProcessor, DEFAULT_SILENCE_HOLD_FRAMES, MAX_BLOCK,
+    SILENCE_THRESHOLD,
 };
 pub use crate::disk::{
     ring_blocks_for, AudioError, AudioFile, DiskThread, FileSpan, RING_BLOCKS, RING_BLOCKS_MAX,

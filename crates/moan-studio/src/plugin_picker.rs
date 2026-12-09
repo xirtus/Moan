@@ -301,6 +301,8 @@ pub enum Pick {
     Plugin(crate::plugins::PluginId),
     /// An installed CLAP, VST3 or Audio Unit plug-in.
     Hosted(crate::hosted_plugins::PluginInfo),
+    /// A built-in Project SYMP pure-Rust stereo studio effect (`moan_symp::CATALOG` ID).
+    SympFx(&'static str),
 }
 
 /// The formats of hosted plug-ins, in the order of the picker's submenus (Logic has one,
@@ -485,6 +487,20 @@ pub fn show(ui: &mut Ui, search: &mut String) -> Option<Pick> {
                         picked = Some(Pick::Effect(kind));
                     }
                 }
+                for fx in moan_symp::effects().filter(|e| e.category == cat_name) {
+                    if plugin_preview_card(
+                        ui,
+                        fx.name,
+                        fx.tagline,
+                        cat_name,
+                        "SYMP",
+                        crate::symp_ui::ACCENT_SYMP,
+                    )
+                    .clicked()
+                    {
+                        picked = Some(Pick::SympFx(fx.id));
+                    }
+                }
             });
         } else {
             for name in CATEGORIES {
@@ -535,6 +551,7 @@ pub fn show(ui: &mut Ui, search: &mut String) -> Option<Pick> {
                     }
                 });
             }
+            picked = picked.or(symp_fx_menu(ui));
             picked = picked.or(plugin_menu(ui));
             hosted_menus(ui, &catalog, &mut picked);
         }
@@ -544,6 +561,26 @@ pub fn show(ui: &mut Ui, search: &mut String) -> Option<Pick> {
         // Every match is listed as a visual preview card in a scrollable list.
         scrolled(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            for fx in moan_symp::effects() {
+                if fx.name.to_lowercase().contains(&query)
+                    || fx.tagline.to_lowercase().contains(&query)
+                    || fx.category.to_lowercase().contains(&query)
+                {
+                    any = true;
+                    if plugin_preview_card(
+                        ui,
+                        fx.name,
+                        fx.tagline,
+                        fx.category,
+                        "SYMP",
+                        crate::symp_ui::ACCENT_SYMP,
+                    )
+                    .clicked()
+                    {
+                        picked = Some(Pick::SympFx(fx.id));
+                    }
+                }
+            }
             for info in crate::plugins::catalog().effects() {
                 if info.name.to_lowercase().contains(&query) {
                     any = true;
@@ -656,6 +693,49 @@ fn plugin_menu(ui: &mut Ui) -> Option<Pick> {
             }
         });
     });
+    picked
+}
+
+/// Built-in Project SYMP Studio FX submenu (11 pure-Rust zero-alloc stereo effects).
+fn symp_fx_menu(ui: &mut Ui) -> Option<Pick> {
+    let mut picked = None;
+    ui.separator();
+    let count = moan_symp::effects().count();
+    let symp_col = crate::symp_ui::ACCENT_SYMP;
+    let row_resp = ui.horizontal(|ui| {
+        let (icon_r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+        draw_category_glyph(ui.painter(), icon_r.center(), "Modulation", symp_col);
+        ui.menu_button("Project SYMP FX", |ui| {
+            ui.set_min_width(290.0);
+            scrolled(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for fx in moan_symp::effects() {
+                    if plugin_preview_card(
+                        ui,
+                        fx.name,
+                        fx.tagline,
+                        fx.category,
+                        "SYMP",
+                        symp_col,
+                    )
+                    .clicked()
+                    {
+                        picked = Some(Pick::SympFx(fx.id));
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+    draw_badge_pill(
+        ui.painter(),
+        pos2(
+            row_resp.response.rect.right() - 4.0,
+            row_resp.response.rect.center().y,
+        ),
+        &count.to_string(),
+        symp_col,
+    );
     picked
 }
 

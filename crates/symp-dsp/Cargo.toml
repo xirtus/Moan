@@ -1,0 +1,9 @@
+[package]
+name = "symp-dsp"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Project SYMP zero-dependency, zero-allocation physical & modal modeling DSP core"
+
+[dependencies]
+symp-model = { path = "../symp-model" }

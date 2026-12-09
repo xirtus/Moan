@@ -55,6 +55,29 @@ pub trait BlockEffect: Send {
     fn set_offline(&mut self, _offline: bool) {}
 }
 
+/// A real-time software instrument plug-in (such as a Project SYMP instrument) hosted inside a
+/// track's [`crate::SfPlayer`]. Created and dropped off the audio thread; every method here runs
+/// on the audio thread and must never allocate or block.
+pub trait BlockInstrument: Send {
+    /// Starts MIDI `pitch` (0–127) at `vel` (1–127).
+    fn note_on(&mut self, pitch: u8, vel: u8);
+    /// Releases MIDI `pitch` (0–127).
+    fn note_off(&mut self, pitch: u8);
+    /// Live MIDI controller (`0..=127` for CC with 7-bit `value`, or [`crate::PITCH_BEND_CONTROL`]
+    /// with 14-bit `value` centered at 8192).
+    fn control(&mut self, number: u8, value: u16);
+    /// Sets parameter `index` to `value` (native range or normalized per instrument contract).
+    fn set_param(&mut self, index: usize, value: f32);
+    /// Loads factory preset `preset` (clamped by the instrument).
+    fn load_preset(&mut self, preset: usize);
+    /// Releases all sounding notes at once.
+    fn all_notes_off(&mut self);
+    /// Resets voice/filter/delay state deterministically.
+    fn reset(&mut self);
+    /// Renders one stereo block (`left.len() == right.len()`).
+    fn render_block(&mut self, left: &mut [f32], right: &mut [f32]);
+}
+
 /// The audio thread's side of a hosted effect: the plug-in, and the block it is fed with.
 pub(crate) struct PluginSlot {
     plugin: Option<Box<dyn BlockEffect>>,

@@ -494,6 +494,19 @@ pub enum Command {
         track: u16,
         params: [f32; crate::epiano::PARAMS],
     },
+    /// Sets one parameter of a hosted [`crate::BlockInstrument`] (such as a Project SYMP
+    /// instrument) on `track` while it plays (no allocation).
+    SetInstrumentParam {
+        track: u16,
+        index: u32,
+        value: f32,
+    },
+    /// Loads a factory preset on a hosted [`crate::BlockInstrument`] on `track` while it plays
+    /// (no allocation).
+    LoadInstrumentPreset {
+        track: u16,
+        preset: u32,
+    },
     /// The effects of a channel strip (Logic: Audio FX slots), made off the audio thread. The
     /// strip's old effects come back through the garbage queue; their tails stop.
     SetInserts {
@@ -1773,6 +1786,20 @@ impl EngineCore {
                 Command::SetPianoParams { track, params } => {
                     if let Some(Some(player)) = self.sf.get_mut(track as usize) {
                         player.set_piano_params(params);
+                    }
+                }
+                Command::SetInstrumentParam {
+                    track,
+                    index,
+                    value,
+                } => {
+                    if let Some(Some(player)) = self.sf.get_mut(track as usize) {
+                        player.set_instrument_param(index as usize, value);
+                    }
+                }
+                Command::LoadInstrumentPreset { track, preset } => {
+                    if let Some(Some(player)) = self.sf.get_mut(track as usize) {
+                        player.load_instrument_preset(preset as usize);
                     }
                 }
                 Command::SetInserts { mut chain, track } => {

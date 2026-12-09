@@ -1361,6 +1361,7 @@ fn pick_insert(pick: crate::plugin_picker::Pick) -> Insert {
         crate::plugin_picker::Pick::Hosted(info) => {
             Insert::new_hosted(crate::hosted_plugins::add(&info, None))
         }
+        crate::plugin_picker::Pick::SympFx(id) => Insert::new_symp_fx(id),
     }
 }
 

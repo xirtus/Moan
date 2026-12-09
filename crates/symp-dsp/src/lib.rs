@@ -1,0 +1,587 @@
+//! Project SYMP — Zero-dependency, zero-allocation physical & modal modeling DSP core.
+
+pub mod acoustic_v2;
+pub mod analog;
+pub mod band;
+pub mod bow;
+pub mod brass;
+pub mod chip_fm4;
+pub mod chipbox;
+pub mod cinema_westcoast;
+pub mod coupled_bodies;
+pub mod fami8;
+pub mod fm_drums;
+pub mod freyja;
+pub mod freyja_presets;
+pub mod fx_bubblegum;
+pub mod fx_dynamics;
+pub mod fx_filter;
+pub mod fx_modulation;
+pub mod fx_presets_imported;
+pub mod fx_rack;
+pub mod fx_reverb;
+pub mod fx_spatial;
+pub mod granular_world;
+pub mod keys_strings;
+pub mod modal;
+pub mod modal_physics;
+pub mod obx;
+pub mod presets_imported;
+pub mod primitives;
+pub mod rng;
+pub mod sax;
+pub mod smoother;
+pub mod sms;
+pub mod space;
+pub mod strings_bass;
+pub mod swtd_drums_fx;
+pub mod swtd_poly;
+pub mod swtd_spectral;
+pub mod swtd_wave2;
+pub mod swtd_wave3;
+pub mod violin;
+pub mod waveguide;
+pub mod wavetable;
+pub mod winds;
+
+#[cfg(test)]
+mod gauntlet;
+
+pub use acoustic_v2::{
+    AcousticV2Model, AcousticV2Preset, SympAcousticV2Engine, ACOUSTIC_V2_PARAM_SPECS,
+    CELLO_V2_MODEL, TROMBONE_V2_MODEL, TRUMPET_V2_MODEL, VIOLIN_V2_MODEL,
+};
+pub use analog::{
+    MonoDOscSpec, MonoDPreset, MonoDWave, Poly5Preset, Poly5Revision, Poly5Wave, Poly60ChorusMode,
+    Poly60HpfMode, Poly60Preset, SympMonoDEngine, SympPoly5Engine, SympPoly60Engine,
+    TransistorLadder,
+};
+pub use band::{
+    BandMidiEvent, BandMidiKind, BandParams, BandStems, BandStyle, LeadMode, PhraseMode,
+    SympBandEngine, SympBandPreset, MIDI_CH_BASS, MIDI_CH_CHORDS, MIDI_CH_DRUMS, MIDI_CH_LEAD,
+};
+pub use brass::{BrassEngine, BrassProfile, BrassVoice};
+pub use chip_fm4::{
+    parse_tfi_patch_bytes, Fm4ConsoleFilter, Fm4DacMode, Fm4LayerPreset, Fm4OpPreset, Fm4Preset,
+    SympFm4Engine, FM4_FACTORY_PRESETS, FM4_MAX_VOICES, FM4_PARAM_COUNT, FM4_PARAM_SPECS,
+    FM4_PRESET_COUNT,
+};
+pub use chipbox::{
+    ChipArch, ChipArpMode, ChipBoxPreset, SympChipBoxEngine, CHIPBOX_MAX_VOICES,
+    CHIPBOX_PARAM_COUNT, CHIPBOX_PARAM_SPECS, CHIPBOX_PRESETS, CHIPBOX_PRESET_COUNT,
+};
+pub use cinema_westcoast::{
+    SympChoirEngine, SympDreadEngine, SympImpactEngine, SympWestCoastEngine,
+};
+pub use coupled_bodies::{
+    Coupled4Preset, CoupledBodyKind, CouplingGraph, SympCoupled4Engine, COUPLED4_PARAM_COUNT,
+    COUPLED4_PARAM_SPECS, COUPLED4_PRESETS, COUPLED4_PRESET_COUNT,
+};
+pub use fami8::{
+    mix_2a03_dac, Fami8ArpMode, Fami8DpcmProgram, Fami8Duty, Fami8NoiseMode, Fami8Preset,
+    Fami8SfxMacro, SympFami8Engine, FAMI8_CPU_CLOCK_HZ, FAMI8_PARAM_COUNT, FAMI8_PARAM_SPECS,
+    FAMI8_PRESETS, FAMI8_PRESET_COUNT,
+};
+pub use fm_drums::{
+    DrumKitPreset, Fm6Algorithm, Fm6OpParams, Fm6Preset, SympDrumsEngine, SympFm6Engine,
+};
+pub use freyja::{
+    parse_odin_patch_bytes, FreyjaFilterMode, FreyjaModDest, FreyjaModSlot, FreyjaModSource,
+    FreyjaOscMode, FreyjaPreset, SympFreyjaEngine,
+};
+pub use fx_bubblegum::{
+    BubblegumMode, BubblegumPreset, LfoShape, SympBubblegum, BUBBLEGUM_PARAM_COUNT,
+    BUBBLEGUM_PARAM_SPECS, BUBBLEGUM_PRESETS, BUBBLEGUM_PRESET_COUNT,
+};
+pub use fx_dynamics::{
+    DynamicsMode, DynamicsPreset, SympDynamics, DYNAMICS_PARAM_COUNT, DYNAMICS_PARAM_SPECS,
+    DYNAMICS_PRESETS, DYNAMICS_PRESET_COUNT,
+};
+pub use fx_filter::{
+    FilterLabPreset, FilterLabType, FilterRouting, SympFilterLab, FILTERLAB_PARAM_COUNT,
+    FILTERLAB_PARAM_SPECS, FILTERLAB_PRESETS, FILTERLAB_PRESET_COUNT, FILTERLAB_SLOTS,
+};
+pub use fx_modulation::{
+    SwirlMode, SwirlPreset, SympSwirl, SWIRL_MAX_PHASER_STAGES, SWIRL_PARAM_COUNT,
+    SWIRL_PARAM_SPECS, SWIRL_PRESETS, SWIRL_PRESET_COUNT,
+};
+pub use fx_presets_imported::{
+    ImportedFxPreset, IMPORTED_DYNAMICS_PRESETS, IMPORTED_FILTERLAB_PRESETS,
+    IMPORTED_GATEVERB_PRESETS, IMPORTED_SWARM_PRESETS, IMPORTED_SWIRL_PRESETS,
+    IMPORTED_THR_GUITAR_PRESETS,
+};
+pub use fx_rack::{
+    FxReverbMode, SympConsoleStrip, SympFxRack, SympGrainDelay, SympHallReverb, SympSpace16,
+};
+pub use fx_reverb::{
+    GateVerbMode, GateVerbPreset, SympGateVerb, GATEVERB_PARAM_COUNT, GATEVERB_PARAM_SPECS,
+    GATEVERB_PRESETS, GATEVERB_PRESET_COUNT,
+};
+pub use fx_spatial::{
+    SwarmMode, SwarmParam, SwarmPreset, SympSwarm, MAX_SWARM_VOICES, SWARM_PARAMS,
+    SWARM_PARAM_COUNT, SWARM_PRESETS, SWARM_PRESET_COUNT,
+};
+pub use obx::{
+    ObxLfoTarget, ObxPreset, ObxWave, SympObxEngine, OBX_FACTORY_PRESETS, OBX_MAX_VOICES,
+    OBX_PARAM_COUNT, OBX_PARAM_SPECS, OBX_PRESET_COUNT,
+};
+pub use granular_world::{
+    CloudPreset, CloudSource, SympCloudEngine, SympWorldEngine, WorldInstrument, WorldPreset,
+    MAX_GRAINS,
+};
+pub use keys_strings::{
+    AmpHead, ElecBassPreset, ElecBassStyle, GrandPreset, GuitarArticulation, GuitarPreset,
+    PickupPosition, SympElecBassEngine, SympGrandEngine, SympGuitarEngine, SympTineEngine,
+    TinePreset,
+};
+pub use modal_physics::{
+    CollideParams, CollidePreset, CollideScale, CouplingMode, ModalBodyModel, ResonatorParams,
+    ResonatorPreset, SympCollideEngine, SympResonatorEngine,
+};
+pub use primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
+pub use sax::{SaxEngine, SaxProfile, SaxVoice};
+pub use sms::{SmsEngine, SmsModelData, SmsVoice, TENOR_SAX_MODEL};
+pub use strings_bass::{
+    BassPlayStyle, BassPreset, StringModel, StringPlayMode, StringsPreset, SympBassEngine,
+    SympBassModel, SympStringsEngine,
+};
+pub use swtd_drums_fx::{
+    SympChaosDrumsEngine, SympPump, SympSteamPercEngine, SympTapeCat, SympTimeZone,
+};
+pub use swtd_poly::{
+    SympAcid101Engine, SympBinauralGEngine, SympMuse8Engine, SympOffworldEngine, SympSub37Engine,
+    SympSupersaw98Engine,
+};
+pub use swtd_spectral::{
+    SympChordRunEngine, SympDigital990Engine, SympGrainPianoEngine, SympMonsoonEngine,
+    SympVoidDroneEngine,
+};
+pub use swtd_wave2::{
+    SympHydrateEngine, SympParaphonic4Engine, SympRewind, SympSlideXY, SympSyncopEngine,
+};
+pub use swtd_wave3::{
+    SympHarmonicXYEngine, SympHypersawEngine, SympNordicA1Engine, SympOaseEngine,
+    SympSolariumEngine, SympSuperlovaEngine,
+};
+pub use symp_model::{
+    ParamId, ParamSpec, ParamValues, PresetMeta, SympEffect, SympEvent, SympEventKind,
+    SympInstrument, SympTelemetry,
+};
+pub use violin::{BowedViolinVoice, SympEngine};
+pub use wavetable::{SympWaveEngine, WarpMode, WavePreset, WaveTableKind, Wavetable};
+pub use winds::{
+    BrassMuteMode, SaxPreset, SympBrassParams, SympSaxEngine, SympSaxParams, SympTromboneEngine,
+    SympTrumpetEngine, TrombonePreset, TrumpetPreset,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Thread-local counting global allocator used to enforce hard zero-allocation
+    /// on the audio thread inside `SympEngine::process()`.
+    struct CountingAlloc;
+
+    std::thread_local! {
+        static TRACKING: Cell<bool> = const { Cell::new(false) };
+        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            TRACKING.with(|t| {
+                if t.get() {
+                    ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+                }
+            });
+            System.alloc(layout)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            TRACKING.with(|t| {
+                if t.get() {
+                    ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+                }
+            });
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    #[test]
+    fn bowed_violin_oscillates_cleanly_with_zero_audio_thread_allocations() {
+        let mut engine = SympEngine::new(48_000.0);
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 69, // A4 = 440 Hz
+                velocity: 0.85,
+            },
+        }];
+
+        // Engage strict zero-allocation tracking on this thread across 500 blocks (~667 ms)
+        ALLOC_COUNT.with(|c| c.set(0));
+        TRACKING.with(|t| t.set(true));
+
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0_f32;
+        for blk in 0..500 {
+            let evs: &[SympEvent] = if blk == 0 { &note_on } else { &[] };
+            engine.process(evs, &mut out_l, &mut out_r);
+            for &s in &out_l {
+                assert!(s.is_finite(), "Non-finite sample detected!");
+                peak = peak.max(s.abs());
+                energy += s * s;
+            }
+        }
+
+        TRACKING.with(|t| t.set(false));
+        let allocs = ALLOC_COUNT.with(|c| c.get());
+
+        assert_eq!(allocs, 0, "Audio thread performed {} heap allocations!", allocs);
+        let rms = (energy / (500.0 * 64.0)).sqrt();
+        assert!(rms > 0.02, "Expected audible bowed oscillation, got RMS={rms}");
+        assert!(peak <= 1.0, "Limiter violated: peak={peak}");
+    }
+
+    #[test]
+    fn engine_is_bit_deterministic_across_replays() {
+        let mut a = SympEngine::new(48_000.0);
+        let mut b = SympEngine::new(48_000.0);
+        let events = [
+            SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn {
+                    note: 62,
+                    velocity: 0.78,
+                },
+            },
+            SympEvent {
+                sample_offset: 32,
+                kind: SympEventKind::ControlChange {
+                    cc: 11,
+                    value: 0.9,
+                },
+            },
+        ];
+
+        let mut al = [0.0_f32; 128];
+        let mut ar = [0.0_f32; 128];
+        let mut bl = [0.0_f32; 128];
+        let mut br = [0.0_f32; 128];
+
+        a.process(&events, &mut al, &mut ar);
+        b.process(&events, &mut bl, &mut br);
+
+        assert_eq!(al, bl, "Left channel diverged between identical deterministic runs");
+        assert_eq!(ar, br, "Right channel diverged between identical deterministic runs");
+    }
+
+    #[test]
+    fn french_horn_oscillates_cleanly_with_zero_audio_thread_allocations() {
+        let mut horn = BrassEngine::new(48_000.0, BrassProfile::FrenchHorn);
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 60, // C4
+                velocity: 0.85,
+            },
+        }];
+
+        ALLOC_COUNT.with(|c| c.set(0));
+        TRACKING.with(|t| t.set(true));
+
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0_f32;
+        for blk in 0..500 {
+            let evs: &[SympEvent] = if blk == 0 { &note_on } else { &[] };
+            horn.process(evs, &mut out_l, &mut out_r);
+            for &s in &out_l {
+                assert!(s.is_finite(), "Non-finite horn sample detected!");
+                peak = peak.max(s.abs());
+                energy += s * s;
+            }
+        }
+
+        TRACKING.with(|t| t.set(false));
+        let allocs = ALLOC_COUNT.with(|c| c.get());
+        assert_eq!(allocs, 0, "Horn audio thread performed {allocs} allocations!");
+        let rms = (energy / (500.0 * 64.0)).sqrt();
+        assert!(rms > 0.015, "Expected audible horn oscillation, got RMS={rms}");
+        assert!(peak <= 1.0, "Limiter violated: peak={peak}");
+    }
+
+    #[test]
+    fn tenor_sax_oscillates_cleanly_with_zero_audio_thread_allocations() {
+        let mut sax = SaxEngine::new(48_000.0, SaxProfile::TenorSax);
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 58, // Bb3
+                velocity: 0.82,
+            },
+        }];
+
+        ALLOC_COUNT.with(|c| c.set(0));
+        TRACKING.with(|t| t.set(true));
+
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0_f32;
+        for blk in 0..500 {
+            let evs: &[SympEvent] = if blk == 0 { &note_on } else { &[] };
+            sax.process(evs, &mut out_l, &mut out_r);
+            for &s in &out_l {
+                assert!(s.is_finite(), "Non-finite sax sample detected!");
+                peak = peak.max(s.abs());
+                energy += s * s;
+            }
+        }
+
+        TRACKING.with(|t| t.set(false));
+        let allocs = ALLOC_COUNT.with(|c| c.get());
+        assert_eq!(allocs, 0, "Sax audio thread performed {allocs} allocations!");
+        let rms = (energy / (500.0 * 64.0)).sqrt();
+        assert!(rms > 0.015, "Expected audible sax oscillation, got RMS={rms}");
+        assert!(peak <= 1.0, "Limiter violated: peak={peak}");
+    }
+
+    #[test]
+    fn sms_tenor_sax_renders_cleanly_with_zero_audio_thread_allocations() {
+        let mut sms = SmsEngine::tenor_sax(48_000.0);
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 62, // D4
+                velocity: 0.85,
+            },
+        }];
+
+        ALLOC_COUNT.with(|c| c.set(0));
+        TRACKING.with(|t| t.set(true));
+
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0_f32;
+        for blk in 0..500 {
+            let evs: &[SympEvent] = if blk == 0 { &note_on } else { &[] };
+            sms.process(evs, &mut out_l, &mut out_r);
+            for &s in &out_l {
+                assert!(s.is_finite(), "Non-finite SMS sample detected!");
+                peak = peak.max(s.abs());
+                energy += s * s;
+            }
+        }
+
+        TRACKING.with(|t| t.set(false));
+        let allocs = ALLOC_COUNT.with(|c| c.get());
+        assert_eq!(allocs, 0, "SMS audio thread performed {allocs} allocations!");
+        let rms = (energy / (500.0 * 64.0)).sqrt();
+        assert!(rms > 0.02, "Expected audible SMS sax, got RMS={rms}");
+        assert!(peak <= 1.0, "Limiter violated: peak={peak}");
+    }
+
+    #[test]
+    fn gate5_symp_wave_zero_audio_thread_allocations() {
+        let mut wt = SympWaveEngine::new(48_000.0, WavePreset::cyber_lead());
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+
+        let chord = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 64, velocity: 0.80 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.80 } },
+        ];
+
+        ALLOC_COUNT.with(|c| c.set(0));
+        TRACKING.with(|t| t.set(true));
+
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0_f32;
+        for blk in 0..500 {
+            let evs: &[SympEvent] = if blk == 0 { &chord } else { &[] };
+            wt.process(evs, &mut out_l, &mut out_r);
+            for (&l, &r) in out_l.iter().zip(out_r.iter()) {
+                assert!(l.is_finite() && r.is_finite());
+                peak = peak.max(l.abs()).max(r.abs());
+                energy += l * l + r * r;
+            }
+        }
+
+        TRACKING.with(|t| t.set(false));
+        let allocs = ALLOC_COUNT.with(|c| c.get());
+        assert_eq!(allocs, 0, "SYMP Wave audio thread performed {allocs} allocations!");
+        let rms = (energy / (500.0 * 128.0)).sqrt();
+        assert!(rms > 0.03, "Expected audible SYMP Wave chord, got RMS={rms}");
+        assert!(peak <= 1.0, "Limiter violated: peak={peak}");
+    }
+
+    #[test]
+    fn all_16_symp_instruments_control_surface_presets_and_zero_trademarks() {
+        let sr = 48_000.0_f32;
+        let mut wave = SympWaveEngine::new(sr, WavePreset::cyber_lead());
+        let mut poly60 = SympPoly60Engine::new(sr, Poly60Preset::synthwave_pluck());
+        let mut monod = SympMonoDEngine::new(sr, MonoDPreset::sub_bass_1971());
+        let mut poly5 = SympPoly5Engine::new(sr, Poly5Preset::blade_swell());
+        let mut tine = SympTineEngine::new(sr, TinePreset::neo_soul_butter());
+        let mut grand = SympGrandEngine::new(sr, GrandPreset::concert_grand());
+        let mut guitar = SympGuitarEngine::new(sr, GuitarPreset::humbucker_vintage());
+        let mut bass = SympBassEngine::new(sr, BassPreset::split_coil_70s());
+        let mut fm6 = SympFm6Engine::new(sr, Fm6Preset::epiano_1());
+        let mut drums = SympDrumsEngine::new(sr, DrumKitPreset::studio_maple());
+        let mut cloud = SympCloudEngine::new(sr, CloudPreset::glass_cathedral());
+        let mut world = SympWorldEngine::new(sr, WorldPreset::samurai_shakuhachi());
+        let mut trombone = SympTromboneEngine::new(sr, TrombonePreset::orchestral_tenor());
+        let mut trumpet = SympTrumpetEngine::new(sr, TrumpetPreset::concert_bb());
+        let mut sax = SympSaxEngine::new(sr, SaxPreset::tenor_jazz());
+        let mut strings = SympStringsEngine::new(sr, StringsPreset::solo_violin());
+
+        let mut instruments: [&mut dyn SympInstrument; 16] = [
+            &mut wave,
+            &mut poly60,
+            &mut monod,
+            &mut poly5,
+            &mut tine,
+            &mut grand,
+            &mut guitar,
+            &mut bass,
+            &mut fm6,
+            &mut drums,
+            &mut cloud,
+            &mut world,
+            &mut trombone,
+            &mut trumpet,
+            &mut sax,
+            &mut strings,
+        ];
+
+        const FORBIDDEN: &[&str] = &[
+            "swam", "modo", "juno", "moog", "prophet", "rhodes", "dx7",
+            "fender", "les paul", "p-bass", "j-bass", "miles",
+            "wurlitzer", "marshall", "ampeg", "suitcase",
+        ];
+
+        let check_clean = |label: &str, text: &str| {
+            let lower = text.to_ascii_lowercase();
+            for &bad in FORBIDDEN {
+                assert!(
+                    !lower.contains(bad),
+                    "Forbidden trademark '{bad}' found in {label}: '{text}'"
+                );
+            }
+        };
+
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn { note: 36, velocity: 0.85 },
+        }];
+        let note_mid = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 },
+        }];
+
+        for inst in &mut instruments {
+            let id = inst.instrument_id();
+            let name = inst.display_name();
+            check_clean("instrument_id", id);
+            check_clean("display_name", name);
+            check_clean("category", inst.category());
+
+            let specs = inst.param_specs();
+            assert!(
+                specs.len() >= 10,
+                "{name} has only {} params (< 10)",
+                specs.len()
+            );
+
+            // Verify every parameter round-trips cleanly with 0 heap allocations
+            ALLOC_COUNT.with(|c| c.set(0));
+            TRACKING.with(|t| t.set(true));
+            for spec in specs {
+                let test_val = if spec.is_stepped {
+                    spec.clamp((spec.min + spec.max) * 0.5)
+                } else {
+                    spec.clamp(spec.min + (spec.max - spec.min) * 0.37)
+                };
+                inst.set_param(spec.id, test_val);
+                let got = inst.get_param(spec.id);
+                assert!(
+                    (got - test_val).abs() <= 1e-3,
+                    "{name} param {} ('{}') round-trip failed: set={test_val}, got={got}",
+                    spec.id,
+                    spec.name
+                );
+            }
+            TRACKING.with(|t| t.set(false));
+            let param_allocs = ALLOC_COUNT.with(|c| c.get());
+            assert_eq!(param_allocs, 0, "{name} set_param/get_param performed {param_allocs} allocations");
+
+            for spec in specs {
+                check_clean("param_name", spec.name);
+            }
+
+            // Verify every factory preset loads with 0 allocs and renders finite, bounded audio
+            let pcount = inst.preset_count();
+            assert!(pcount >= 8, "{name} has only {pcount} presets (< 8)");
+
+            for idx in 0..pcount {
+                let meta = inst.preset_meta(idx);
+                check_clean("preset_name", meta.name);
+                check_clean("preset_category", meta.category);
+                check_clean("preset_author", meta.author);
+
+                ALLOC_COUNT.with(|c| c.set(0));
+                TRACKING.with(|t| t.set(true));
+
+                inst.load_preset(idx);
+                let evs = if id == "org.symp.drums" || id == "org.symp.bass" {
+                    &note_on
+                } else {
+                    &note_mid
+                };
+                let mut peak = 0.0_f32;
+                for blk in 0..16 {
+                    let e: &[SympEvent] = if blk == 0 { evs } else { &[] };
+                    inst.process(e, &mut out_l, &mut out_r);
+                    for (&l, &r) in out_l.iter().zip(out_r.iter()) {
+                        assert!(
+                            l.is_finite() && r.is_finite(),
+                            "{name} preset '{}' produced non-finite output",
+                            meta.name
+                        );
+                        peak = peak.max(l.abs()).max(r.abs());
+                    }
+                }
+
+                TRACKING.with(|t| t.set(false));
+                let allocs = ALLOC_COUNT.with(|c| c.get());
+                assert_eq!(
+                    allocs, 0,
+                    "{name} preset '{}' load_preset/process performed {allocs} allocations!",
+                    meta.name
+                );
+                assert!(
+                    peak <= 1.0,
+                    "{name} preset '{}' exceeded peak 1.0: peak={peak}",
+                    meta.name
+                );
+            }
+        }
+    }
+}

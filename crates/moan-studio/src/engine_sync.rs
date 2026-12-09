@@ -63,6 +63,8 @@ pub struct EngineSync {
     sampler_jobs: std::collections::HashMap<usize, SamplerJob>,
     /// The Electric Piano dials each track was last given (`None`: no Electric Piano), by track.
     pianos: Vec<Option<[f32; prowave_engine::epiano::PARAMS]>>,
+    /// The Project SYMP instrument each track was last given (`None`: none), by track.
+    symps: Vec<Option<crate::model::SympTrackUse>>,
     /// Which tracks the engine was told are external, by track.
     externals: Vec<bool>,
     /// The controller changes the engine has.
@@ -206,6 +208,12 @@ fn chain_of(inserts: &[Insert], sample_rate: f32) -> Box<Chain> {
             .map(|i| {
                 if i.hosted != 0 {
                     crate::hosted_plugins::fx(i.hosted, i.bypass, sample_rate)
+                } else if let Some(symp_id) = i.symp_fx {
+                    let mut fx = Fx::new(prowave_engine::FxKind::Plugin, i.params, i.bypass, sample_rate);
+                    if let Some(plugin) = moan_symp::instantiate_block_effect(symp_id, sample_rate, 0) {
+                        fx.set_plugin(plugin);
+                    }
+                    fx
                 } else {
                     let mut fx = Fx::new(i.kind, i.params, i.bypass, sample_rate);
                     // A LADSPA plug-in is started here, off the audio thread. One that cannot
@@ -636,6 +644,7 @@ impl EngineSync {
             samplers: Vec::new(),
             sampler_jobs: std::collections::HashMap::new(),
             pianos: Vec::new(),
+            symps: Vec::new(),
             externals: Vec::new(),
             controls: Vec::new(),
             mtc: None,
@@ -845,14 +854,57 @@ impl EngineSync {
             } else {
                 t.epiano.map(|e| prowave_engine::epiano::clamp(e.params))
             };
+            let want_symp = if external { None } else { t.symp.as_ref() };
             let sent_piano = self.pianos.get(i).copied().flatten();
+            let sent_symp = self.symps.get(i).and_then(|s| s.as_ref());
+            let same_symp_id = match (sent_symp, want_symp) {
+                (Some(a), Some(b)) => a.id == b.id,
+                (None, None) => true,
+                _ => false,
+            };
             let same_sound = match self.soundfonts.get(i) {
                 Some(sent) => sent.as_ref() == want,
                 None => want.is_none(),
-            } && sent_piano.is_some() == want_piano.is_some();
+            } && sent_piano.is_some() == want_piano.is_some()
+                && same_symp_id;
             if same_sound && !force {
-                // Only the Electric Piano's dials moved: they change while the notes ring.
-                if let (Some(dials), true) = (want_piano, sent_piano != want_piano) {
+                // Live Project SYMP preset / parameter updates without re-instantiating.
+                if let (Some(prev), Some(next)) = (sent_symp.cloned(), want_symp) {
+                    if prev.preset != next.preset {
+                        if !self.send(Command::LoadInstrumentPreset {
+                            track: i as u16,
+                            preset: next.preset as u32,
+                        }) {
+                            break;
+                        }
+                    }
+                    let max_p = prev.params.len().max(next.params.len());
+                    let mut failed = false;
+                    for idx in 0..max_p {
+                        if let Some(&v) = next.params.get(idx) {
+                            let changed = prev.preset != next.preset
+                                || prev.params.get(idx).copied() != Some(v);
+                            if changed
+                                && !self.send(Command::SetInstrumentParam {
+                                    track: i as u16,
+                                    index: idx as u32,
+                                    value: v,
+                                })
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                    if self.symps.len() <= i {
+                        self.symps.resize(i + 1, None);
+                    }
+                    self.symps[i] = Some(next.clone());
+                } else if let (Some(dials), true) = (want_piano, sent_piano != want_piano) {
+                    // Only the Electric Piano's dials moved: they change while the notes ring.
                     if !self.send(Command::SetPianoParams {
                         track: i as u16,
                         params: dials,
@@ -863,9 +915,16 @@ impl EngineSync {
                 }
                 continue;
             }
-            // An Electric Piano wins over a SoundFont; a SoundFont that cannot be played is
-            // logged and the track plays its synth patch.
-            let player = if let Some(dials) = want_piano {
+            // Project SYMP wins over Electric Piano, which wins over SoundFont.
+            let player = if let Some(symp) = want_symp {
+                moan_symp::instantiate_block_instrument(
+                    &symp.id,
+                    sample_rate,
+                    symp.preset,
+                    &symp.params,
+                )
+                .map(|inst| Box::new(SfPlayer::instrument(inst, sample_rate)))
+            } else if let Some(dials) = want_piano {
                 Some(Box::new(SfPlayer::electric_piano(dials, sample_rate)))
             } else {
                 match want {
@@ -893,6 +952,10 @@ impl EngineSync {
                 self.pianos.resize(i + 1, None);
             }
             self.pianos[i] = want_piano;
+            if self.symps.len() <= i {
+                self.symps.resize(i + 1, None);
+            }
+            self.symps[i] = want_symp.cloned();
         }
         // External MIDI tracks: their notes go out as MIDI instead of sounding here.
         for (i, t) in p.tracks.iter().enumerate().take(MAX_TRACKS) {
@@ -1503,6 +1566,7 @@ mod tests {
             soundfont: None,
             sampler: None,
             epiano: None,
+            symp: None,
             drums: None,
             summing_stack: false,
             midi_channel: 1,

@@ -230,6 +230,8 @@ pub struct Insert {
     /// A hosted CLAP, VST3 or Audio Unit plug-in: its number in `crate::hosted_plugins`, or 0 for
     /// anything else. The plug-in keeps its own settings; `params` is unused.
     pub hosted: u32,
+    /// A built-in Project SYMP pure-Rust stereo studio effect (`moan_symp::CATALOG` ID).
+    pub symp_fx: Option<&'static str>,
 }
 
 impl Insert {
@@ -242,6 +244,7 @@ impl Insert {
             ir_file: None,
             plugin: None,
             hosted: 0,
+            symp_fx: None,
         }
     }
 
@@ -254,6 +257,7 @@ impl Insert {
             ir_file: None,
             plugin: Some(plugin),
             hosted: 0,
+            symp_fx: None,
         }
     }
 
@@ -266,9 +270,31 @@ impl Insert {
         }
     }
 
+    /// A built-in Project SYMP studio effect (`moan_symp::CATALOG` ID, e.g. `"org.symp.fx.bubblegum"`).
+    pub fn new_symp_fx(id: &'static str) -> Self {
+        let mut params = [0.5f32; prowave_engine::MAX_FX_PARAMS];
+        if let Some(fx) = moan_symp::instantiate_effect(id, 48_000.0) {
+            for (idx, spec) in fx.param_specs().iter().enumerate().take(params.len()) {
+                let span = (spec.max - spec.min).max(1e-6);
+                params[idx] = ((spec.default - spec.min) / span).clamp(0.0, 1.0);
+            }
+        }
+        Self {
+            kind: prowave_engine::FxKind::Plugin,
+            bypass: false,
+            params,
+            ir_file: None,
+            plugin: None,
+            hosted: 0,
+            symp_fx: Some(id),
+        }
+    }
+
     /// The effect's kind name; for a plug-in see [`Insert::label`].
     pub fn name(&self) -> &'static str {
-        if self.hosted != 0 {
+        if let Some(id) = self.symp_fx {
+            moan_symp::find_entry(id).map_or("SYMP FX", |e| e.name)
+        } else if self.hosted != 0 {
             crate::hosted_plugins::name(self.hosted)
         } else {
             self.kind.name()
@@ -277,6 +303,11 @@ impl Insert {
 
     /// What the strip's slot and the effect window show: the plug-in's own name for a plug-in.
     pub fn label(&self) -> String {
+        if let Some(id) = self.symp_fx {
+            return moan_symp::find_entry(id)
+                .map_or("SYMP FX", |e| e.name)
+                .to_string();
+        }
         match self.plugin {
             Some(id) => crate::plugins::name(id),
             None if self.hosted != 0 => crate::hosted_plugins::name(self.hosted).to_string(),
@@ -769,6 +800,9 @@ pub struct Track {
     /// The physically modelled Electric Piano the track plays instead of its synth patch or
     /// SoundFont (it wins over a SoundFont).
     pub epiano: Option<EPianoUse>,
+    /// A Project SYMP pure-Rust synthesizer or physical-modeling instrument assigned to this
+    /// track (wins over Electric Piano, SoundFont, and default synth patch).
+    pub symp: Option<SympTrackUse>,
     /// The Drum Machine the track plays: sixteen pads on the keys 36 to 51 (it wins over the
     /// Sampler and a SoundFont).
     pub drums: Option<crate::drum_kit::DrumsUse>,
@@ -796,6 +830,15 @@ impl SamplerUse {
             params: prowave_engine::sampler::defaults(),
         }
     }
+}
+
+/// A Project SYMP instrument assigned to a software-instrument track: its stable catalog ID
+/// (e.g. `"org.symp.horizon"`), active factory preset index, and current parameter values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SympTrackUse {
+    pub id: String,
+    pub preset: usize,
+    pub params: Vec<f32>,
 }
 
 /// The Electric Piano on a track: its dials (see `prowave_engine::epiano::dial`).
@@ -872,6 +915,7 @@ impl Track {
             soundfont: None,
             sampler: None,
             epiano: None,
+            symp: None,
             drums: None,
             icon: None,
             midi_channel: 1,
@@ -1099,6 +1143,7 @@ impl Project {
             soundfont: None,
             sampler: None,
             epiano: None,
+            symp: None,
             drums: None,
             icon: None,
             summing_stack: false,
@@ -1167,6 +1212,7 @@ impl Project {
             soundfont: None,
             sampler: None,
             epiano: None,
+            symp: None,
             drums: None,
             icon: None,
             summing_stack: false,

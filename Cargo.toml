@@ -5,6 +5,7 @@ members = [
     "crates/moan-gen",
     "crates/moan-modular",
     "crates/moan-studio",
+    "crates/moan-symp",
     "crates/prowave-dsp-kit",
     "crates/prowave-dssi",
     "crates/prowave-engine",
@@ -22,6 +23,8 @@ members = [
     "crates/prowave-sfz",
     "crates/prowave-stretch",
     "crates/prowave-vamp",
+    "crates/symp-dsp",
+    "crates/symp-model",
 ]
 default-members = ["crates/moan-studio"]
 exclude = [

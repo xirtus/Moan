@@ -298,6 +298,7 @@ fn inserts_from_fx_docs(fx: &[prowave_project::InsertDoc]) -> Vec<crate::model::
                     .and_then(crate::ir_files::from_doc),
                 plugin,
                 hosted: 0,
+                symp_fx: None,
             })
         })
         .take(prowave_engine::MAX_INSERTS)
@@ -896,6 +897,7 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
             soundfont: soundfont_of(t),
             sampler: sampler_of(t),
             epiano: epiano_of(t),
+            symp: None,
             drums: drums_of(t),
             icon: t
                 .icon

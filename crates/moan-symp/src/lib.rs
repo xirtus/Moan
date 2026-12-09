@@ -1,0 +1,805 @@
+//! Project SYMP → Moan Studio & `prowave-engine` bridge.
+//!
+//! Exposes the complete zero-dependency, zero-allocation Project SYMP synthesis & studio FX
+//! catalog (55 instrument engines + 11 studio FX processors + 49 Liquid Glass / SexOS hardware
+//! faceplate skins) through `prowave_engine::BlockInstrument` and `prowave_engine::BlockEffect`.
+
+pub use symp_model::ui_skin::{
+    self, lookup_faceplate, ChassisMaterial, DisplayWidget, FaceplateTheme, KnobStyle,
+    LiquidGlassStyle, SYMP_FACEPLATE_CATALOG,
+};
+pub use symp_model::{
+    ParamSpec, PresetMeta, SympEffect, SympEvent, SympEventKind, SympInstrument,
+};
+
+use prowave_engine::{BlockEffect, BlockInstrument, PITCH_BEND_CONTROL};
+use symp_dsp::*;
+
+/// Whether a catalog entry is a playable software instrument or a stereo audio effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SympKind {
+    Instrument,
+    Effect,
+}
+
+/// Static catalog entry describing one Project SYMP instrument or effect.
+#[derive(Clone, Copy, Debug)]
+pub struct SympPluginEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub tagline: &'static str,
+    pub kind: SympKind,
+}
+
+/// Complete catalog of all Project SYMP instruments and studio effects wired into Moan.
+pub const CATALOG: &[SympPluginEntry] = &[
+    // ── Acoustic & Physical Modeling (V2 Calibrated + V1) ──
+    SympPluginEntry {
+        id: "org.symp.violin_v2",
+        name: "SYMP Violin V2",
+        category: "Acoustic",
+        tagline: "Closed-loop bowed violin physical model with rosin & Cremona body IR",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.cello_v2",
+        name: "SYMP Cello V2",
+        category: "Acoustic",
+        tagline: "Closed-loop bowed cello physical model with deep modal body",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.trumpet_v2",
+        name: "SYMP Trumpet V2",
+        category: "Acoustic",
+        tagline: "Brass lip-reed waveguide trumpet with mute & growl expression",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.trombone_v2",
+        name: "SYMP Trombone V2",
+        category: "Acoustic",
+        tagline: "Continuous-slide brass waveguide trombone with bell formants",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.sax_v2",
+        name: "SYMP Tenor Sax V2",
+        category: "Acoustic",
+        tagline: "Conical-bore single-reed saxophone with embouchure bite & sub-tone",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.strings",
+        name: "SYMP Strings",
+        category: "Acoustic",
+        tagline: "Solo violin & cello expressive bowed waveguide synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.trombone",
+        name: "SYMP Trombone",
+        category: "Acoustic",
+        tagline: "Expressive slide trombone with harmonic lip-valve physics",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.trumpet",
+        name: "SYMP Trumpet",
+        category: "Acoustic",
+        tagline: "Concert & muted jazz trumpet physical model",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.sax",
+        name: "SYMP Sax",
+        category: "Acoustic",
+        tagline: "Single-reed saxophone with register venting & breath turbulence",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.bass",
+        name: "SYMP Bass",
+        category: "Bass",
+        tagline: "Fretless, split-coil, slap & upright double bass physical model",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.world",
+        name: "SYMP World",
+        category: "World",
+        tagline: "Shakuhachi, duduk, erhu, oud, koto/sitar & cimbalom cinema suite",
+        kind: SympKind::Instrument,
+    },
+    // ── Modal, Particle & Coupled-Body Physics ──
+    SympPluginEntry {
+        id: "org.symp.resonator",
+        name: "SYMP Resonator",
+        category: "Physical",
+        tagline: "Dual serial/parallel 64-mode physical resonator (9 acoustic bodies)",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.collide",
+        name: "SYMP Collide",
+        category: "Physical",
+        tagline: "2D Newtonian elastic particle collision synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.coupled4",
+        name: "SYMP Coupled-4",
+        category: "Physical",
+        tagline: "4-body energy-stable relational physics synthesizer",
+        kind: SympKind::Instrument,
+    },
+    // ── Flagship Analog, Hybrid, Wavetable & FM ──
+    SympPluginEntry {
+        id: "org.symp.freyja",
+        name: "SYMP Freyja",
+        category: "Synth",
+        tagline: "Semi-modular 3-osc hybrid synth with 260 factory patches",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.wave",
+        name: "SYMP Wave",
+        category: "Synth",
+        tagline: "Dual-wavetable spectral warp synthesizer with 44 presets",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.obx",
+        name: "SYMP OB-X",
+        category: "Analog",
+        tagline: "Vintage discrete-voice polyphonic analog brass & pad synth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.poly60",
+        name: "SYMP Poly-60",
+        category: "Analog",
+        tagline: "Classic 6-voice DCO poly synth with BBD chorus",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.monod",
+        name: "SYMP Mono-D",
+        category: "Analog",
+        tagline: "3-oscillator transistor ladder monosynth for deep bass & leads",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.poly5",
+        name: "SYMP Poly-5",
+        category: "Analog",
+        tagline: "5-voice vintage poly-mod analog polysynth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.fm6",
+        name: "SYMP FM-6",
+        category: "FM",
+        tagline: "6-operator 32-algorithm digital FM synthesizer with 44 patches",
+        kind: SympKind::Instrument,
+    },
+    // ── Keys, Guitars & Drums ──
+    SympPluginEntry {
+        id: "org.symp.tine",
+        name: "SYMP Tine",
+        category: "Keys",
+        tagline: "Physical tine electric piano with bark, bell & stereo tremolo",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.grand",
+        name: "SYMP Grand",
+        category: "Keys",
+        tagline: "Concert grand piano waveguide model with sympathetic strings",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.guitar",
+        name: "SYMP Guitar",
+        category: "Keys",
+        tagline: "Electric & acoustic guitar physical model with pickup & amp chain",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.drums",
+        name: "SYMP Drums",
+        category: "Drums",
+        tagline: "Zero-sample physical modeling acoustic & electronic drum kit",
+        kind: SympKind::Instrument,
+    },
+    // ── Granular, Cinema & West Coast ──
+    SympPluginEntry {
+        id: "org.symp.cloud",
+        name: "SYMP Cloud",
+        category: "Granular",
+        tagline: "36-grain cinematic granular cloud & shimmer synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.choir",
+        name: "SYMP Choir",
+        category: "Cinema",
+        tagline: "Formant-morphing cinematic vocal ensemble synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.dread",
+        name: "SYMP Dread",
+        category: "Cinema",
+        tagline: "Dark sub-harmonic cinematic drone & tension engine",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.impact",
+        name: "SYMP Impact",
+        category: "Cinema",
+        tagline: "Trailer braams, sub-drops & physical metallic impacts",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.westcoast",
+        name: "SYMP WestCoast",
+        category: "Modular",
+        tagline: "Complex wavefolder, vactrol low-pass gate & 12 microtonal tunings",
+        kind: SympKind::Instrument,
+    },
+    // ── Retro Console & Chiptune ──
+    SympPluginEntry {
+        id: "org.symp.fami8",
+        name: "SYMP Fami-8",
+        category: "Retro",
+        tagline: "Cycle-accurate 1.789 MHz 5-ch 2A03 APU with 32 musical & SFX presets",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.fm4",
+        name: "SYMP FM-4",
+        category: "Retro",
+        tagline: "16-bit 4-op OPN2 console FM synth with SSG-EG & 9-bit ladder DAC",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.chipbox",
+        name: "SYMP ChipBox",
+        category: "Retro",
+        tagline: "10-chip multi-console chiptune synthesizer with rapid arpeggiator",
+        kind: SympKind::Instrument,
+    },
+    // ── Horizon / Boutique Analog, Spectral & Generative Collection ──
+    SympPluginEntry {
+        id: "org.symp.horizon",
+        name: "SYMP Horizon",
+        category: "Analog",
+        tagline: "Dual-layer bi-timbral cinematic analog polysynth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.dualis",
+        name: "SYMP Dualis",
+        category: "Analog",
+        tagline: "8-voice dual-filter stereo analog polysynth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.monolith",
+        name: "SYMP Monolith",
+        category: "Analog",
+        tagline: "Paraphonic ladder sub-bass & acid lead powerhouse",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.swarmsaw",
+        name: "SYMP SwarmSaw",
+        category: "Synth",
+        tagline: "7-oscillator detuned hypersaw & rave chord engine",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.binaura",
+        name: "SYMP Binaura",
+        category: "Synth",
+        tagline: "Binaural dual-ear phase-offset analog polysynth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.acidic",
+        name: "SYMP Acidic",
+        category: "Analog",
+        tagline: "Squelchy 18dB diode-filter acid bassline synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.abyss",
+        name: "SYMP Abyss",
+        category: "Granular",
+        tagline: "Spectral freeze & evolving dark ambient drone synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.shimmer_grand",
+        name: "SYMP ShimmerGrand",
+        category: "Granular",
+        tagline: "Granular shimmer piano with octave pitch-cloud sustain",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.mist",
+        name: "SYMP Mist",
+        category: "Granular",
+        tagline: "Real-time granular texture & atmospheric cloud processor",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.arpeggia",
+        name: "SYMP Arpeggia",
+        category: "Synth",
+        tagline: "Polyphonic chord-run & generative arpeggio synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.crystal4",
+        name: "SYMP Crystal-4",
+        category: "Synth",
+        tagline: "90s 4-tone digital linear-arithmetic & glass bell synth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.piston",
+        name: "SYMP Piston",
+        category: "Drums",
+        tagline: "Industrial pneumatic & metallic physical percussion synth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.fractura",
+        name: "SYMP Fractura",
+        category: "Drums",
+        tagline: "Physics-driven chaotic glitch & modal drum machine",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.quadra4",
+        name: "SYMP Quadra-4",
+        category: "Analog",
+        tagline: "4-voice paraphonic brass & string divide-down synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.droplet",
+        name: "SYMP Droplet",
+        category: "Physical",
+        tagline: "Liquid resonant water-drop & marimba modal synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.euclid",
+        name: "SYMP Euclid",
+        category: "Drums",
+        tagline: "Euclidean polyrhythm & syncopated percussive synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.borealis",
+        name: "SYMP Borealis",
+        category: "Synth",
+        tagline: "Nordic virtual-analog brass & sparkling lead synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.helios",
+        name: "SYMP Helios",
+        category: "Synth",
+        tagline: "4-oscillator hybrid wavetable/vector solar polysynth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.prism_k",
+        name: "SYMP Prism-K",
+        category: "Synth",
+        tagline: "Hyper-unison supersaw trance & stadium lead synth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.mirage16",
+        name: "SYMP Mirage-16",
+        category: "Synth",
+        tagline: "16-voice lush ambient oasis & evolving pad synthesizer",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.nova3",
+        name: "SYMP Nova-3",
+        category: "Synth",
+        tagline: "3-oscillator liquid-glass virtual analog dance polysynth",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.spectra_xy",
+        name: "SYMP SpectraXY",
+        category: "Synth",
+        tagline: "XY harmonic vector morphing additive synthesizer",
+        kind: SympKind::Instrument,
+    },
+    // ── Studio FX Suite (11 Stereo Audio Effects) ──
+    SympPluginEntry {
+        id: "org.symp.fx.bubblegum",
+        name: "SYMP Bubblegum",
+        category: "Modulation",
+        tagline: "Parallel BBD Chorus+Flange hybrid with ±105% liquid steel-drum swirl",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.gateverb",
+        name: "SYMP GateVerb",
+        category: "Reverb",
+        tagline: "80s gated drum reverb + reverse lookahead swell + modulated hall",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.swirl",
+        name: "SYMP Swirl",
+        category: "Modulation",
+        tagline: "Through-zero tape flanger, servo bounce, 24-stage phaser & BBD chorus",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.swarm",
+        name: "SYMP Swarm",
+        category: "Imaging",
+        tagline: "8-voice 3D Doppler spatializer, binaural ITD & 12-pole Hilbert shifter",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.dynamics",
+        name: "SYMP Dynamics",
+        category: "Dynamics",
+        tagline: "FET All-Buttons, T4B Opto, Serial FET→Opto, Bus Glue & Reverse Expander",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.filterlab",
+        name: "SYMP FilterLab",
+        category: "Filter",
+        tagline: "4-slot stereo/M-S ZDF filter, diode scream, vowel morph & 16-step seq",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.reel3",
+        name: "SYMP Reel-3",
+        category: "Delay",
+        tagline: "3-head analog tape echo with wow, flutter & saturation",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.sidepulse",
+        name: "SYMP SidePulse",
+        category: "Dynamics",
+        tagline: "Tempo-synced rhythmic ducking & sidechain pump shaper",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.chronoverb",
+        name: "SYMP ChronoVerb",
+        category: "Reverb",
+        tagline: "Time-warped shimmer & pitch-drifting algorithmic reverb",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.tapebrake",
+        name: "SYMP TapeBrake",
+        category: "Modulation",
+        tagline: "Turntable / tape-stop vinyl brake & reverse stutter FX",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.touchpad",
+        name: "SYMP TouchPad",
+        category: "Multi Effects",
+        tagline: "XY tactile performance filter, repeater & glitch processor",
+        kind: SympKind::Effect,
+    },
+];
+
+/// Returns all instrument entries in [`CATALOG`].
+pub fn instruments() -> impl Iterator<Item = &'static SympPluginEntry> {
+    CATALOG.iter().filter(|e| e.kind == SympKind::Instrument)
+}
+
+/// Returns all stereo effect entries in [`CATALOG`].
+pub fn effects() -> impl Iterator<Item = &'static SympPluginEntry> {
+    CATALOG.iter().filter(|e| e.kind == SympKind::Effect)
+}
+
+/// Looks up a catalog entry by its stable reverse-DNS `id`.
+pub fn find_entry(id: &str) -> Option<&'static SympPluginEntry> {
+    CATALOG.iter().find(|e| e.id == id)
+}
+
+/// Instantiates any Project SYMP instrument by its catalog `id` at `sample_rate` (Hz).
+pub fn instantiate_instrument(id: &str, sample_rate: f32) -> Option<Box<dyn SympInstrument + Send>> {
+    let sr = sample_rate.clamp(16_000.0, 192_000.0);
+    let inst: Box<dyn SympInstrument + Send> = match id {
+        "org.symp.violin_v2" => Box::new(SympAcousticV2Engine::new(sr, AcousticV2Model::ViolinV2)),
+        "org.symp.cello_v2" => Box::new(SympAcousticV2Engine::new(sr, AcousticV2Model::CelloV2)),
+        "org.symp.trumpet_v2" => Box::new(SympAcousticV2Engine::new(sr, AcousticV2Model::TrumpetV2)),
+        "org.symp.trombone_v2" => Box::new(SympAcousticV2Engine::new(sr, AcousticV2Model::TromboneV2)),
+        "org.symp.sax_v2" => Box::new(SympAcousticV2Engine::new(sr, AcousticV2Model::TenorSaxV2)),
+        "org.symp.strings" => Box::new(SympStringsEngine::new(sr, StringsPreset::solo_violin())),
+        "org.symp.trombone" => Box::new(SympTromboneEngine::new(sr, TrombonePreset::orchestral_tenor())),
+        "org.symp.trumpet" => Box::new(SympTrumpetEngine::new(sr, TrumpetPreset::concert_bb())),
+        "org.symp.sax" => Box::new(SympSaxEngine::new(sr, SaxPreset::tenor_jazz())),
+        "org.symp.bass" => Box::new(SympBassEngine::new(sr, BassPreset::split_coil_70s())),
+        "org.symp.world" => Box::new(SympWorldEngine::new(sr, WorldPreset::samurai_shakuhachi())),
+        "org.symp.resonator" => Box::new(SympResonatorEngine::new(sr)),
+        "org.symp.collide" => Box::new(SympCollideEngine::new(sr)),
+        "org.symp.coupled4" => Box::new(SympCoupled4Engine::new(sr)),
+        "org.symp.freyja" => Box::new(SympFreyjaEngine::new(sr)),
+        "org.symp.wave" => Box::new(SympWaveEngine::new(sr, WavePreset::cyber_lead())),
+        "org.symp.obx" => Box::new(SympObxEngine::new(sr)),
+        "org.symp.poly60" => Box::new(SympPoly60Engine::new(sr, Poly60Preset::synthwave_pluck())),
+        "org.symp.monod" => Box::new(SympMonoDEngine::new(sr, MonoDPreset::sub_bass_1971())),
+        "org.symp.poly5" => Box::new(SympPoly5Engine::new(sr, Poly5Preset::blade_swell())),
+        "org.symp.fm6" => Box::new(SympFm6Engine::new(sr, Fm6Preset::epiano_1())),
+        "org.symp.tine" => Box::new(SympTineEngine::new(sr, TinePreset::neo_soul_butter())),
+        "org.symp.grand" => Box::new(SympGrandEngine::new(sr, GrandPreset::concert_grand())),
+        "org.symp.guitar" => Box::new(SympGuitarEngine::new(sr, GuitarPreset::humbucker_vintage())),
+        "org.symp.drums" => Box::new(SympDrumsEngine::new(sr, DrumKitPreset::studio_maple())),
+        "org.symp.cloud" => Box::new(SympCloudEngine::new(sr, CloudPreset::glass_cathedral())),
+        "org.symp.choir" => Box::new(SympChoirEngine::new(sr)),
+        "org.symp.dread" => Box::new(SympDreadEngine::new(sr)),
+        "org.symp.impact" => Box::new(SympImpactEngine::new(sr)),
+        "org.symp.westcoast" => Box::new(SympWestCoastEngine::new(sr)),
+        "org.symp.fami8" => Box::new(SympFami8Engine::new(sr)),
+        "org.symp.fm4" => Box::new(SympFm4Engine::new(sr)),
+        "org.symp.chipbox" => Box::new(SympChipBoxEngine::new(sr)),
+        "org.symp.horizon" => Box::new(SympOffworldEngine::new(sr)),
+        "org.symp.dualis" => Box::new(SympMuse8Engine::new(sr)),
+        "org.symp.monolith" => Box::new(SympSub37Engine::new(sr)),
+        "org.symp.swarmsaw" => Box::new(SympSupersaw98Engine::new(sr)),
+        "org.symp.binaura" => Box::new(SympBinauralGEngine::new(sr)),
+        "org.symp.acidic" => Box::new(SympAcid101Engine::new(sr)),
+        "org.symp.abyss" => Box::new(SympVoidDroneEngine::new(sr)),
+        "org.symp.shimmer_grand" => Box::new(SympGrainPianoEngine::new(sr)),
+        "org.symp.mist" => Box::new(SympMonsoonEngine::new(sr)),
+        "org.symp.arpeggia" => Box::new(SympChordRunEngine::new(sr)),
+        "org.symp.crystal4" => Box::new(SympDigital990Engine::new(sr)),
+        "org.symp.piston" => Box::new(SympSteamPercEngine::new(sr)),
+        "org.symp.fractura" => Box::new(SympChaosDrumsEngine::new(sr)),
+        "org.symp.quadra4" => Box::new(SympParaphonic4Engine::new(sr)),
+        "org.symp.droplet" => Box::new(SympHydrateEngine::new(sr)),
+        "org.symp.euclid" => Box::new(SympSyncopEngine::new(sr)),
+        "org.symp.borealis" => Box::new(SympNordicA1Engine::new(sr)),
+        "org.symp.helios" => Box::new(SympSolariumEngine::new(sr)),
+        "org.symp.prism_k" => Box::new(SympHypersawEngine::new(sr)),
+        "org.symp.mirage16" => Box::new(SympOaseEngine::new(sr)),
+        "org.symp.nova3" => Box::new(SympSuperlovaEngine::new(sr)),
+        "org.symp.spectra_xy" => Box::new(SympHarmonicXYEngine::new(sr)),
+        _ => return None,
+    };
+    Some(inst)
+}
+
+/// Instantiates any Project SYMP stereo audio effect by its catalog `id` at `sample_rate` (Hz).
+pub fn instantiate_effect(id: &str, sample_rate: f32) -> Option<Box<dyn SympEffect + Send>> {
+    let sr = sample_rate.clamp(16_000.0, 192_000.0);
+    let fx: Box<dyn SympEffect + Send> = match id {
+        "org.symp.fx.bubblegum" => Box::new(SympBubblegum::new(sr)),
+        "org.symp.fx.gateverb" => Box::new(SympGateVerb::new(sr)),
+        "org.symp.fx.swirl" => Box::new(SympSwirl::new(sr)),
+        "org.symp.fx.swarm" => Box::new(SympSwarm::new(sr)),
+        "org.symp.fx.dynamics" => Box::new(SympDynamics::new(sr)),
+        "org.symp.fx.filterlab" => Box::new(SympFilterLab::new(sr)),
+        "org.symp.fx.reel3" => Box::new(SympTapeCat::new(sr)),
+        "org.symp.fx.sidepulse" => Box::new(SympPump::new(sr)),
+        "org.symp.fx.chronoverb" => Box::new(SympTimeZone::new(sr)),
+        "org.symp.fx.tapebrake" => Box::new(SympRewind::new(sr)),
+        "org.symp.fx.touchpad" => Box::new(SympSlideXY::new(sr)),
+        _ => return None,
+    };
+    Some(fx)
+}
+
+/// Zero-allocation adapter bridging any [`SympInstrument`] into `prowave_engine::BlockInstrument`.
+pub struct SympBlockInstrument {
+    inner: Box<dyn SympInstrument + Send>,
+    pending: [SympEvent; 128],
+    pending_len: usize,
+}
+
+impl SympBlockInstrument {
+    pub fn new(inner: Box<dyn SympInstrument + Send>) -> Self {
+        let empty = SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::ControlChange { cc: 123, value: 0.0 },
+        };
+        Self {
+            inner,
+            pending: [empty; 128],
+            pending_len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_event(&mut self, kind: SympEventKind) {
+        if self.pending_len < self.pending.len() {
+            self.pending[self.pending_len] = SympEvent {
+                sample_offset: 0,
+                kind,
+            };
+            self.pending_len += 1;
+        }
+    }
+}
+
+impl BlockInstrument for SympBlockInstrument {
+    fn note_on(&mut self, pitch: u8, vel: u8) {
+        self.push_event(SympEventKind::NoteOn {
+            note: pitch.min(127),
+            velocity: (vel.clamp(1, 127) as f32) / 127.0,
+        });
+    }
+
+    fn note_off(&mut self, pitch: u8) {
+        self.push_event(SympEventKind::NoteOff {
+            note: pitch.min(127),
+        });
+    }
+
+    fn control(&mut self, number: u8, value: u16) {
+        if number == PITCH_BEND_CONTROL {
+            let semi = ((value.min(16383) as f32) - 8192.0) / 8192.0 * 2.0;
+            self.push_event(SympEventKind::PitchBend { semitones: semi });
+        } else if number < 128 {
+            self.push_event(SympEventKind::ControlChange {
+                cc: number,
+                value: (value.min(127) as f32) / 127.0,
+            });
+        }
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        let specs = self.inner.param_specs();
+        if let Some(spec) = specs.get(index) {
+            self.inner.set_param(spec.id, value);
+        }
+    }
+
+    fn load_preset(&mut self, preset: usize) {
+        self.inner.load_preset(preset);
+    }
+
+    fn all_notes_off(&mut self) {
+        self.pending_len = 0;
+        self.push_event(SympEventKind::ControlChange { cc: 123, value: 0.0 });
+        self.inner.reset();
+    }
+
+    fn reset(&mut self) {
+        self.pending_len = 0;
+        self.inner.reset();
+    }
+
+    fn render_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = self.pending_len;
+        self.pending_len = 0;
+        self.inner.process(&self.pending[..n], left, right);
+    }
+}
+
+/// Instantiates a ready-to-play `BlockInstrument` for `prowave_engine::SfPlayer::instrument`.
+pub fn instantiate_block_instrument(
+    id: &str,
+    sample_rate: f32,
+    preset: usize,
+    params: &[f32],
+) -> Option<Box<dyn BlockInstrument>> {
+    let mut inst = instantiate_instrument(id, sample_rate)?;
+    inst.load_preset(preset);
+    let specs = inst.param_specs();
+    for (i, &val) in params.iter().enumerate() {
+        if let Some(spec) = specs.get(i) {
+            if val.is_finite() {
+                inst.set_param(spec.id, val);
+            }
+        }
+    }
+    Some(Box::new(SympBlockInstrument::new(inst)))
+}
+
+/// Zero-allocation adapter bridging any [`SympEffect`] into `prowave_engine::BlockEffect`.
+pub struct SympBlockEffect {
+    inner: Box<dyn SympEffect + Send>,
+}
+
+impl SympBlockEffect {
+    pub fn new(inner: Box<dyn SympEffect + Send>) -> Self {
+        Self { inner }
+    }
+}
+
+impl BlockEffect for SympBlockEffect {
+    fn set_param(&mut self, index: usize, norm: f32) {
+        let specs = self.inner.param_specs();
+        if let Some(spec) = specs.get(index) {
+            let v = spec.min + norm.clamp(0.0, 1.0) * (spec.max - spec.min);
+            self.inner.set_param(spec.id, v);
+        }
+    }
+
+    fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
+        out_l.copy_from_slice(in_l);
+        out_r.copy_from_slice(in_r);
+        self.inner.process_stereo(out_l, out_r);
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+/// Instantiates a ready-to-insert `BlockEffect` for a mixer Audio FX slot.
+pub fn instantiate_block_effect(
+    id: &str,
+    sample_rate: f32,
+    preset: usize,
+) -> Option<Box<dyn BlockEffect>> {
+    let mut fx = instantiate_effect(id, sample_rate)?;
+    fx.load_preset(preset);
+    Some(Box::new(SympBlockEffect::new(fx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_catalog_instrument_instantiates_and_renders_finite_audio() {
+        let mut count = 0usize;
+        for entry in instruments() {
+            let mut inst = instantiate_block_instrument(entry.id, 48_000.0, 0, &[])
+                .unwrap_or_else(|| panic!("failed to instantiate {}", entry.id));
+            inst.note_on(60, 100);
+            let mut l = [0.0f32; 128];
+            let mut r = [0.0f32; 128];
+            for _ in 0..8 {
+                l.fill(0.0);
+                r.fill(0.0);
+                inst.render_block(&mut l, &mut r);
+                assert!(
+                    l.iter().chain(r.iter()).all(|s| s.is_finite()),
+                    "non-finite sample from {}",
+                    entry.id
+                );
+            }
+            count += 1;
+        }
+        assert_eq!(count, 55);
+    }
+
+    #[test]
+    fn every_catalog_effect_instantiates_and_processes_finite_audio() {
+        let mut count = 0usize;
+        let in_l = [0.25f32; prowave_engine::PLUGIN_BLOCK];
+        let in_r = [-0.25f32; prowave_engine::PLUGIN_BLOCK];
+        let mut out_l = [0.0f32; prowave_engine::PLUGIN_BLOCK];
+        let mut out_r = [0.0f32; prowave_engine::PLUGIN_BLOCK];
+        for entry in effects() {
+            let mut fx = instantiate_block_effect(entry.id, 48_000.0, 0)
+                .unwrap_or_else(|| panic!("failed to instantiate {}", entry.id));
+            fx.process(&in_l, &in_r, &mut out_l, &mut out_r);
+            assert!(
+                out_l.iter().chain(out_r.iter()).all(|s| s.is_finite()),
+                "non-finite output from {}",
+                entry.id
+            );
+            count += 1;
+        }
+        assert_eq!(count, 11);
+    }
+}

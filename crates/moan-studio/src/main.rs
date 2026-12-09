@@ -78,6 +78,7 @@ mod stack_dialog;
 mod start_screen;
 mod step_editor;
 mod sync_menu;
+mod symp_ui;
 mod sysex;
 mod takes;
 mod tempo_track;

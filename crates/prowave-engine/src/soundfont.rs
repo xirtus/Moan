@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::drum_machine::DrumMachine;
 use crate::epiano::EPiano;
+use crate::plugin::BlockInstrument;
 use crate::sampler::Sampler;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
@@ -87,6 +88,9 @@ impl SoundFontBank {
     }
 }
 
+/// Block size for hosted [`BlockInstrument`] rendering inside [`SfPlayer`].
+const CUSTOM_BLOCK: usize = 32;
+
 /// One track's SoundFont instrument: a synthesizer set to one preset. Make it with
 /// [`SfPlayer::new`] off the audio thread.
 pub struct SfPlayer {
@@ -97,6 +101,12 @@ pub struct SfPlayer {
     piano: Option<Box<EPiano>>,
     /// The Drum Machine, when this player is one (`SfPlayer::drum_machine`).
     drums: Option<Box<DrumMachine>>,
+    /// A hosted real-time software instrument (`SfPlayer::instrument`, e.g. Project SYMP).
+    custom: Option<Box<dyn BlockInstrument>>,
+    custom_l: [f32; CUSTOM_BLOCK],
+    custom_r: [f32; CUSTOM_BLOCK],
+    custom_pos: usize,
+    custom_len: usize,
     channel: i32,
     sample_rate: i32,
 }
@@ -124,6 +134,11 @@ impl SfPlayer {
             sampler: None,
             piano: None,
             drums: None,
+            custom: None,
+            custom_l: [0.0; CUSTOM_BLOCK],
+            custom_r: [0.0; CUSTOM_BLOCK],
+            custom_pos: 0,
+            custom_len: 0,
             channel,
             sample_rate: rate,
         })
@@ -137,6 +152,11 @@ impl SfPlayer {
             sampler: None,
             piano: None,
             drums: Some(Box::new(drums)),
+            custom: None,
+            custom_l: [0.0; CUSTOM_BLOCK],
+            custom_r: [0.0; CUSTOM_BLOCK],
+            custom_pos: 0,
+            custom_len: 0,
             channel: 0,
             sample_rate: 0,
         }
@@ -158,6 +178,11 @@ impl SfPlayer {
             sampler: Some(Box::new(sampler)),
             piano: None,
             drums: None,
+            custom: None,
+            custom_l: [0.0; CUSTOM_BLOCK],
+            custom_r: [0.0; CUSTOM_BLOCK],
+            custom_pos: 0,
+            custom_len: 0,
             channel: 0,
             sample_rate: 0,
         }
@@ -180,8 +205,47 @@ impl SfPlayer {
             sampler: None,
             piano: Some(Box::new(EPiano::new(rate as f32, params))),
             drums: None,
+            custom: None,
+            custom_l: [0.0; CUSTOM_BLOCK],
+            custom_r: [0.0; CUSTOM_BLOCK],
+            custom_pos: 0,
+            custom_len: 0,
             channel: 0,
             sample_rate: rate,
+        }
+    }
+
+    /// A player that hosts a real-time software [`BlockInstrument`] (such as a Project SYMP
+    /// synthesizer or acoustic physical model). Allocates; call off the audio thread.
+    pub fn instrument(inst: Box<dyn BlockInstrument>, sample_rate: f32) -> Self {
+        let rate = sample_rate.round().clamp(16_000.0, 192_000.0) as i32;
+        Self {
+            synth: None,
+            sampler: None,
+            piano: None,
+            drums: None,
+            custom: Some(inst),
+            custom_l: [0.0; CUSTOM_BLOCK],
+            custom_r: [0.0; CUSTOM_BLOCK],
+            custom_pos: 0,
+            custom_len: 0,
+            channel: 0,
+            sample_rate: rate,
+        }
+    }
+
+    /// Sets one parameter on a hosted [`BlockInstrument`] while it plays. Allocation free.
+    pub fn set_instrument_param(&mut self, index: usize, value: f32) {
+        if let Some(inst) = self.custom.as_mut() {
+            inst.set_param(index, value);
+        }
+    }
+
+    /// Loads factory preset `preset` on a hosted [`BlockInstrument`] while it plays.
+    /// Allocation free.
+    pub fn load_instrument_preset(&mut self, preset: usize) {
+        if let Some(inst) = self.custom.as_mut() {
+            inst.load_preset(preset);
         }
     }
 
@@ -210,6 +274,11 @@ impl SfPlayer {
         if let Some(d) = self.drums.as_mut() {
             d.note_on(pitch, vel);
         }
+        if let Some(c) = self.custom.as_mut() {
+            c.note_on(pitch, vel);
+            self.custom_pos = 0;
+            self.custom_len = 0;
+        }
         if let Some(s) = self.synth.as_mut() {
             s.note_on(self.channel, i32::from(pitch.min(127)), velocity);
         }
@@ -226,6 +295,11 @@ impl SfPlayer {
         if let Some(d) = self.drums.as_mut() {
             d.note_off(pitch);
         }
+        if let Some(c) = self.custom.as_mut() {
+            c.note_off(pitch);
+            self.custom_pos = 0;
+            self.custom_len = 0;
+        }
         if let Some(s) = self.synth.as_mut() {
             s.note_off(self.channel, i32::from(pitch.min(127)));
         }
@@ -235,6 +309,10 @@ impl SfPlayer {
     /// (1 is the modulation wheel, 64 the sustain pedal), [`PITCH_BEND_CONTROL`] is the pitch
     /// bend with a 14-bit `value` (8192 is the centre). Allocation free.
     pub fn control(&mut self, number: u8, value: u16) {
+        if let Some(c) = self.custom.as_mut() {
+            c.control(number, value);
+            return;
+        }
         // Only a SoundFont player takes controllers; the Sampler, Electric Piano and Drum
         // Machine ignore them.
         let Some(synth) = self.synth.as_mut() else {
@@ -264,6 +342,11 @@ impl SfPlayer {
         if let Some(d) = self.drums.as_mut() {
             d.all_notes_off();
         }
+        if let Some(c) = self.custom.as_mut() {
+            c.all_notes_off();
+            self.custom_pos = 0;
+            self.custom_len = 0;
+        }
         if let Some(s) = self.synth.as_mut() {
             s.note_off_all(false);
         }
@@ -279,6 +362,18 @@ impl SfPlayer {
         }
         if let Some(d) = self.drums.as_mut() {
             return d.render();
+        }
+        if let Some(c) = self.custom.as_mut() {
+            if self.custom_pos >= self.custom_len {
+                self.custom_l.fill(0.0);
+                self.custom_r.fill(0.0);
+                c.render_block(&mut self.custom_l, &mut self.custom_r);
+                self.custom_pos = 0;
+                self.custom_len = CUSTOM_BLOCK;
+            }
+            let out = (self.custom_l[self.custom_pos], self.custom_r[self.custom_pos]);
+            self.custom_pos += 1;
+            return out;
         }
         let mut left = [0f32; 1];
         let mut right = [0f32; 1];

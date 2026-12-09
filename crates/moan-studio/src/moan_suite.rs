@@ -209,6 +209,7 @@ pub struct MoanSuite {
     pub muse: MuseState,
     pub ariel: ArielState,
     pub rack: EuropaRackState,
+    pub symp: crate::symp_ui::SympRackState,
 }
 
 fn temp_wav_path(prefix: &str, id: u64) -> PathBuf {
@@ -268,6 +269,7 @@ pub fn show_windows(ctx: &egui::Context, project: &mut Project, suite: &mut Moan
     show_muse_window(ctx, project, &mut suite.muse);
     show_ariel_window(ctx, project, &mut suite.ariel);
     show_rack_window(ctx, project, &mut suite.rack);
+    crate::symp_ui::show_symp_window(ctx, &mut suite.symp, project);
 }
 
 fn show_muse_window(ctx: &egui::Context, project: &mut Project, muse: &mut MuseState) {
@@ -874,9 +876,10 @@ fn show_rack_window(ctx: &egui::Context, project: &mut Project, rack: &mut Europ
     rack.open = open;
 }
 
-/// Compact Logic Noir studio pills rendered in the Control Bar (`Muse`, `Ariel`, `Rack`).
+/// Compact Logic Noir studio pills rendered in the Control Bar (`SYMP`, `Muse`, `Ariel`, `Rack`).
 pub fn control_bar_pills(ui: &mut Ui, right_x: f32, cy: f32, suite: &mut MoanSuite) {
-    let pills: [(&str, Color32, bool); 3] = [
+    let pills: [(&str, Color32, bool); 4] = [
+        ("SYMP", crate::symp_ui::ACCENT_SYMP, suite.symp.open),
         ("Muse", ACCENT_MUSE, suite.muse.open),
         ("Ariel", ACCENT_ARIEL, suite.ariel.open),
         ("Rack", ACCENT_RACK, suite.rack.open),
@@ -932,14 +935,16 @@ pub fn control_bar_pills(ui: &mut Ui, right_x: f32, cy: f32, suite: &mut MoanSui
         );
         if resp.clicked() {
             match i {
-                0 => suite.muse.open = !suite.muse.open,
-                1 => suite.ariel.open = !suite.ariel.open,
+                0 => suite.symp.open = !suite.symp.open,
+                1 => suite.muse.open = !suite.muse.open,
+                2 => suite.ariel.open = !suite.ariel.open,
                 _ => suite.rack.open = !suite.rack.open,
             }
         }
         resp.on_hover_text(match i {
-            0 => "Muse AI Studio — prompt-to-track, 6-stem split, Studio Chat",
-            1 => "Ariel — native parallel-formant vocal & singing synth",
+            0 => "Project SYMP — 55 pure-Rust instruments + 11 studio FX with Liquid Glass hardware faceplates",
+            1 => "Muse AI Studio — prompt-to-track, 6-stem split, Studio Chat",
+            2 => "Ariel — native parallel-formant vocal & singing synth",
             _ => "EuropaRack — 19-module polyphonic Eurorack patchbay",
         });
     }

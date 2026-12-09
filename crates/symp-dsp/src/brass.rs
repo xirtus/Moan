@@ -8,6 +8,9 @@
 //! - Smooth `tanh` bore-pressure saturation (zero hard-clamp crackle at ff)
 //! - Exact closed-form Bernoulli outward-striking lip valve + Levine-Schwinger RLC bell radiation.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f64::consts::{PI, TAU};
 
 use symp_model::{

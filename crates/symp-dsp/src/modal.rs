@@ -5,6 +5,9 @@
 //! - Silky broader-Q upper wood continuum (eliminating metallic comb-filter ringing)
 //! - 2-tap early back-plate wood coupling + natural high-frequency wood radiation roll-off
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::PI;
 
 pub const NUM_MODES: usize = 64;

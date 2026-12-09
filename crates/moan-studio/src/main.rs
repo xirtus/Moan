@@ -11,6 +11,7 @@ mod audio_rec;
 mod automation;
 mod bench;
 mod bounce;
+mod canvas_export;
 mod clock_follow;
 mod clock_in;
 mod count_in;
@@ -37,6 +38,7 @@ mod library;
 mod logicx;
 mod logicx_import;
 mod marker_track;
+mod mcp_wiring;
 mod menus;
 mod midi_file;
 mod midi_fx;
@@ -46,6 +48,8 @@ mod midi_out;
 mod mixer;
 mod moan_suite;
 mod model;
+mod modular_gpu;
+mod modular_rack_ui;
 mod mtc_in;
 mod musical_typing;
 mod native_menu;
@@ -1145,12 +1149,51 @@ impl App {
     /// them into the new region.
     fn play_and_record_midi(&mut self, ctx: &egui::Context) {
         let mut input = Vec::new();
+        let mut raw_midi = Vec::new();
         if let Some(midi) = self.midi.as_mut() {
             midi.poll(&mut input);
+            midi.poll_raw(&mut raw_midi);
         }
         // The computer keyboard, when Musical Typing is on, makes the same live notes.
         self.ui.typing.read_keys(ctx);
-        input.extend(self.ui.typing.take());
+        let typing_notes = self.ui.typing.take();
+        let rack_wants_midi = self.ui.suite.rack.open
+            || self.ui.suite.rack.midi_learn_mode
+            || self.ui.suite.rack.midi_bridge.learn.is_armed()
+            || self.ui.suite.rack.midi_bridge.learn.mapping_count() > 0;
+        if rack_wants_midi && raw_midi.is_empty() && !typing_notes.is_empty() {
+            for note in &typing_notes {
+                match *note {
+                    recorder::LiveNote::On { pitch, vel } => {
+                        raw_midi.push(([0x90, pitch & 0x7F, vel.min(127)], 3));
+                    }
+                    recorder::LiveNote::Off { pitch } => {
+                        raw_midi.push(([0x80, pitch & 0x7F, 0], 3));
+                    }
+                    recorder::LiveNote::Bend { val } => {
+                        let lsb = (val & 0x7F) as u8;
+                        let msb = ((val >> 7) & 0x7F) as u8;
+                        raw_midi.push(([0xE0, lsb, msb], 3));
+                    }
+                    recorder::LiveNote::Pressure { val } => {
+                        raw_midi.push(([0xD0, val.min(127), 0], 2));
+                    }
+                    recorder::LiveNote::Modulation { val } => {
+                        raw_midi.push(([0xB0, 1, val.min(127)], 3));
+                    }
+                    recorder::LiveNote::Sustain { val } => {
+                        raw_midi.push(([0xB0, 64, val.min(127)], 3));
+                    }
+                }
+            }
+        }
+        input.extend(typing_notes);
+        if rack_wants_midi && !raw_midi.is_empty() {
+            let applied = self.ui.suite.rack.process_raw_midi(&raw_midi, &mut self.project);
+            if applied > 0 && self.ui.suite.rack.open {
+                ctx.request_repaint();
+            }
+        }
         let p = &mut self.project;
         let s = &mut self.ui;
         let track = s.rec.target().map_or(p.selected_track, |(t, _)| t);
@@ -1921,6 +1964,10 @@ fn print_help() {
         "  --layout-shots <folder>   save pictures of the layout at four window sizes, then exit"
     );
     println!("  --screenshot <file.png>   save one picture of the window, then exit");
+    println!("  --export-canvas <file.html>");
+    println!("                            export an interactive Catppuccin Mocha HTML session canvas, then exit");
+    println!("  --mcp [--project <file.prowave>]");
+    println!("                            run headless stdio JSON-RPC 2.0 MCP server (DAW, Modular, Vibe Forge)");
     println!("  --scan-ladspa <file>      list the plug-ins in a LADSPA library, then exit (the");
     println!("                            Plugin Manager reads each library in a child process)");
     println!("  --scan-vamp <file>        list the analysers in a Vamp library, then exit");
@@ -1966,6 +2013,61 @@ fn main() -> eframe::Result {
     }
     if flag("--help") || flag("-h") {
         print_help();
+        return Ok(());
+    }
+    // `--mcp [--project <file.prowave>]` runs the headless stdio JSON-RPC 2.0 MCP server.
+    if flag("--mcp") {
+        let project_path = if let Some(pos) = all_args.iter().position(|a| a == "--project") {
+            let Some(p) = all_args.get(pos + 1).map(std::path::PathBuf::from) else {
+                eprintln!("--project needs a path, for example: moan --mcp --project song.prowave");
+                std::process::exit(2);
+            };
+            Some(p)
+        } else {
+            all_args.iter().skip(1).find_map(|a| {
+                let p = std::path::Path::new(a);
+                (p.extension().and_then(|e| e.to_str()) == Some(prowave_project::EXTENSION))
+                    .then(|| p.to_path_buf())
+            })
+        };
+        if let Err(err) = mcp_wiring::serve_stdio(project_path.as_deref()) {
+            eprintln!("moan --mcp error: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    // `--export-canvas <file.html>` exports a self-contained HTML session canvas without opening a window.
+    if let Some(pos) = all_args.iter().position(|a| a == "--export-canvas") {
+        let Some(out_path) = all_args.get(pos + 1).map(std::path::PathBuf::from) else {
+            eprintln!("--export-canvas needs a file name, for example: moan --export-canvas session.html");
+            std::process::exit(2);
+        };
+        let project_path = all_args.iter().skip(1).enumerate().find_map(|(i, a)| {
+            if i + 1 == pos || i == pos {
+                return None;
+            }
+            let p = std::path::Path::new(a);
+            (p.extension().and_then(|e| e.to_str()) == Some("prowave")).then(|| p.to_path_buf())
+        });
+        let project = if let Some(path) = project_path {
+            match project_io::open_project(&path, &egui::Context::default()) {
+                Ok((p, _warnings)) => p,
+                Err(err) => {
+                    eprintln!("moan: cannot open {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            Project::demo()
+        };
+        if let Err(err) = canvas_export::export_canvas_to_file(
+            &project,
+            canvas_export::DEFAULT_SAMPLE_RATE_HZ,
+            &out_path,
+        ) {
+            eprintln!("moan: cannot write canvas {}: {err}", out_path.display());
+            std::process::exit(1);
+        }
         return Ok(());
     }
     let bench_out = bench::requested(&all_args);
@@ -2045,6 +2147,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
             symp_gpu::init(cc.wgpu_render_state.as_ref());
+            modular_gpu::init(cc.wgpu_render_state.as_ref());
             // Cmd/Ctrl + = / - / 0 resize the interface through `ui_scale` instead, which
             // also keeps the fit for small windows.
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);

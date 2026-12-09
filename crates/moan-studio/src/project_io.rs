@@ -221,12 +221,23 @@ fn insert_doc(s: &crate::model::Insert) -> prowave_project::InsertDoc {
             .unwrap_or_default(),
         ..Default::default()
     });
+    let params = if s.symp_fx.is_some() {
+        s.params.to_vec()
+    } else {
+        s.params[..s.kind.params().len()].to_vec()
+    };
     prowave_project::InsertDoc {
         kind: s.name().into(),
         bypass: s.bypass,
-        params: s.params[..s.kind.params().len()].to_vec(),
+        params,
         ir_file: s.ir_file.and_then(crate::ir_files::to_doc),
         plugin: hosted.or_else(|| s.plugin.and_then(crate::plugins::to_doc)),
+        symp_fx: s.symp_fx.map(str::to_string),
+        vibe_forge: s.vibe_forge.map(|vf| prowave_project::VibeForgeInsertDoc {
+            prompt: vf.prompt.to_string(),
+            bundle_json: vf.bundle_json.to_string(),
+            params: vf.params.to_vec(),
+        }),
     }
 }
 
@@ -260,6 +271,33 @@ fn hosted_from_doc(d: &prowave_project::PluginDoc, bypass: bool) -> Option<crate
 fn inserts_from_fx_docs(fx: &[prowave_project::InsertDoc]) -> Vec<crate::model::Insert> {
     fx.iter()
         .filter_map(|d| {
+            if let Some(vf) = d.vibe_forge.as_ref().filter(|v| !v.bundle_json.is_empty()) {
+                if moan_vibe_forge::MoanForgeBundle::from_json_bytes(vf.bundle_json.as_bytes()).is_ok() {
+                    let mut params = [0.5f32; 64];
+                    for (slot, &val) in params.iter_mut().zip(&vf.params) {
+                        *slot = finite_in(val, 0.0, 1.0, 0.5);
+                    }
+                    let mut ins = crate::model::Insert::new_vibe_forge(&vf.prompt, &vf.bundle_json, params);
+                    ins.bypass = d.bypass;
+                    return Some(ins);
+                }
+            }
+            let symp_id = d.symp_fx.as_deref().or_else(|| {
+                (d.plugin.is_none() && prowave_engine::FxKind::from_name(&d.kind).is_none())
+                    .then_some(d.kind.as_str())
+            });
+            if let Some(id) = symp_id {
+                if let Some(entry) = moan_symp::find_entry(id)
+                    .filter(|e| e.kind == moan_symp::SympKind::Effect)
+                {
+                    let mut ins = crate::model::Insert::new_symp_fx(entry.id);
+                    ins.bypass = d.bypass;
+                    for (slot, &v) in ins.params.iter_mut().zip(&d.params) {
+                        *slot = finite_in(v, 0.0, 1.0, *slot);
+                    }
+                    return Some(ins);
+                }
+            }
             if let Some(plugin) = d.plugin.as_ref().filter(|p| is_hosted_doc(p)) {
                 return hosted_from_doc(plugin, d.bypass);
             }
@@ -299,6 +337,7 @@ fn inserts_from_fx_docs(fx: &[prowave_project::InsertDoc]) -> Vec<crate::model::
                 plugin,
                 hosted: 0,
                 symp_fx: None,
+                vibe_forge: None,
             })
         })
         .take(prowave_engine::MAX_INSERTS)
@@ -514,6 +553,20 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
             aux_bus: t.aux_bus,
             groove: t.params.groove,
             follow_groove: t.params.follow_groove,
+            symp: t.symp.as_ref().map(|s| prowave_project::SympTrackDoc {
+                id: s.id.clone(),
+                preset: s.preset,
+                params: s.params.clone(),
+            }),
+            vibe_forge: t
+                .vibe_forge
+                .as_ref()
+                .map(|vf| prowave_project::VibeForgeTrackDoc {
+                    prompt: vf.prompt.clone(),
+                    bundle_json: vf.bundle_json.clone(),
+                    preset: vf.preset,
+                    params: vf.params.to_vec(),
+                }),
             midi_fx: t
                 .midi_fx
                 .iter()
@@ -716,6 +769,7 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
                 color: [m.color.r(), m.color.g(), m.color.b()],
             })
             .collect(),
+        modular_rack: p.modular_rack.clone(),
         ..ProjectDoc::default()
     };
     (doc, media)
@@ -897,7 +951,44 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
             soundfont: soundfont_of(t),
             sampler: sampler_of(t),
             epiano: epiano_of(t),
-            symp: None,
+            symp: t
+                .symp
+                .as_ref()
+                .filter(|s| {
+                    moan_symp::find_entry(&s.id)
+                        .is_some_and(|e| e.kind == moan_symp::SympKind::Instrument)
+                })
+                .map(|s| crate::model::SympTrackUse {
+                    id: s.id.clone(),
+                    preset: s.preset,
+                    params: s
+                        .params
+                        .iter()
+                        .map(|&v| if v.is_finite() { v } else { 0.0 })
+                        .collect(),
+                }),
+            vibe_forge: t
+                .vibe_forge
+                .as_ref()
+                .filter(|vf| {
+                    !vf.bundle_json.is_empty()
+                        && moan_vibe_forge::MoanForgeBundle::from_json_bytes(
+                            vf.bundle_json.as_bytes(),
+                        )
+                        .is_ok()
+                })
+                .map(|vf| {
+                    let mut params = [0.0f32; 64];
+                    for (dst, &src) in params.iter_mut().zip(&vf.params) {
+                        *dst = finite_in(src, 0.0, 1.0, 0.0);
+                    }
+                    crate::model::VibeForgeTrackUse {
+                        prompt: vf.prompt.clone(),
+                        bundle_json: vf.bundle_json.clone(),
+                        preset: vf.preset,
+                        params,
+                    }
+                }),
             drums: drums_of(t),
             icon: t
                 .icon
@@ -1034,6 +1125,7 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
         });
     }
     p.tracks = tracks;
+    p.modular_rack = doc.modular_rack.clone();
     // A hand-edited file cannot nest tracks deeper than the folders above them allow.
     p.normalize_nesting();
     p.playing = false;

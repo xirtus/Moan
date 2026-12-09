@@ -3,6 +3,9 @@
 //! Fixed power-of-two capacity (`MAX_DELAY = 2048` supports down to ~24 Hz at 48 kHz)
 //! with zero heap allocation on the audio thread.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 pub const MAX_DELAY: usize = 2048;
 const DELAY_MASK: usize = MAX_DELAY - 1;
 

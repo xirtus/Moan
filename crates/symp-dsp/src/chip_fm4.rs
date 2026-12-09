@@ -2,7 +2,7 @@
 //!
 //! Architecture (clean-room implementation modeled strictly from published 4-op FM & PSG silicon specs):
 //! - 14-bit hardware Log-Sin (256-entry quarter-wave) + Exponential Attenuator (256-entry) lookup
-//!   tables initialized once via `OnceLock` (zero real-time allocations).
+//!   tables initialized once via `OnceCell` (zero real-time allocations).
 //! - All 8 authentic 4-operator FM algorithms (`0..=7`) plus Op 1 2-sample averaged self-feedback
 //!   (`0..=7`, spanning `0` to `4*pi` phase modulation).
 //! - Full 5-stage Envelope Generator (`AR`, `D1R`, `SL`, `D2R`, `RR`) with exact sample-rate-invariant
@@ -22,8 +22,12 @@
 //! - Zero heap allocations in `process()`, `set_param()`, `load_preset()`, `set_sample_rate()`, `reset()`.
 //! - Bit-deterministic (`DetRng`), zero NaNs/Infs, bounded stereo output (`peak <= 1.0`).
 
+use alloc::{boxed::Box, vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::TAU;
-use std::sync::OnceLock;
+use crate::no_std_math::OnceCell;
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
 
@@ -64,7 +68,7 @@ const DELAY_BUF_LEN: usize = 32768;
 const DELAY_BUF_MASK: usize = DELAY_BUF_LEN - 1;
 
 // ============================================================================
-// 14-Bit Hardware Log-Sin + Exponential Attenuator Lookup Tables (`OnceLock`)
+// 14-Bit Hardware Log-Sin + Exponential Attenuator Lookup Tables (`OnceCell`)
 // ============================================================================
 
 struct Fm4Tables {
@@ -74,7 +78,7 @@ struct Fm4Tables {
     exp_table: [u16; 256],
 }
 
-static FM4_TABLES: OnceLock<Fm4Tables> = OnceLock::new();
+static FM4_TABLES: OnceCell<Fm4Tables> = OnceCell::new();
 
 #[inline]
 fn fm4_tables() -> &'static Fm4Tables {
@@ -2812,6 +2816,8 @@ impl SympInstrument for SympFm4Engine {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{boxed::Box};
     use super::*;
 
     #[test]

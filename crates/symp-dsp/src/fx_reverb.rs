@@ -5,6 +5,10 @@
 //! sample-rate-invariant time constants across 44.1 / 48 / 96 / 192 kHz, and
 //! deterministic state reset.
 
+use alloc::{boxed::Box, vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{FRAC_PI_2, TAU};
 
 use symp_model::{ParamSpec, PresetMeta, SympEffect};
@@ -1302,6 +1306,8 @@ impl SympEffect for SympGateVerb {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{string::String, vec::Vec, vec};
     use super::*;
 
     /// Generate a punchy snare-like burst (short noise + 190 Hz body transient).

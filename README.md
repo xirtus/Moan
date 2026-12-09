@@ -43,8 +43,10 @@ Prebuilt binaries and native OS packages are published on the [**Moan GitHub Rel
 - **Project SYMP Native Synthesis &amp; FX Suite (`52 Instruments + 15 Studio FX`)**: A clean-room, zero-dependency, zero-allocation pure-Rust collection of physical modeling, analog, wavetable, FM, granular, retro chip, and boutique studio FX engines with **1,255 built-in presets** and **49 bespoke Liquid Glass / vintage hardware faceplate skins**.
 - **Muse AI Studio (`crates/moan-gen`)**: Zero-cost opt-in generative music &amp; mixing assistant toggled from the Control Bar (`Muse` pill) — prompt-to-track generation, 6-stem separation (Vocals, Drums, Bass, Chords, FX, Other), LRC lyrics sync, Natural-Language Studio Chat, and a 4-tier hardware budget (`Tier 0` instant pure-Rust 0 MB RAM → `Tier 1` external bridge → `Tier 2/3` local GGUF).
 - **Ariel Vocal Synth (`crates/moan-core`)**: Native `#![no_std]` 48 kHz parallel-formant singing &amp; speech synthesizer (`Ariel` pill) with pitch, formant, vibrato, breathiness, and vocal effort controls.
-- **EuropaRack Modular (`crates/moan-modular`)**: 19-module polyphonic Eurorack patchbay (`Rack` pill) with Dark Room mode, factory patches, and 64-frame block rendering straight to timeline.
-- **First-Class SexOS Microkernel Native (`apps/moan*`, `#![no_std]`)**: The exact same `#![no_std]` Rust DSP cores power desktop macOS/Linux/Windows and native SexOS (`sex-pdx`, `sexbell`, `UiIR`) with bit-for-bit identical audio output.
+- **EuropaRack West Coast &amp; Eurorack Modular (`crates/moan-modular`, `crates/moan-modular-bridge`, `crates/moan-studio`)**: 33-module 16-channel polyphonic `#![no_std]` modular engine with 16 factory patches (Thru-Zero Complex Dual Osc, ADAA1 Wavefolder, nonlinear Dual Vactrol LPG, Dual Slope Generator, Source of Uncertainty, Kinesthetic Touchplate Sequencer, plus 6 clean-room macro/modal/physical/granular DSP engines), lock-free off-thread graph swap, MIDI 1.0/MPE/MIDI 2.0 UMP + 1-click MIDI Learn, bidirectional UDP OSC 1.0/1.1, and a resource-frugal `wgpu` WGSL modular rack UI (with automatic 2D fallback and 0% idle GPU overhead).
+- **Vibe Forge Runtime AI Synth &amp; FX VM (`crates/moan-vibe-forge`)**: Sandboxed `#![no_std]` 32-register/DAG bytecode DSP VM (`BlockInstrument` &amp; `BlockEffect`, 64 automatable parameters, bounded fuel/cycle watchdog, SexOS PKU arena support), closed-loop FFT/timbre refinement (`match_audio`, `match_partials`, `match_harmonics`), live 8-slot 10 ms crossfade A/B Test Bin, and `.moanforge` bundles.
+- **Native DAW MCP Server &amp; Mix Doctor (`crates/moan-mcp`, `--mcp`)**: Built-in stdio JSON-RPC 2.0 MCP server (`moan-studio --mcp`) with atomic `snapshot -> validate -> apply -> readback -> rollback` transactions, musical DSL tools, 9 modular rack MCP tools, and an audio-aware Mix Doctor (BS.1770-4 LUFS, 4x true peak, crest factor, 6-band spectral tilt, stereo phase correlation, transient density, and pre/post-FX deltas).
+- **First-Class SexOS SASOS Native (`apps/moan*`, `#![no_std]`)**: The exact same `#![no_std]` Rust DSP cores (`moan-core`, `symp-model`, `symp-dsp`, `moan-modular`, `moan-vibe-forge` VM) power desktop macOS/Linux/Windows and SexOS's non-POSIX Single-Address-Space OS (`sex-pdx`, `sexbell`, `SasosDmaRing`, `L1FusedBlock`, `SasosPluginDomain` PKU, `UiIR`) with bit-identical audio output.
 
 ---
 
@@ -93,13 +95,14 @@ flowchart TB
     end
 
     subgraph Engine["Real-Time Lock-Free Audio Core (0 Allocations)"]
-        Prowave["prowave-engine<br/>64-bit Summing · PDC · CLAP/VST3/AU Host"]
-        SYMP["Project SYMP DSP Core<br/>52 Instruments · 15 Studio FX · 1,255 Presets"]
-        Core["moan-core / moan-modular<br/>Ariel Vocal Synth · EuropaRack 19-Module Patchbay"]
+        Prowave["prowave-engine<br/>64-bit Summing · Multi-Core DAG · Silence Gating"]
+        SYMP["Project SYMP &amp; Vibe Forge<br/>#![no_std] DSP · 67 SYMP Plugins · Bytecode DSP VM"]
+        Core["moan-core / moan-modular<br/>Ariel Vocal Synth · EuropaRack 33-Module West Coast Patchbay"]
     end
 
-    subgraph AI["Opt-In Creative & Mixing Intelligence"]
-        Muse["Muse AI Studio (moan-gen)<br/>Tier 0 (0 MB) → Local GGUF · 6-Stem Split · Mix Advisor"]
+    subgraph AI["Opt-In Creative, Mixing &amp; Protocol Layer"]
+        Muse["Muse AI Studio (moan-gen)<br/>Tier 0 (0 MB) → Local GGUF · 6-Stem Split"]
+        Mcp["moan-mcp &amp; moan-modular-bridge<br/>Stdio JSON-RPC 2.0 · Mix Doctor · MIDI 2.0/MPE · UDP OSC"]
     end
 
     Desktop --> Prowave
@@ -107,7 +110,9 @@ flowchart TB
     SexUI --> Core
     Prowave --> SYMP
     Prowave --> Core
-    Muse -. "MIDI / Stems / Mix Hints" .-> Prowave
+    Muse -. "MIDI / Stems / Hints" .-> Prowave
+    Mcp -. "Atomic Transactions / CV / OSC" .-> Prowave
+    Mcp -. "Patch Swap / SPSC" .-> Core
 ```
 
 ---
@@ -140,11 +145,14 @@ cargo run -p moan-studio
 
 # Capture a headless UI screenshot
 cargo run -p moan-studio -- --screenshot /tmp/moan.png
+
+# Run the built-in stdio JSON-RPC 2.0 MCP server
+cargo run -p moan-studio -- --mcp
 ```
 
 ### SexOS Native (`#![no_std]`)
 
-The `#![no_std]` core crates (`crates/moan-core`, `crates/moan-gen`, `crates/moan-modular`, `crates/moan-plugin`, `crates/moan-export`) and native SexOS bundles (`apps/moan*`) compile directly against the SexOS SASOS microkernel toolchain (`sex-pdx` / `sexbell` / `UiIR`).
+The `#![no_std]` pure-Rust DSP crates (`crates/moan-core`, `crates/symp-model`, `crates/symp-dsp`, `crates/moan-modular`, `crates/moan-vibe-forge` VM core, `crates/moan-gen`, `crates/moan-plugin`, `crates/moan-export`) and native SexOS bundles (`apps/moan*`) compile directly against the SexOS SASOS microkernel toolchain (`sex-pdx` / `sexbell` / `UiIR` / `SasosDmaRing` / PKU domains). See `docs/AI_MODULAR_ARCHITECTURE_REPORT.md` and `docs/SEXOS_SASOS_AUDIO_ARCHITECTURE.md` for full contracts and cycle budgets.
 
 ---
 
@@ -153,4 +161,4 @@ The `#![no_std]` core crates (`crates/moan-core`, `crates/moan-gen`, `crates/moa
 Moan Studio and Project SYMP are licensed under **GPL-3.0-only**.
 
 - Moan Studio's desktop UI shell, real-time audio engine, and format importers build upon [Pro-Wave](https://github.com/fabox-os/Pro-Wave) (`GPL-3.0-or-later`, Copyright (C) 2026 the ProWave contributors; see `LICENSE-PROWAVE`).
-- Project SYMP builds clean-room upon peer-reviewed acoustic modeling research and `GPL-3.0` / `MPL-2.0` / `MIT` / `CC0` open-source ecosystems (including `NeSS`, `unsampled-piano`, `klp-music-bank`, `Odin 2`, `ChipTuneStudio`, `superduper-dsp`, `swtdr34mz-afk`, `RipplerX`, `STK`, `VCSL`, and `open-vital-resources`; full notices preserved in `THIRD_PARTY_NOTICES.md`).
+- Project SYMP, `moan-mcp`, `moan-vibe-forge`, `moan-modular`, and `moan-modular-bridge` are clean-room `GPL-3.0-only` Rust implementations grounded in peer-reviewed acoustic modeling research and open-source architectural/DSP-math inspirations (zero AGPL-3.0 or proprietary code copied; full notices preserved in `SYMP_THIRD_PARTY_NOTICES.md`).

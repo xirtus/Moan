@@ -30,6 +30,10 @@
 //! - Sample-rate-invariant time constants across 44.1 kHz, 48 kHz, 96 kHz, 192 kHz
 //! - Bit-deterministic (`DetRng`), zero NaNs/Infs, bounded stereo output (`peak <= 1.0`)
 
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
@@ -2976,6 +2980,8 @@ impl SympInstrument for SympDigital990Engine {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec};
     use super::*;
 
     const FORBIDDEN_TRADEMARKS: &[&str] = &[

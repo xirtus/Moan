@@ -232,6 +232,47 @@ pub struct Insert {
     pub hosted: u32,
     /// A built-in Project SYMP pure-Rust stereo studio effect (`moan_symp::CATALOG` ID).
     pub symp_fx: Option<&'static str>,
+    /// A Vibe Forge 64-parameter runtime DSP effect (interned bundle JSON + full 64 params).
+    pub vibe_forge: Option<VibeForgeInsertUse>,
+}
+
+/// Interns dynamic strings (e.g. `.moanforge` bundle JSON) into `'static` slices once per unique
+/// value so `Insert` remains `Copy`.
+pub fn intern_static(s: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    if s.is_empty() {
+        return "";
+    }
+    let mut pool = match POOL.get_or_init(Default::default).lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(&existing) = pool.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    pool.insert(leaked);
+    leaked
+}
+
+/// A Vibe Forge 64-parameter stereo insert effect on a channel strip (`Copy` via interned strings).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct VibeForgeInsertUse {
+    pub prompt: &'static str,
+    pub bundle_json: &'static str,
+    pub params: [f32; 64],
+}
+
+impl VibeForgeInsertUse {
+    pub fn new(prompt: &str, bundle_json: &str, params: [f32; 64]) -> Self {
+        Self {
+            prompt: intern_static(prompt),
+            bundle_json: intern_static(bundle_json),
+            params,
+        }
+    }
 }
 
 impl Insert {
@@ -245,6 +286,7 @@ impl Insert {
             plugin: None,
             hosted: 0,
             symp_fx: None,
+            vibe_forge: None,
         }
     }
 
@@ -258,6 +300,7 @@ impl Insert {
             plugin: Some(plugin),
             hosted: 0,
             symp_fx: None,
+            vibe_forge: None,
         }
     }
 
@@ -287,12 +330,31 @@ impl Insert {
             plugin: None,
             hosted: 0,
             symp_fx: Some(id),
+            vibe_forge: None,
+        }
+    }
+
+    /// A Vibe Forge 64-parameter stereo insert effect from a `.moanforge` JSON bundle.
+    pub fn new_vibe_forge(prompt: &str, bundle_json: &str, params: [f32; 64]) -> Self {
+        let mut preview_params = [0.5f32; prowave_engine::MAX_FX_PARAMS];
+        preview_params.copy_from_slice(&params[..prowave_engine::MAX_FX_PARAMS]);
+        Self {
+            kind: prowave_engine::FxKind::Plugin,
+            bypass: false,
+            params: preview_params,
+            ir_file: None,
+            plugin: None,
+            hosted: 0,
+            symp_fx: None,
+            vibe_forge: Some(VibeForgeInsertUse::new(prompt, bundle_json, params)),
         }
     }
 
     /// The effect's kind name; for a plug-in see [`Insert::label`].
     pub fn name(&self) -> &'static str {
-        if let Some(id) = self.symp_fx {
+        if self.vibe_forge.is_some() {
+            "Vibe Forge"
+        } else if let Some(id) = self.symp_fx {
             moan_symp::find_entry(id).map_or("SYMP FX", |e| e.name)
         } else if self.hosted != 0 {
             crate::hosted_plugins::name(self.hosted)
@@ -303,6 +365,13 @@ impl Insert {
 
     /// What the strip's slot and the effect window show: the plug-in's own name for a plug-in.
     pub fn label(&self) -> String {
+        if let Some(vf) = self.vibe_forge {
+            if !vf.prompt.is_empty() {
+                let short: String = vf.prompt.chars().take(24).collect();
+                return format!("Forge: {short}");
+            }
+            return "Vibe Forge FX".to_string();
+        }
         if let Some(id) = self.symp_fx {
             return moan_symp::find_entry(id)
                 .map_or("SYMP FX", |e| e.name)
@@ -803,6 +872,8 @@ pub struct Track {
     /// A Project SYMP pure-Rust synthesizer or physical-modeling instrument assigned to this
     /// track (wins over Electric Piano, SoundFont, and default synth patch).
     pub symp: Option<SympTrackUse>,
+    /// A Vibe Forge 64-parameter synthesized instrument assigned to this track (wins over SYMP).
+    pub vibe_forge: Option<VibeForgeTrackUse>,
     /// The Drum Machine the track plays: sixteen pads on the keys 36 to 51 (it wins over the
     /// Sampler and a SoundFont).
     pub drums: Option<crate::drum_kit::DrumsUse>,
@@ -839,6 +910,15 @@ pub struct SympTrackUse {
     pub id: String,
     pub preset: usize,
     pub params: Vec<f32>,
+}
+
+/// A Vibe Forge 64-parameter instrument assigned to a software-instrument track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VibeForgeTrackUse {
+    pub prompt: String,
+    pub bundle_json: String,
+    pub preset: usize,
+    pub params: [f32; 64],
 }
 
 /// The Electric Piano on a track: its dials (see `prowave_engine::epiano::dial`).
@@ -916,6 +996,7 @@ impl Track {
             sampler: None,
             epiano: None,
             symp: None,
+            vibe_forge: None,
             drums: None,
             icon: None,
             midi_channel: 1,
@@ -1083,6 +1164,8 @@ pub struct Project {
     pub show_master_track: bool,
     /// Parts hidden from every track header (Track > Configure Track Header). Empty: all shown.
     pub header_hidden: Vec<HeaderPart>,
+    /// EuropaRack modular patchbay state (synced on save/load & undo).
+    pub modular_rack: Option<prowave_project::ModularRackDoc>,
 }
 
 /// Deterministic pseudo-random so demo content is stable across runs.
@@ -1144,6 +1227,7 @@ impl Project {
             sampler: None,
             epiano: None,
             symp: None,
+            vibe_forge: None,
             drums: None,
             icon: None,
             summing_stack: false,
@@ -1213,6 +1297,7 @@ impl Project {
             sampler: None,
             epiano: None,
             symp: None,
+            vibe_forge: None,
             drums: None,
             icon: None,
             summing_stack: false,
@@ -1311,6 +1396,7 @@ impl Project {
             song_rev: 0,
             show_master_track: false,
             header_hidden: Vec::new(),
+            modular_rack: None,
             tempo_ramp: false,
             groove_onsets: Default::default(),
             groove_key: 0,

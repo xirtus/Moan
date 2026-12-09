@@ -104,6 +104,9 @@ impl Module for PolyAdsr {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.attack_ms = value.clamp(1.0, 10_000.0),
             1 => self.decay_ms = value.clamp(1.0, 10_000.0),
@@ -118,9 +121,14 @@ impl Module for PolyAdsr {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.is_empty() {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
         let poly_ch = if !inputs.is_empty() {
             inputs[0].poly_channels.clamp(1, MAX_POLY as u8) as usize
@@ -137,7 +145,7 @@ impl Module for PolyAdsr {
         for ch in 0..poly_ch {
             let v = &mut self.voices[ch];
 
-            for f in 0..BLOCK_FRAMES {
+            for f in 0..n {
                 let gate_in = if !inputs.is_empty() {
                     inputs[0].get_cv(ch, f)
                 } else {
@@ -310,6 +318,9 @@ impl Module for TempoLfo {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.sync_mode = value >= 0.5,
             1 => self.rate = value.clamp(0.01, 50.0),
@@ -325,11 +336,16 @@ impl Module for TempoLfo {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 5 {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let reset_cv = if !inputs.is_empty() {
                 inputs[0].get_cv(0, f)
             } else {

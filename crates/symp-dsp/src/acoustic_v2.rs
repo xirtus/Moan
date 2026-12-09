@@ -14,6 +14,9 @@
 //!   - Every feedback loop contains `SrDcBlocker` + 1-pole loop damping + `Adaa1Tanh` soft saturation.
 //!   - Sample-rate invariant across 44.1 / 48 / 96 kHz, bit-deterministic, finite output (`|y| <= 1.0`).
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{

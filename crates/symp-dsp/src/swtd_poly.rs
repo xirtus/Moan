@@ -15,6 +15,10 @@
 //! - Sample-rate-invariant envelopes, filters, and delay taps across 44.1 kHz, 48 kHz, and 96 kHz.
 //! - Bit-deterministic (`DetRng`), finite, bounded stereo output (`peak <= 1.0`).
 
+use alloc::{boxed::Box};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
@@ -3248,6 +3252,8 @@ impl SympInstrument for SympAcid101Engine {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec};
     use super::*;
 
     const FORBIDDEN_TRADEMARKS: &[&str] = &[

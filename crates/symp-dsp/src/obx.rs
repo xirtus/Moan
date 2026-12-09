@@ -18,6 +18,10 @@
 //! - Exact sample-rate-invariant time constants (`exp(-1 / (tau * fs))`)
 //! - Bit-deterministic (`DetRng`), zero NaNs/Infs, bounded output (`peak <= 1.0`)
 
+use alloc::{boxed::Box};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
@@ -1441,6 +1445,8 @@ impl SympInstrument for SympObxEngine {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{boxed::Box};
     use super::*;
 
     #[test]

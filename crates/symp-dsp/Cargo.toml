@@ -5,5 +5,9 @@ edition = "2021"
 license.workspace = true
 description = "Project SYMP zero-dependency, zero-allocation physical & modal modeling DSP core"
 
+[features]
+default = ["std"]
+std = ["symp-model/std"]
+
 [dependencies]
-symp-model = { path = "../symp-model" }
+symp-model = { path = "../symp-model", default-features = false }

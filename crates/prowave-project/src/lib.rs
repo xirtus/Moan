@@ -305,6 +305,64 @@ pub struct TrackDoc {
     pub groove: bool,
     pub follow_groove: bool,
     pub regions: Vec<RegionDoc>,
+    /// Project SYMP instrument assigned to this track (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symp: Option<SympTrackDoc>,
+    /// Vibe Forge synthesized instrument assigned to this track (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vibe_forge: Option<VibeForgeTrackDoc>,
+}
+
+/// Project SYMP instrument state saved on a track.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct SympTrackDoc {
+    pub id: String,
+    pub preset: usize,
+    pub params: Vec<f32>,
+}
+
+/// Vibe Forge 64-parameter instrument state saved on a track.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct VibeForgeTrackDoc {
+    pub prompt: String,
+    pub bundle_json: String,
+    pub preset: usize,
+    pub params: Vec<f32>,
+}
+
+/// Vibe Forge 64-parameter insert effect state saved on an insert slot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct VibeForgeInsertDoc {
+    pub prompt: String,
+    pub bundle_json: String,
+    pub params: Vec<f32>,
+}
+
+/// EuropaRack modular patchbay state saved on the project.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ModularRackDoc {
+    pub patch_name: String,
+    /// Hex-encoded binary `PatchGraph::encode_patch()` bytes.
+    pub patch_hex: String,
+    pub dark_room: bool,
+    pub bars: u32,
+    pub root_midi: u8,
+}
+
+impl Default for ModularRackDoc {
+    fn default() -> Self {
+        Self {
+            patch_name: String::new(),
+            patch_hex: String::new(),
+            dark_room: true,
+            bars: 4,
+            root_midi: 48,
+        }
+    }
 }
 
 /// One effect of a channel strip: its kind ("Channel EQ", "Compressor", "Space D", "Tape Delay",
@@ -322,6 +380,12 @@ pub struct InsertDoc {
     /// formats keep theirs in `PluginDoc::state`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<PluginDoc>,
+    /// Built-in Project SYMP studio effect catalog ID (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symp_fx: Option<String>,
+    /// Vibe Forge 64-parameter stereo insert effect (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vibe_forge: Option<VibeForgeInsertDoc>,
 }
 
 /// A hosted plug-in in an effect slot: which one, and for most formats its own state.
@@ -510,6 +574,8 @@ impl Default for TrackDoc {
             groove: false,
             follow_groove: false,
             regions: Vec::new(),
+            symp: None,
+            vibe_forge: None,
         }
     }
 }
@@ -571,6 +637,9 @@ pub struct ProjectDoc {
     pub show_master_track: bool,
     /// Names of the track-header parts that are hidden (Track > Configure Track Header).
     pub header_hidden: Vec<String>,
+    /// EuropaRack modular patchbay state (if modified/active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modular_rack: Option<ModularRackDoc>,
 }
 
 /// A time-signature change: `num/den` from the start of the 1-based `bar` on.
@@ -638,6 +707,7 @@ impl Default for ProjectDoc {
             midi_clock_in: None,
             show_master_track: false,
             header_hidden: Vec::new(),
+            modular_rack: None,
         }
     }
 }

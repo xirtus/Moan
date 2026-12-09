@@ -5,4 +5,8 @@ edition = "2021"
 license.workspace = true
 description = "Project SYMP parameter schema, MPE/CC curves, and lock-free telemetry snapshots"
 
+[features]
+default = ["std"]
+std = []
+
 [dependencies]

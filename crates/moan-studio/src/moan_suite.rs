@@ -6,14 +6,13 @@
 
 use crate::import;
 use crate::model::Project;
-use crate::theme::{ACCENT_ARIEL, ACCENT_MUSE, ACCENT_RACK, GRID_BG, PANEL, PANEL_RAISED, TEXT_DIM};
+use crate::theme::{ACCENT_ARIEL, ACCENT_MUSE, ACCENT_RACK, PANEL, TEXT_DIM};
 use egui::{Color32, CornerRadius, RichText, Stroke, Ui};
 use moan_core::vocal::{self, VoiceParams};
 use moan_core::{Frame, RATE};
 use moan_gen::{
     encode_wav_16bit, parse_studio_chat, MuseJobRequest, MuseMode, RamTier, StemRole, Tier0Engine,
 };
-use moan_modular::{FactoryPatch, PatchGraph};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,39 +175,15 @@ impl Default for ArielState {
     }
 }
 
-pub struct EuropaRackState {
-    pub open: bool,
-    pub patch_kind: FactoryPatch,
-    pub graph: PatchGraph,
-    pub dark_room: bool,
-    pub bars: u32,
-    pub root_midi: u8,
-    pub last_status: Option<String>,
-    pub render_count: u64,
-}
-
-impl Default for EuropaRackState {
-    fn default() -> Self {
-        let patch_kind = FactoryPatch::EuclideanAcidBassline;
-        let graph = patch_kind.build().unwrap_or_else(|_| PatchGraph::new());
-        Self {
-            open: false,
-            patch_kind,
-            graph,
-            dark_room: true,
-            bars: 4,
-            root_midi: 48, // C3
-            last_status: None,
-            render_count: 0,
-        }
-    }
-}
+pub type EuropaRackState = crate::modular_rack_ui::ModularRackState;
 
 #[derive(Default)]
 pub struct MoanSuite {
     pub muse: MuseState,
     pub ariel: ArielState,
     pub rack: EuropaRackState,
+    pub vibe_forge: crate::modular_rack_ui::VibeForgeUiState,
+    pub mix_doctor: crate::modular_rack_ui::MixDoctorUiState,
     pub symp: crate::symp_ui::SympRackState,
 }
 
@@ -269,6 +244,8 @@ pub fn show_windows(ctx: &egui::Context, project: &mut Project, suite: &mut Moan
     show_muse_window(ctx, project, &mut suite.muse);
     show_ariel_window(ctx, project, &mut suite.ariel);
     show_rack_window(ctx, project, &mut suite.rack);
+    crate::modular_rack_ui::show_vibe_forge_window(ctx, project, &mut suite.vibe_forge);
+    crate::modular_rack_ui::show_mix_doctor_window(ctx, project, &mut suite.mix_doctor);
     crate::symp_ui::show_symp_window(ctx, &mut suite.symp, project);
 }
 
@@ -699,181 +676,7 @@ fn show_ariel_window(ctx: &egui::Context, project: &mut Project, ariel: &mut Ari
 }
 
 fn show_rack_window(ctx: &egui::Context, project: &mut Project, rack: &mut EuropaRackState) {
-    if !rack.open {
-        return;
-    }
-    let mut open = rack.open;
-    let bg = if rack.dark_room {
-        Color32::from_rgb(0x11, 0x11, 0x15)
-    } else {
-        PANEL
-    };
-    egui::Window::new(
-        RichText::new("⚡ EuropaRack Modular Patchbay")
-            .color(Color32::WHITE)
-            .strong(),
-    )
-    .id(egui::Id::unique("moan_europarack"))
-    .open(&mut open)
-    .default_size([560.0, 400.0])
-    .resizable(true)
-    .frame(
-        egui::Frame::window(&ctx.global_style())
-            .fill(bg)
-            .stroke(Stroke::new(1.0, ACCENT_RACK.linear_multiply(0.75)))
-            .corner_radius(CornerRadius::same(8)),
-    )
-    .show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Factory Patch")
-                .selected_text(rack.patch_kind.name())
-                .show_ui(ui, |ui| {
-                    for p in FactoryPatch::ALL {
-                        if ui.selectable_label(rack.patch_kind == p, p.name()).clicked() {
-                            rack.patch_kind = p;
-                            if let Ok(g) = p.build() {
-                                rack.graph = g;
-                                rack.last_status = Some(format!("Loaded patch: {}", p.name()));
-                            }
-                        }
-                    }
-                });
-            ui.checkbox(&mut rack.dark_room, "Dark Room");
-        });
-        ui.separator();
-
-        // Render interactive rack module cards horizontally
-        egui::ScrollArea::horizontal()
-            .max_height(210.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for node in &mut rack.graph.nodes {
-                        egui::Frame::new()
-                            .fill(if rack.dark_room { GRID_BG } else { PANEL_RAISED })
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x3e)))
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(8.0)
-                            .show(ui, |ui| {
-                                ui.set_min_width(128.0);
-                                ui.set_min_height(175.0);
-                                ui.label(
-                                    RichText::new(format!("{:?}", node.kind))
-                                        .color(ACCENT_RACK)
-                                        .strong()
-                                        .size(12.0),
-                                );
-                                ui.label(
-                                    RichText::new(format!("Node #{}", node.id))
-                                        .color(TEXT_DIM)
-                                        .size(10.0),
-                                );
-                                ui.separator();
-                                let pcount = node.module.param_count();
-                                for idx in 0..pcount.min(4) {
-                                    let mut val = node.module.get_param(idx);
-                                    let max_v = if val.abs() > 10.0 {
-                                        (val.abs() * 2.0).max(2000.0)
-                                    } else {
-                                        (val.abs() * 2.0).max(1.0)
-                                    };
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("P{idx}"))
-                                                .color(TEXT_DIM)
-                                                .size(10.5),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(&mut val)
-                                                    .range(0.0..=max_v)
-                                                    .speed((max_v * 0.005).max(0.01)),
-                                            )
-                                            .changed()
-                                        {
-                                            node.module.set_param(idx, val);
-                                        }
-                                    });
-                                }
-                            });
-                    }
-                });
-            });
-
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(format!(
-                "Active Graph: {} modules • {} patch cables • 64-frame polyphonic scheduler",
-                rack.graph.nodes.len(),
-                rack.graph.cables.len()
-            ))
-            .color(TEXT_DIM)
-            .size(11.0),
-        );
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.label("Bars:");
-            ui.add(egui::DragValue::new(&mut rack.bars).range(1..=16));
-            ui.label("Root MIDI:");
-            ui.add(egui::DragValue::new(&mut rack.root_midi).range(24..=84));
-            let btn = egui::Button::new(
-                RichText::new("⚡ Render Patch to Timeline")
-                    .color(Color32::from_rgb(0x18, 0x10, 0x04))
-                    .strong(),
-            )
-            .fill(ACCENT_RACK);
-            if ui.add(btn).clicked() {
-                rack.render_count += 1;
-                let total_frames = bars_to_frames(rack.bars, project.tempo);
-                let step_frames = (total_frames / (rack.bars as usize * 4).max(1)).max(4800);
-                // Build a musical arpeggio trigger pattern in the selected root key
-                let intervals = [0u8, 3, 7, 10, 12, 7, 3, 0];
-                let mut notes = Vec::new();
-                let mut pos = 0usize;
-                let mut idx = 0usize;
-                while pos < total_frames {
-                    let key = (rack.root_midi + intervals[idx % intervals.len()]).min(127);
-                    notes.push(moan_core::midi::Note {
-                        start: pos as u32,
-                        frames: (step_frames * 3 / 4) as u32,
-                        key,
-                        velocity: 108,
-                    });
-                    pos += step_frames;
-                    idx += 1;
-                }
-                rack.graph.reset();
-                match rack.graph.bake_to_frames(total_frames, None, &notes) {
-                    Ok(frames) => {
-                        let name = format!("Rack: {}", rack.patch_kind.name());
-                        rack.last_status = Some(
-                            match push_frames_to_track(
-                                project,
-                                ctx,
-                                &frames,
-                                &name,
-                                ACCENT_RACK,
-                                "europarack",
-                                rack.render_count,
-                            ) {
-                                Ok(msg) => msg,
-                                Err(e) => e,
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        rack.last_status = Some(format!("EuropaRack bake error: {e:?}"));
-                    }
-                }
-            }
-        });
-
-        if let Some(status) = &rack.last_status {
-            ui.add_space(4.0);
-            ui.label(RichText::new(status).color(ACCENT_RACK).size(11.5));
-        }
-    });
-    rack.open = open;
+    crate::modular_rack_ui::show(ctx, project, rack);
 }
 
 /// Compact Logic Noir studio pills rendered in the Control Bar (`SYMP`, `Muse`, `Ariel`, `Rack`).
@@ -945,7 +748,7 @@ pub fn control_bar_pills(ui: &mut Ui, right_x: f32, cy: f32, suite: &mut MoanSui
             0 => "Project SYMP — 55 pure-Rust instruments + 11 studio FX with Liquid Glass hardware faceplates",
             1 => "Muse AI Studio — prompt-to-track, 6-stem split, Studio Chat",
             2 => "Ariel — native parallel-formant vocal & singing synth",
-            _ => "EuropaRack — 19-module polyphonic Eurorack patchbay",
+            _ => "EuropaRack — 33-module polyphonic West Coast & Eurorack patchbay",
         });
     }
 }

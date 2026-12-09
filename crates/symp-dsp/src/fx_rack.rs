@@ -19,6 +19,10 @@
 //! - Exact sample-rate-invariant time constants (`exp(-1 / (tau * fs))`) across 48 / 96 / 192 kHz
 //! - Bit-deterministic (`DetRng`), zero NaNs/Infs, bounded output (`peak <= 1.0`)
 
+use alloc::{boxed::Box, vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use crate::primitives::{Adaa1Tanh, CytomicSvf, SrDcBlocker, SvfMode};

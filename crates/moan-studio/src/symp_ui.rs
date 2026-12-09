@@ -518,9 +518,11 @@ fn draw_hardware_faceplate(
 
     let use_gpu = crate::symp_gpu::is_available();
     let time_sec = ctx.input(|i| i.time) as f32;
-    if use_gpu {
-        // Keep the GPU phosphor OLED/CRT scope animated smoothly while the SYMP rack is open.
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    let interactive_or_playing = project.playing || ctx.input(|i| i.pointer.any_down());
+    if use_gpu && interactive_or_playing {
+        // Animate the GPU phosphor OLED/CRT scope while audio is playing or knobs are dragged;
+        // silent idle scopes consume 0 background repaints.
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
     let bg_fill = if use_gpu { Color32::TRANSPARENT } else { bg_col };

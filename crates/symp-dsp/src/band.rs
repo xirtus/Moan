@@ -10,8 +10,12 @@
 //! - Optional 4-channel `BandMidiEvent` emission (Ch 1 Lead, Ch 2 Bass, Ch 3 Chords, Ch 10 Drums GM map)
 //! - Strictly zero heap allocations, zero locks, zero syscalls inside `process()` / `process_stems()`.
 
+use alloc::{boxed::Box, vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::TAU;
-use std::sync::OnceLock;
+use crate::no_std_math::OnceCell;
 
 use symp_model::{SympEvent, SympEventKind};
 
@@ -705,7 +709,7 @@ impl WavetableBank {
     }
 }
 
-static WT_BANK: OnceLock<Box<WavetableBank>> = OnceLock::new();
+static WT_BANK: OnceCell<Box<WavetableBank>> = OnceCell::new();
 
 #[inline]
 fn wt_bank() -> &'static WavetableBank {
@@ -3127,6 +3131,8 @@ impl SympBandEngine {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec};
     use super::*;
 
     fn rms(buf: &[f32]) -> f32 {

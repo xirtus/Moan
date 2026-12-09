@@ -1,5 +1,8 @@
 //! Per-sample exponential one-pole parameter smoothers.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use symp_model::{ParamId, ParamValues, PARAM_COUNT, PARAM_DESCS};
 
 #[derive(Debug, Clone, Copy)]

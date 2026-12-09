@@ -43,8 +43,11 @@ egui = "0.37"
 human-panic = "2.0.8"
 moan-core = { path = "../moan-core" }
 moan-gen = { path = "../moan-gen" }
+moan-mcp = { path = "../moan-mcp" }
 moan-modular = { path = "../moan-modular" }
+moan-modular-bridge = { path = "../moan-modular-bridge" }
 moan-symp = { path = "../moan-symp" }
+moan-vibe-forge = { path = "../moan-vibe-forge" }
 prowave-engine = { version = "0.1.0", path = "../prowave-engine" }
 prowave-garageband-import = { version = "0.1.0", path = "../prowave-garageband-import" }
 prowave-guitarpro = { version = "0.1.0", path = "../prowave-guitarpro" }

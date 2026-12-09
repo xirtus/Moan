@@ -3,6 +3,9 @@
 //! Pre-allocated fixed buffers, zero heap allocations, prime-length delays with
 //! 1-pole HF absorption for natural chamber/hall acoustic radiation.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 const FDN_CHANNELS: usize = 8;
 const MAX_FDN_DELAY: usize = 4096;
 const FDN_MASK: usize = MAX_FDN_DELAY - 1;

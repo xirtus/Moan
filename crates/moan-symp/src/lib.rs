@@ -498,10 +498,73 @@ pub const CATALOG: &[SympPluginEntry] = &[
         kind: SympKind::Effect,
     },
     SympPluginEntry {
+        id: "org.symp.bowed_v3",
+        name: "SYMP Bowed Strings V3",
+        category: "Acoustic",
+        tagline: "Hysteretic stick-slip Violin, Viola, Cello & Contrabass with 16-mode body IRs",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.winds_v3",
+        name: "SYMP Winds & Brass V3",
+        category: "Acoustic",
+        tagline: "Conical/cylindrical Sax, Clarinet, Flute & 2-DOF lip-valve shockwave Brass",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.unsampled_grand",
+        name: "SYMP Unsampled Grand",
+        category: "Keys",
+        tagline: "Zero-sample 3-string trichord grand piano with Stulov felt hammer & sympathetic strings",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.pipa_pluck",
+        name: "SYMP Pipa & World Pluck",
+        category: "World",
+        tagline: "Dual-course physical plucked Pipa, Harp, Koto, Sitar jawari & Acoustic Guitar",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.vocal_tract",
+        name: "SYMP Vocal Tract",
+        category: "Cinema",
+        tagline: "24-section Kelly-Lochbaum physical vocal-tract waveguide with nasal branch",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.gutter_chaos",
+        name: "SYMP Gutter Chaos",
+        category: "Physical",
+        tagline: "Duffing chaotic nonlinear oscillator coupled into a 16-band resonant filterbank",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.ddsp_neural",
+        name: "SYMP Neural-Physical DDSP",
+        category: "Acoustic",
+        tagline: "64-harmonic additive + filtered-noise residual driven by a #![no_std] control MLP",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.fdtd_plate",
+        name: "SYMP FDTD Nonlinear Plate",
+        category: "Drums",
+        tagline: "L1d-resident 16x16 SIMD 2D Kirchhoff/Berger nonlinear gong, cymbal & timpani plate",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
         id: "org.symp.fx.touchpad",
         name: "SYMP TouchPad",
         category: "Multi Effects",
         tagline: "XY tactile performance filter, repeater & glitch processor",
+        kind: SympKind::Effect,
+    },
+    SympPluginEntry {
+        id: "org.symp.fx.iron_inductor",
+        name: "SYMP Iron Inductor",
+        category: "Distortion",
+        tagline: "Jiles-Atherton ferromagnetic transformer hysteresis & passive RLC console EQ",
         kind: SympKind::Effect,
     },
 ];
@@ -580,6 +643,14 @@ pub fn instantiate_instrument(id: &str, sample_rate: f32) -> Option<Box<dyn Symp
         "org.symp.mirage16" => Box::new(SympOaseEngine::new(sr)),
         "org.symp.nova3" => Box::new(SympSuperlovaEngine::new(sr)),
         "org.symp.spectra_xy" => Box::new(SympHarmonicXYEngine::new(sr)),
+        "org.symp.bowed_v3" => Box::new(SympBowedV3Engine::new(sr, BowedInstrument::Violin)),
+        "org.symp.winds_v3" => Box::new(SympWindsV3Engine::new(sr)),
+        "org.symp.unsampled_grand" => Box::new(SympUnsampledGrandEngine::default_at(sr)),
+        "org.symp.pipa_pluck" => Box::new(SympPipaPluckEngine::default_at(sr)),
+        "org.symp.vocal_tract" => Box::new(SympVocalTractEngine::new(sr)),
+        "org.symp.gutter_chaos" => Box::new(SympGutterChaosEngine::new(sr)),
+        "org.symp.ddsp_neural" => Box::new(SympDdspEngine::new(sr, DdspPreset::SoloViolinNeural)),
+        "org.symp.fdtd_plate" => Box::new(SympFdtdPlateEngine::default_engine(sr)),
         _ => return None,
     };
     Some(inst)
@@ -600,6 +671,7 @@ pub fn instantiate_effect(id: &str, sample_rate: f32) -> Option<Box<dyn SympEffe
         "org.symp.fx.chronoverb" => Box::new(SympTimeZone::new(sr)),
         "org.symp.fx.tapebrake" => Box::new(SympRewind::new(sr)),
         "org.symp.fx.touchpad" => Box::new(SympSlideXY::new(sr)),
+        "org.symp.fx.iron_inductor" => Box::new(SympIronInductor::new(sr)),
         _ => return None,
     };
     Some(fx)
@@ -779,7 +851,7 @@ mod tests {
             }
             count += 1;
         }
-        assert_eq!(count, 55);
+        assert_eq!(count, 63);
     }
 
     #[test]
@@ -800,6 +872,6 @@ mod tests {
             );
             count += 1;
         }
-        assert_eq!(count, 11);
+        assert_eq!(count, 12);
     }
 }

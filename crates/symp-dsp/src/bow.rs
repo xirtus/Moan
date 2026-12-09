@@ -3,6 +3,9 @@
 //! - Hysteretic friction memory (smooth stick->slip transitions)
 //! - Velocity- and acceleration-coupled band-passed rosin bite
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use crate::rng::DetRng;
 
 #[derive(Debug, Clone, Copy)]

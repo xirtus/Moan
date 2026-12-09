@@ -106,6 +106,9 @@ impl Module for MatrixMixer {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         if index < 16 {
             let row = index / 4;
             let col = index % 4;
@@ -116,15 +119,20 @@ impl Module for MatrixMixer {
     fn reset(&mut self) {}
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.len() < 4 {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
         for out_idx in 0..4 {
-            outputs[out_idx].clear();
+            outputs[out_idx].clear_frames(n);
         }
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let mut in_audio = [[0.0f32; 2]; 4];
             let mut in_cv = [0.0f32; 4];
 
@@ -244,6 +252,9 @@ impl Module for StereoDelay {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.time_ms = value.clamp(1.0, 990.0),
             1 => self.feedback = value.clamp(0.0, 0.95),
@@ -261,13 +272,18 @@ impl Module for StereoDelay {
     }
 
     fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.is_empty() || self.buffer.is_empty() {
             return;
         }
+        let n = frames.clamp(1, BLOCK_FRAMES);
 
         let buf_len = self.buffer.len();
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let in_audio = if !inputs.is_empty() {
                 inputs[0].get_audio(f)
             } else {

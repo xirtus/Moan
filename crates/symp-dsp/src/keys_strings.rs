@@ -16,6 +16,10 @@
 //!    pluck-position comb, fret-buzz nonlinearity, active 3-band preamp, optical compressor,
 //!    Tube Stack all-tube head, 8x10 Fridge cab, subtle room).
 
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};

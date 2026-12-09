@@ -7,6 +7,10 @@
 //!   4. Multi-Sample-Rate & Live SR Switch (44.1 / 48 / 88.2 / 96 / 192 kHz) + Silence/Dirac Chaos
 //!   5. Hard Zero-Allocation Audio-Thread Check (verified in `lib.rs` alongside counting allocator)
 
+use alloc::{vec, vec::Vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::TAU;
 
 use symp_model::{SympEvent, SympEventKind};

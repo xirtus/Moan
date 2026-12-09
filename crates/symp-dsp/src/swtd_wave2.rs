@@ -23,6 +23,10 @@
 //!    `Bitcrush + Resonator`, `Grain Stutter + Pitch`, `Flanger + HPF`, `Phaser + Reverb`,
 //!    `Lo-Fi Vinyl + Chorus`, `RingMod + Echo`, `Freeze Wash`).
 
+use alloc::{boxed::Box, vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{
@@ -2840,6 +2844,8 @@ impl SympEffect for SympSlideXY {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec};
     use super::*;
 
     const FORBIDDEN_TRADEMARKS: &[&str] = &[

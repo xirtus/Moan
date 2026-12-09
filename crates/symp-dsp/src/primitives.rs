@@ -7,6 +7,9 @@
 //! - Unconditionally stable Cytomic/Simper TPT ZDF-SVF (`CytomicSvf`)
 //! - Band-limited `PolyBlepOsc` and sample-rate-scaled Modulated All-Pass `PlateReverb`
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{LN_2, PI, TAU};
 
 /// Overflow-safe First-Order Antiderivative Anti-Aliasing (ADAA1) for `tanh(x)`.

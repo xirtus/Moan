@@ -24,6 +24,9 @@
 //! - **Stereo Swirling Stage**: `Stereo Spread` (`0..1`) maps `0°..180°` L/R LFO phase
 //!   offset, subtle L/R delay asymmetry, and wet stereo width.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::TAU;
 
 use symp_model::{ParamSpec, PresetMeta, SympEffect};
@@ -1146,6 +1149,8 @@ impl SympEffect for SympBubblegum {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec::Vec, vec};
     use super::*;
 
     fn generate_test_signal(len: usize, sr: f32) -> (Vec<f32>, Vec<f32>) {

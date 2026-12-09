@@ -20,6 +20,8 @@ pub struct MidiIn {
     preferred: Option<String>,
     tx: SyncSender<LiveNote>,
     rx: Receiver<LiveNote>,
+    raw_tx: SyncSender<([u8; 3], u8)>,
+    raw_rx: Receiver<([u8; 3], u8)>,
     last_try: Option<Instant>,
 }
 
@@ -79,10 +81,29 @@ pub fn parse(msg: &[u8]) -> Option<LiveNote> {
     }
 }
 
+/// Captures a raw MIDI 1.0 channel voice message (`0x80..0xF0`, 2 or 3 bytes) without filtering CCs.
+pub fn parse_raw(msg: &[u8]) -> Option<([u8; 3], u8)> {
+    let status = *msg.first()?;
+    if !(0x80..0xF0).contains(&status) {
+        return None;
+    }
+    let expected_len = match status & 0xF0 {
+        0xC0 | 0xD0 => 2,
+        _ => 3,
+    };
+    if msg.len() < expected_len {
+        return None;
+    }
+    let b1 = msg[1] & 0x7F;
+    let b2 = if expected_len == 3 { msg[2] & 0x7F } else { 0 };
+    Some(([status, b1, b2], expected_len as u8))
+}
+
 impl MidiIn {
     pub fn new() -> Self {
         // Bounded: a device that floods the port cannot fill the memory.
         let (tx, rx) = sync_channel(4096);
+        let (raw_tx, raw_rx) = sync_channel(4096);
         let mut midi = Self {
             connection: None,
             port: None,
@@ -90,6 +111,8 @@ impl MidiIn {
             preferred: None,
             tx,
             rx,
+            raw_tx,
+            raw_rx,
             last_try: None,
         };
         midi.connect();
@@ -147,12 +170,16 @@ impl MidiIn {
         };
         let (port, name) = (&ports[index], names[index].clone());
         let tx = self.tx.clone();
+        let raw_tx = self.raw_tx.clone();
         match input.connect(
             port,
             "prowave-in",
             move |_stamp, msg, _| {
                 if let Some(note) = parse(msg) {
                     let _ = tx.try_send(note);
+                }
+                if let Some(raw) = parse_raw(msg) {
+                    let _ = raw_tx.try_send(raw);
                 }
             },
             (),
@@ -173,6 +200,13 @@ impl MidiIn {
         }
         while let Ok(note) = self.rx.try_recv() {
             out.push(note);
+        }
+    }
+
+    /// Appends raw MIDI 1.0 channel voice messages received since the last call (for Modular MIDI/Learn).
+    pub fn poll_raw(&mut self, out: &mut Vec<([u8; 3], u8)>) {
+        while let Ok(raw) = self.raw_rx.try_recv() {
+            out.push(raw);
         }
     }
 }
@@ -249,5 +283,15 @@ mod tests {
         assert_eq!(pick_port(&names, Some("Keys B"), Some("Keys B")), Some(1));
         assert_eq!(pick_port(&names, None, Some("Keys A")), Some(2));
         assert_eq!(pick_port(&[], Some("Keys A"), None), None);
+    }
+
+    #[test]
+    fn parse_raw_captures_all_ccs_while_parse_ignores_non_sustain() {
+        assert_eq!(parse(&[0xb0, 74, 100]), None);
+        assert_eq!(parse_raw(&[0xb0, 74, 100]), Some(([0xb0, 74, 100], 3)));
+        assert_eq!(parse_raw(&[0xb1, 1, 64]), Some(([0xb1, 1, 64], 3)));
+        assert_eq!(parse_raw(&[0xd0, 88]), Some(([0xd0, 88, 0], 2)));
+        assert_eq!(parse_raw(&[0xf8]), None);
+        assert_eq!(parse_raw(&[0xb0, 74]), None);
     }
 }

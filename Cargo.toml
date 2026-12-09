@@ -3,9 +3,12 @@ resolver = "2"
 members = [
     "crates/moan-core",
     "crates/moan-gen",
+    "crates/moan-mcp",
     "crates/moan-modular",
+    "crates/moan-modular-bridge",
     "crates/moan-studio",
     "crates/moan-symp",
+    "crates/moan-vibe-forge",
     "crates/prowave-dsp-kit",
     "crates/prowave-dssi",
     "crates/prowave-engine",

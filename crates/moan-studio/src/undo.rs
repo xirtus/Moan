@@ -225,4 +225,74 @@ mod tests {
         }
         assert_eq!(steps, LIMIT);
     }
+
+    #[test]
+    fn symp_vibe_forge_64_params_and_modular_rack_roundtrip_undo_and_prowave() {
+        let mut p = Project::empty();
+        let mut h = History::new(&p);
+
+        let (inst_prog, inst_presets) =
+            moan_vibe_forge::compile_prompt_with_presets("warm wavefolded West Coast pluck");
+        let inst_bundle = moan_vibe_forge::MoanForgeBundle::from_program(
+            &inst_prog,
+            "warm wavefolded West Coast pluck",
+            inst_presets,
+        )
+        .unwrap();
+        let inst_json = String::from_utf8(inst_bundle.to_json_bytes().unwrap()).unwrap();
+        let mut inst_params = [0.25f32; 64];
+        inst_params[63] = 0.91;
+
+        p.tracks[0].vibe_forge = Some(crate::model::VibeForgeTrackUse {
+            prompt: "warm wavefolded West Coast pluck".into(),
+            bundle_json: inst_json,
+            preset: 0,
+            params: inst_params,
+        });
+        assert!(h.record(&p), "VibeForgeTrackUse recorded in undo history");
+
+        let (fx_prog, fx_presets) = moan_vibe_forge::compile_prompt_with_presets("tape saturator");
+        let fx_bundle = moan_vibe_forge::MoanForgeBundle::from_program(
+            &fx_prog,
+            "tape saturator",
+            fx_presets,
+        )
+        .unwrap();
+        let fx_json = String::from_utf8(fx_bundle.to_json_bytes().unwrap()).unwrap();
+        let mut fx_params = [0.33f32; 64];
+        fx_params[63] = 0.87;
+        p.tracks[0]
+            .inserts
+            .push(crate::model::Insert::new_vibe_forge("tape saturator", &fx_json, fx_params));
+        p.tracks[0]
+            .inserts
+            .push(crate::model::Insert::new_symp_fx("org.symp.fx.bubblegum"));
+        p.modular_rack = Some(prowave_project::ModularRackDoc {
+            patch_name: "Krell Autogenerative LPG".into(),
+            patch_hex: "00010203".into(),
+            dark_room: true,
+            bars: 4,
+            root_midi: 48,
+        });
+        assert!(h.record(&p));
+
+        // Round-trip through prowave-project Document
+        let (doc, media) = crate::project_io::to_doc(&p);
+        assert!(media.is_empty());
+        let ctx = egui::Context::default();
+        let (restored, warnings) = crate::project_io::from_doc(&doc, std::path::Path::new("."), &ctx);
+        assert!(warnings.is_empty());
+        assert_eq!(restored.tracks[0].vibe_forge.as_ref().unwrap().params[63], 0.91);
+        assert_eq!(restored.tracks[0].inserts[0].vibe_forge.unwrap().params[63], 0.87);
+        assert_eq!(restored.tracks[0].inserts[1].symp_fx, Some("org.symp.fx.bubblegum"));
+        assert_eq!(restored.modular_rack.as_ref().unwrap().patch_name, "Krell Autogenerative LPG");
+
+        // Undo / Redo restores exact state
+        assert!(h.undo(&mut p));
+        assert!(p.tracks[0].inserts.is_empty());
+        assert!(p.modular_rack.is_none());
+        assert!(h.redo(&mut p));
+        assert_eq!(p.tracks[0].inserts[0].vibe_forge.unwrap().params[63], 0.87);
+        assert!(p.modular_rack.is_some());
+    }
 }

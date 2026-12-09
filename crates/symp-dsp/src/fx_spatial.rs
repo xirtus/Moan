@@ -19,6 +19,9 @@
 //!    anchoring sub-bass dead center while sculpting Mid gain, Side width, Side Haas
 //!    micro-delay spread, and Side swirling above `mono_bass_hz`.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{FRAC_PI_2, TAU};
 
 use symp_model::{ParamSpec, PresetMeta, SympEffect};
@@ -1056,6 +1059,8 @@ impl SympEffect for SympSwarm {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec::Vec, vec};
     use super::*;
 
     fn generate_test_chord(frames: usize, sr: f32) -> (Vec<f32>, Vec<f32>) {

@@ -61,6 +61,9 @@ impl Module for TrackIn {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         if index == 0 {
             self.gain = value.clamp(0.0, 4.0);
         }
@@ -70,11 +73,16 @@ impl Module for TrackIn {
         self.external_input = [[0.0; 2]; BLOCK_FRAMES];
     }
 
-    fn process_block(&mut self, _inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+    fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, _inputs: &[SignalBuffer], outputs: &mut [SignalBuffer], frames: usize) {
         if outputs.is_empty() {
             return;
         }
-        for f in 0..BLOCK_FRAMES {
+        let n = frames.clamp(1, BLOCK_FRAMES);
+        for f in 0..n {
             outputs[0].audio[f][0] = self.external_input[f][0] * self.gain;
             outputs[0].audio[f][1] = self.external_input[f][1] * self.gain;
         }
@@ -147,6 +155,9 @@ impl Module for MasterOut {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         match index {
             0 => self.volume = value.clamp(0.0, 4.0),
             1 => self.drive = value.clamp(0.1, 10.0),
@@ -160,12 +171,25 @@ impl Module for MasterOut {
         self.output_frames = [[0.0; 2]; BLOCK_FRAMES];
     }
 
-    fn process_block(&mut self, inputs: &[SignalBuffer], _outputs: &mut [SignalBuffer]) {
+    fn master_frame(&self, frame: usize) -> Option<[f32; 2]> {
+        if frame < BLOCK_FRAMES {
+            Some(self.output_frames[frame])
+        } else {
+            None
+        }
+    }
+
+    fn process_block(&mut self, inputs: &[SignalBuffer], outputs: &mut [SignalBuffer]) {
+        self.process_quantum(inputs, outputs, BLOCK_FRAMES);
+    }
+
+    fn process_quantum(&mut self, inputs: &[SignalBuffer], _outputs: &mut [SignalBuffer], frames: usize) {
+        let n = frames.clamp(1, BLOCK_FRAMES);
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
         let scale = self.volume * self.drive;
 
-        for f in 0..BLOCK_FRAMES {
+        for f in 0..n {
             let in_l = if !inputs.is_empty() {
                 inputs[0].audio[f][0]
             } else {

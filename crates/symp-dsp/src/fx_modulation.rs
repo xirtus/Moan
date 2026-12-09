@@ -19,6 +19,9 @@
 //!   stereo chorus (stages <= 4) and 6-tap 3-phase lush ensemble (stages >= 6) with
 //!   optional Mid/Side bass anchor.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{ParamSpec, PresetMeta, SympEffect};
@@ -1362,6 +1365,8 @@ impl SympEffect for SympSwirl {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{string::String, vec::Vec, vec};
     use super::*;
 
     fn generate_test_signal(len: usize, sr: f32) -> (Vec<f32>, Vec<f32>) {

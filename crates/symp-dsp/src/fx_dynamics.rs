@@ -22,6 +22,9 @@
 //! - Exact sample-rate-invariant time constants (`exp(-1 / (tau * sr))`) across 44.1..192 kHz.
 //! - Overflow-safe ADAA1 `tanh` saturation, bit-deterministic, finite & bounded (`|out| <= 1.0`).
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{LN_2, PI, TAU};
 use symp_model::{ParamSpec, PresetMeta, SympEffect};
 
@@ -903,6 +906,8 @@ impl SympEffect for SympDynamics {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{string::String, vec::Vec, vec};
     use super::*;
 
     const FORBIDDEN_TRADEMARKS: &[&str] = &[
@@ -1104,7 +1109,7 @@ mod tests {
 
         let rms48 = (l48[n48 / 2..].iter().map(|x| x * x).sum::<f32>() / (n48 / 2) as f32).sqrt();
         let rms96 = (l96[n96 / 2..].iter().map(|x| x * x).sum::<f32>() / (n96 / 2) as f32).sqrt();
-        let diff_db = (20.0 * (rms48 / rms96.max(1e-6)).log10()).abs();
+        let diff_db = (20.0_f32 * (rms48 / rms96.max(1e-6)).log10()).abs();
         assert!(
             diff_db < 0.75,
             "48k vs 96k RMS diverged by {diff_db:.3} dB (rms48={rms48}, rms96={rms96})"

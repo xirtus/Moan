@@ -23,6 +23,10 @@
 //!      resonators (`AluminumSlap` metallic overtones, `UprightDouble` carved spruce double-bass
 //!      body modes, electric models with tube tube warmth via `Adaa1Tanh`), and studio room reverb.
 
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{
@@ -1963,6 +1967,8 @@ impl SympInstrument for SympBassEngine {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec::Vec};
     use super::*;
 
     fn render_strings(

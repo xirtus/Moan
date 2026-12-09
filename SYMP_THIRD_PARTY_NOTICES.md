@@ -44,3 +44,21 @@ Project SYMP (`GPL-3.0-only`) builds upon peer-reviewed open-source physical mod
 - **Repository:** https://github.com/swtdr34mz-afk
 - **License:** Mozilla Public License 2.0 (`MPL-2.0`) & GNU General Public License v3.0 (`GPL-3.0`)
 - **Usage in SYMP:** Studied and adapted into zero-dependency, zero-allocation pure-Rust SYMP engines in `crates/symp-dsp/src/swtd_poly.rs`, `swtd_spectral.rs`, `swtd_drums_fx.rs`, `swtd_wave2.rs`, and `swtd_wave3.rs`.
+
+---
+
+## Clean-Room Architectural & Published DSP Math Inspirations (Zero Code Copied)
+
+The subsystems below (`moan-mcp`, `moan-vibe-forge`, `moan-modular`, `moan-modular-bridge`, and `moan-studio` modular UI) are **100% original clean-room Rust (`GPL-3.0-only`)**. Strictly **zero AGPL-3.0, proprietary, or third-party unlicensed source code** was copied from any external project, and all Moan/SYMP Rust identifiers, module titles, preset names, tags, and UI strings are strictly trademark-free.
+
+### 9. DAW MCP & AI Production Agent Ecosystem (Architectural Patterns Only)
+- **Publicly Studied References:** `devicedaw/device` *(AGPL-3.0 — architectural study only, zero code copied)*, `shiehn/total-reaper-mcp` (`MIT`), `ahujasid/ableton-mcp` (`MIT`), `bonfire-systems/reaper-mcp`, `dschuler36/reaper-mcp-server`, `rosasynthesiz/flstudio-mcp`, `karl-andres/fl-studio-mcp`, `ptaczek/daw-mcp`, `alextrzyna/mcp-muse`.
+- **Clean-Room Synthesis in `crates/moan-mcp/`:** Stdio JSON-RPC 2.0 Model Context Protocol framing (`2024-11-05`), atomic `snapshot -> validate -> apply -> readback -> rollback` DAW command transactions, musical DSL tools (Bjorklund Euclidean rhythms, modal scale composition, EQ/compression intent mapping), and audio-aware Mix Doctor analysis (ITU-R BS.1770-4 LUFS & 4x true peak via `moan-core`, 6-band spectral tilt, stereo phase correlation, transient density, and pre/post-FX comparison).
+
+### 10. Runtime AI Plugin & Synth Compilation (Architectural Patterns Only)
+- **Publicly Studied References:** `k1ln/VibePlugin` *(AGPL-3.0 — architectural study only, zero code copied)*, `MomoPewpew/McpSynth`, `mard4/vital-mcp`.
+- **Clean-Room Synthesis in `crates/moan-vibe-forge/`:** Prompt-to-DSP synthesis, closed-loop offline render + FFT/timbre evaluation (`match_audio`, `match_partials`, `match_harmonics`), and multi-slot live A/B comparison. Rather than embedding WASM/WebView or copying external runtimes, Moan implements an original `#![no_std]` 32-register/DAG bytecode DSP VM (`VibeForgeVm`) with bounded forward-only control flow, per-frame fuel limits, SexOS SASOS PKU arena isolation, an 8-slot equal-power A/B `TestBin`, and `.moanforge` bundles.
+
+### 11. Eurorack, West Coast & Modular Synthesis (Published DSP Math & Open-Source Patterns)
+- **Publicly Studied References:** `DISTRHO/cardinal` (`GPL-3.0-or-later`), `vcvrack` (`GPL-3.0-or-later`), `the-seekers-project/vBuchla-700`, `s1thlord/7MU009-Idon`, `stevelittlefish/unracked-vst`, `saustin2010/mpc-vst-denis`, `newdigate/eurorack-awesome`, `psykon/awesome-synth`, `landscape82/awesome-eurorack-modular-resources`.
+- **Clean-Room Synthesis in `crates/moan-modular/` & `crates/moan-modular-bridge/`:** Standard `1V/oct` CV scaling, 16-channel polyphonic audio-rate patchbay (`BLOCK_FRAMES = 64`), off-thread graph compilation with atomic lock-free swaps, Thru-Zero linear FM, first-order antiderivative anti-aliased (`ADAA1`) multi-stage wavefolding with 2x adaptive oversampling, nonlinear optocoupler vactrol ODE lowpass gates, dual universal slope generators, fluctuating/quantized/stored uncertainty sources, zero-delay-feedback (ZDF) 4-pole ladder and Cytomic SVF filters, 64-mode sympathetic modal resonators, coupled bow/blow/strike physical waveguides, 32-grain stereo granular engines, and MIDI 1.0 / MPE / MIDI 2.0 UMP + UDP OSC 1.0/1.1 bridging. All modules and patches use original trademark-free Moan/EuropaRack names.

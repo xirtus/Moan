@@ -5,6 +5,9 @@
 //! - Organic vibrato (slow 1/f rate/bow micro-drift + sympathetic amplitude/timbre modulation)
 //! - Wooden bridge compliance filter before the 64-mode spruce/maple body
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::TAU;
 
 use symp_model::{

@@ -295,6 +295,9 @@ const WINDOW: &[&str] = &[
     "Mixer",
     "Show Musical Typing",
     "Plugin Manager",
+    "Modular Rack",
+    "Vibe Forge",
+    "Mix Doctor",
     "Video",
     "-",
     "Bring All to Front",
@@ -528,7 +531,7 @@ pub(crate) fn enabled(label: &str, p: &Project, s: &crate::UiState) -> bool {
         // Mix > Edit Groups…: with no group yet it still opens, to make the first one.
         "Edit Groups…" => true,
         "Show Musical Typing" => true,
-        "Plugin Manager" => true,
+        "Plugin Manager" | "Modular Rack" | "Vibe Forge" | "Mix Doctor" => true,
         // Opens the Space Designer on the selected track (adding one when it has none). The
         // mastering presets go on the Stereo Out strip (the master bus).
         "Show" => p
@@ -727,6 +730,9 @@ pub(crate) fn apply(label: &str, p: &mut Project, s: &mut crate::UiState) {
             }
         }
         "Plugin Manager" => s.show_plugin_manager = true,
+        "Modular Rack" => s.suite.rack.open = !s.suite.rack.open,
+        "Vibe Forge" => s.suite.vibe_forge.open = !s.suite.vibe_forge.open,
+        "Mix Doctor" => s.suite.mix_doctor.open = !s.suite.mix_doctor.open,
         "Select All" => s.tracks.select_all(p),
         "Join" => crate::region_edit::join_selected(p, &mut s.tracks),
         "Show Mixer" | "Mixer" => {
@@ -1323,7 +1329,10 @@ mod tests {
                 (
                     s.tracks.show_tempo,
                     s.tracks.show_markers,
-                    s.tracks.show_signatures
+                    s.tracks.show_signatures,
+                    s.suite.rack.open,
+                    s.suite.vibe_forge.open,
+                    s.suite.mix_doctor.open,
                 ),
                 (i18n::chosen(), i18n::current()),
             )

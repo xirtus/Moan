@@ -14,6 +14,10 @@
 //!    D2/A2/D3 Tanpura Drone bed, mono legato glide & vibrato, and Temple Space FDN
 //!    Reverb & Ping-Pong Echo.
 
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};

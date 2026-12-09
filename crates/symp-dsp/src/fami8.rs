@@ -26,6 +26,9 @@
 //! - Strict 0 heap allocations in `process()`, `set_param()`, `load_preset()`, `set_sample_rate()`, `reset()`
 //! - Bit-deterministic across replays and `reset()`, zero NaNs/Infs, bounded output (`peak <= 1.0`)
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::TAU;
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};

@@ -14,6 +14,9 @@
 //! - [`VoiceSleepGate`]: Zero-CPU silence-gating detector (`-110 dBFS` default + configurable hold).
 //! - [`AdaptiveOversampler2x`]: Polyphase halfband 2× oversampler that bypasses when `drive == 0.0`.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
@@ -1933,6 +1936,8 @@ impl AdaptiveOversampler2x {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{println};
     use super::*;
     use crate::primitives::{CytomicSvf, PolyBlepOsc, SvfMode};
     use std::hint::black_box;

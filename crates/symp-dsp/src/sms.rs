@@ -12,6 +12,9 @@
 //!      noise spectrum, dynamically coupled to CC11, tongued attacks, and 28 Hz growl.
 //!   4. Zero external dependencies, zero heap allocations in `process()`, bit-deterministic.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{

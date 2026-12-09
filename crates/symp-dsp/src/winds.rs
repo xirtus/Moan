@@ -20,6 +20,10 @@
 //! - Sample-rate invariant (`set_sample_rate` & `reset`), peak <= 1.0, 0 NaNs/Infs.
 //! - Bit-deterministic across identical replays.
 
+use alloc::{boxed::Box};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{

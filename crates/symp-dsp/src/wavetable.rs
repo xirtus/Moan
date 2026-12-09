@@ -10,6 +10,10 @@
 //! - Studio FX chain: ADAA1 Drive -> Stereo Chorus -> Ping-Pong Delay -> Modulated All-Pass Plate Reverb
 //! - Zero external crate dependencies, zero heap allocations inside `process()`, bit-deterministic.
 
+use alloc::{vec, vec::Vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::TAU;
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};

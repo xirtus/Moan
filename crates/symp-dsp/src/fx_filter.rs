@@ -24,6 +24,9 @@
 //! - Exact sample-rate-invariant time constants across 44.1..192 kHz.
 //! - Bit-deterministic, finite, bounded output (`|out| <= 1.0`) even at max resonance/drive.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{LN_2, PI, TAU};
 use symp_model::{ParamSpec, PresetMeta, SympEffect};
 
@@ -1110,6 +1113,8 @@ impl SympEffect for SympFilterLab {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{string::String, vec::Vec, vec};
     use super::*;
 
     const FORBIDDEN_TRADEMARKS: &[&str] = &[
@@ -1265,7 +1270,7 @@ mod tests {
 
         let rms48 = (l48[n48 / 2..].iter().map(|x| x * x).sum::<f32>() / (n48 / 2) as f32).sqrt();
         let rms96 = (l96[n96 / 2..].iter().map(|x| x * x).sum::<f32>() / (n96 / 2) as f32).sqrt();
-        let diff_db = (20.0 * (rms48 / rms96.max(1e-6)).log10()).abs();
+        let diff_db = (20.0_f32 * (rms48 / rms96.max(1e-6)).log10()).abs();
         assert!(
             diff_db < 1.0,
             "48k vs 96k RMS diverged by {diff_db:.3} dB (rms48={rms48}, rms96={rms96})"

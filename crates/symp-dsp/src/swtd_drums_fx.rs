@@ -19,6 +19,10 @@
 //! 5. [`SympTimeZone`] (`"org.symp.fx.timezone"`) — Boutique time-warp micro-granular space
 //!    and 8-channel modulated Hadamard diffusion tank reverb with freeze mode and stereo warp.
 
+use alloc::{boxed::Box, vec};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{
@@ -2449,6 +2453,8 @@ impl SympEffect for SympTimeZone {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec};
     use super::*;
 
     const FORBIDDEN_TRADEMARKS: [&str; 11] = [

@@ -65,6 +65,8 @@ pub struct EngineSync {
     pianos: Vec<Option<[f32; prowave_engine::epiano::PARAMS]>>,
     /// The Project SYMP instrument each track was last given (`None`: none), by track.
     symps: Vec<Option<crate::model::SympTrackUse>>,
+    /// The Vibe Forge 64-param instrument each track was last given (`None`: none), by track.
+    vibe_forges: Vec<Option<crate::model::VibeForgeTrackUse>>,
     /// Which tracks the engine was told are external, by track.
     externals: Vec<bool>,
     /// The controller changes the engine has.
@@ -208,6 +210,25 @@ fn chain_of(inserts: &[Insert], sample_rate: f32) -> Box<Chain> {
             .map(|i| {
                 if i.hosted != 0 {
                     crate::hosted_plugins::fx(i.hosted, i.bypass, sample_rate)
+                } else if let Some(vf) = i.vibe_forge {
+                    let mut fx =
+                        Fx::new(prowave_engine::FxKind::Plugin, i.params, i.bypass, sample_rate);
+                    if let Ok(bundle) =
+                        moan_vibe_forge::MoanForgeBundle::from_json_bytes(vf.bundle_json.as_bytes())
+                    {
+                        if let Ok(prog) = bundle.to_program() {
+                            if let Ok(mut plugin) =
+                                moan_vibe_forge::VibeForgeEffect::new(prog, sample_rate)
+                            {
+                                use prowave_engine::BlockEffect as _;
+                                for (idx, &val) in vf.params.iter().enumerate() {
+                                    plugin.set_param(idx, val);
+                                }
+                                fx.set_plugin(Box::new(plugin));
+                            }
+                        }
+                    }
+                    fx
                 } else if let Some(symp_id) = i.symp_fx {
                     let mut fx = Fx::new(prowave_engine::FxKind::Plugin, i.params, i.bypass, sample_rate);
                     if let Some(plugin) = moan_symp::instantiate_block_effect(symp_id, sample_rate, 0) {
@@ -645,6 +666,7 @@ impl EngineSync {
             sampler_jobs: std::collections::HashMap::new(),
             pianos: Vec::new(),
             symps: Vec::new(),
+            vibe_forges: Vec::new(),
             externals: Vec::new(),
             controls: Vec::new(),
             mtc: None,
@@ -855,10 +877,17 @@ impl EngineSync {
                 t.epiano.map(|e| prowave_engine::epiano::clamp(e.params))
             };
             let want_symp = if external { None } else { t.symp.as_ref() };
+            let want_vf = if external { None } else { t.vibe_forge.as_ref() };
             let sent_piano = self.pianos.get(i).copied().flatten();
             let sent_symp = self.symps.get(i).and_then(|s| s.as_ref());
+            let sent_vf = self.vibe_forges.get(i).and_then(|v| v.as_ref());
             let same_symp_id = match (sent_symp, want_symp) {
                 (Some(a), Some(b)) => a.id == b.id,
+                (None, None) => true,
+                _ => false,
+            };
+            let same_vf_bundle = match (sent_vf, want_vf) {
+                (Some(a), Some(b)) => a.bundle_json == b.bundle_json,
                 (None, None) => true,
                 _ => false,
             };
@@ -866,10 +895,41 @@ impl EngineSync {
                 Some(sent) => sent.as_ref() == want,
                 None => want.is_none(),
             } && sent_piano.is_some() == want_piano.is_some()
-                && same_symp_id;
+                && same_symp_id
+                && same_vf_bundle;
             if same_sound && !force {
-                // Live Project SYMP preset / parameter updates without re-instantiating.
-                if let (Some(prev), Some(next)) = (sent_symp.cloned(), want_symp) {
+                // Live 64-parameter Vibe Forge updates without re-instantiating.
+                if let (Some(prev), Some(next)) = (sent_vf.cloned(), want_vf) {
+                    if prev.preset != next.preset
+                        && !self.send(Command::LoadInstrumentPreset {
+                            track: i as u16,
+                            preset: next.preset as u32,
+                        })
+                    {
+                        break;
+                    }
+                    let mut failed = false;
+                    for (idx, &v) in next.params.iter().enumerate() {
+                        let changed = prev.preset != next.preset || prev.params[idx] != v;
+                        if changed
+                            && !self.send(Command::SetInstrumentParam {
+                                track: i as u16,
+                                index: idx as u32,
+                                value: v,
+                            })
+                        {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                    if self.vibe_forges.len() <= i {
+                        self.vibe_forges.resize(i + 1, None);
+                    }
+                    self.vibe_forges[i] = Some(next.clone());
+                } else if let (Some(prev), Some(next)) = (sent_symp.cloned(), want_symp) {
                     if prev.preset != next.preset {
                         if !self.send(Command::LoadInstrumentPreset {
                             track: i as u16,
@@ -915,8 +975,25 @@ impl EngineSync {
                 }
                 continue;
             }
-            // Project SYMP wins over Electric Piano, which wins over SoundFont.
-            let player = if let Some(symp) = want_symp {
+            // Vibe Forge wins over Project SYMP, which wins over Electric Piano, then SoundFont.
+            let player = if let Some(vf) = want_vf {
+                moan_vibe_forge::MoanForgeBundle::from_json_bytes(vf.bundle_json.as_bytes())
+                    .ok()
+                    .and_then(|bundle| {
+                        let presets = bundle.presets.clone();
+                        let prog = bundle.to_program().ok()?;
+                        let mut inst =
+                            moan_vibe_forge::VibeForgeInstrument::new(prog, sample_rate)
+                                .ok()?
+                                .with_presets(presets);
+                        use prowave_engine::BlockInstrument as _;
+                        inst.load_preset(vf.preset);
+                        for (idx, &val) in vf.params.iter().enumerate() {
+                            inst.set_param(idx, val);
+                        }
+                        Some(Box::new(SfPlayer::instrument(Box::new(inst), sample_rate)))
+                    })
+            } else if let Some(symp) = want_symp {
                 moan_symp::instantiate_block_instrument(
                     &symp.id,
                     sample_rate,
@@ -956,6 +1033,10 @@ impl EngineSync {
                 self.symps.resize(i + 1, None);
             }
             self.symps[i] = want_symp.cloned();
+            if self.vibe_forges.len() <= i {
+                self.vibe_forges.resize(i + 1, None);
+            }
+            self.vibe_forges[i] = want_vf.cloned();
         }
         // External MIDI tracks: their notes go out as MIDI instead of sounding here.
         for (i, t) in p.tracks.iter().enumerate().take(MAX_TRACKS) {
@@ -1024,10 +1105,13 @@ impl EngineSync {
             let rebuild = relinked && want.iter().any(|x| x.hosted != 0);
             let same_kinds = !rebuild
                 && self.fx[i].len() == want.len()
-                && self.fx[i]
-                    .iter()
-                    .zip(want)
-                    .all(|(a, b)| a.kind == b.kind && a.plugin == b.plugin && a.hosted == b.hosted);
+                && self.fx[i].iter().zip(want).all(|(a, b)| {
+                    a.kind == b.kind
+                        && a.plugin == b.plugin
+                        && a.hosted == b.hosted
+                        && a.symp_fx == b.symp_fx
+                        && a.vibe_forge == b.vibe_forge
+                });
             if !same_kinds {
                 let chain = chain_of(want, sr);
                 if !self.send(Command::SetInserts {
@@ -1122,11 +1206,13 @@ impl EngineSync {
         let rebuild = relinked && want.iter().any(|x| x.hosted != 0);
         let same_kinds = !rebuild
             && self.master_fx.len() == want.len()
-            && self
-                .master_fx
-                .iter()
-                .zip(want)
-                .all(|(a, b)| a.kind == b.kind && a.plugin == b.plugin && a.hosted == b.hosted);
+            && self.master_fx.iter().zip(want).all(|(a, b)| {
+                a.kind == b.kind
+                    && a.plugin == b.plugin
+                    && a.hosted == b.hosted
+                    && a.symp_fx == b.symp_fx
+                    && a.vibe_forge == b.vibe_forge
+            });
         if !same_kinds {
             if !self.send(Command::SetMasterInserts(chain_of(want, sr))) {
                 return false;
@@ -1567,6 +1653,7 @@ mod tests {
             sampler: None,
             epiano: None,
             symp: None,
+            vibe_forge: None,
             drums: None,
             summing_stack: false,
             midi_channel: 1,
@@ -2043,5 +2130,61 @@ mod tests {
         let mut d = a;
         d.params[prowave_engine::sd::WET] = -20.0;
         assert_eq!(ir_key(&a), ir_key(&d));
+    }
+
+    #[test]
+    fn vibe_forge_instrument_and_effect_sync_all_64_params_into_engine() {
+        let (inst_prog, inst_presets) =
+            moan_vibe_forge::compile_prompt_with_presets("warm wavefolded West Coast pluck");
+        let inst_bundle = moan_vibe_forge::MoanForgeBundle::from_program(
+            &inst_prog,
+            "warm wavefolded West Coast pluck",
+            inst_presets,
+        )
+        .unwrap();
+        let inst_json = String::from_utf8(inst_bundle.to_json_bytes().unwrap()).unwrap();
+
+        let (fx_prog, fx_presets) = moan_vibe_forge::compile_prompt_with_presets("tape saturator");
+        let fx_bundle = moan_vibe_forge::MoanForgeBundle::from_program(
+            &fx_prog,
+            "tape saturator",
+            fx_presets,
+        )
+        .unwrap();
+        let fx_json = String::from_utf8(fx_bundle.to_json_bytes().unwrap()).unwrap();
+
+        let mut p = Project::empty();
+        let mut inst_params = [0.25f32; 64];
+        inst_params[63] = 0.88;
+        p.tracks[0].vibe_forge = Some(crate::model::VibeForgeTrackUse {
+            prompt: "warm wavefolded West Coast pluck".into(),
+            bundle_json: inst_json,
+            preset: 0,
+            params: inst_params,
+        });
+
+        let mut fx_params = [0.4f32; 64];
+        fx_params[63] = 0.93;
+        p.tracks[0]
+            .inserts
+            .push(Insert::new_vibe_forge("tape saturator", &fx_json, fx_params));
+
+        let engine = Engine::offline(48_000).unwrap();
+        let mut sync = EngineSync::new(engine, &p);
+        let mut buf = [0.0f32; 256];
+        while !sync.settle(&mut p) {
+            let _ = sync.engine.render_offline(&mut buf);
+        }
+        assert_eq!(sync.vibe_forges[0].as_ref().unwrap().params[63], 0.88);
+        assert_eq!(sync.fx[0][0].vibe_forge.unwrap().params[63], 0.93);
+
+        // Live parameter change at index 63 (past MAX_FX_PARAMS = 32) triggers sync cleanly
+        p.tracks[0].vibe_forge.as_mut().unwrap().params[63] = 0.12;
+        p.tracks[0].inserts[0].vibe_forge.as_mut().unwrap().params[63] = 0.21;
+        while !sync.settle(&mut p) {
+            let _ = sync.engine.render_offline(&mut buf);
+        }
+        assert_eq!(sync.vibe_forges[0].as_ref().unwrap().params[63], 0.12);
+        assert_eq!(sync.fx[0][0].vibe_forge.unwrap().params[63], 0.21);
     }
 }

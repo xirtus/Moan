@@ -7,6 +7,9 @@
 //! - Open-tonehole high-pass radiation lattice (radiates bright brassy harmonics > 1 kHz while reflecting lows)
 //! - Zero external dependencies, zero heap allocations in `process()`, bit-deterministic.
 
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::TAU;
 
 use symp_model::{

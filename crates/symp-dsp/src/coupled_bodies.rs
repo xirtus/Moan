@@ -21,6 +21,10 @@
 //!   continuous bowed friction exciter, optional 8-step Euclidean/pattern mallet sequencer,
 //!   per-body stereo pickup panning, stereo DC blocker, `PlateReverb`, and `soft_limit` (`peak <= 1.0`).
 
+use alloc::{boxed::Box};
+#[allow(unused_imports)]
+use crate::no_std_math::{F64Ext, FloatExt};
+
 use core::f32::consts::{PI, TAU};
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
@@ -1420,6 +1424,8 @@ impl SympInstrument for SympCoupled4Engine {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::{vec::Vec, vec};
     use super::*;
 
     fn render_blocks(

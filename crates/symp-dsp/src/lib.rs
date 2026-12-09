@@ -1,15 +1,26 @@
 //! Project SYMP — Zero-dependency, zero-allocation physical & modal modeling DSP core.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+pub mod no_std_math;
+
 pub mod acoustic_v2;
 pub mod analog;
 pub mod band;
 pub mod bow;
+pub mod bowed_v3;
 pub mod brass;
 pub mod chip_fm4;
 pub mod chipbox;
 pub mod cinema_westcoast;
 pub mod coupled_bodies;
+pub mod ddsp_neural;
 pub mod fami8;
+pub mod fdtd_plate;
 pub mod fm_drums;
 pub mod freyja;
 pub mod freyja_presets;
@@ -26,6 +37,7 @@ pub mod keys_strings;
 pub mod modal;
 pub mod modal_physics;
 pub mod obx;
+pub mod piano_pluck_v3;
 pub mod presets_imported;
 pub mod primitives;
 pub mod rng;
@@ -41,9 +53,11 @@ pub mod swtd_spectral;
 pub mod swtd_wave2;
 pub mod swtd_wave3;
 pub mod violin;
+pub mod vocal_chaos_fx;
 pub mod waveguide;
 pub mod wavetable;
 pub mod winds;
+pub mod winds_v3;
 
 #[cfg(test)]
 mod gauntlet;
@@ -177,6 +191,38 @@ pub use wavetable::{SympWaveEngine, WarpMode, WavePreset, WaveTableKind, Wavetab
 pub use winds::{
     BrassMuteMode, SaxPreset, SympBrassParams, SympSaxEngine, SympSaxParams, SympTromboneEngine,
     SympTrumpetEngine, TrombonePreset, TrumpetPreset,
+};
+pub use bowed_v3::{
+    BowedArticulation, BowedInstrument, BowedV3Preset, SympBowedV3Engine, BOWED_V3_PARAM_COUNT,
+    BOWED_V3_PARAM_SPECS, BOWED_V3_PRESET_COUNT,
+};
+pub use piano_pluck_v3::{
+    PipaPluckPreset, SympPipaPluckEngine, SympUnsampledGrandEngine, UnsampledGrandPreset,
+    PIPA_PLUCK_PARAM_SPECS, PIPA_PLUCK_PRESETS, UNSAMPLED_GRAND_PARAM_SPECS,
+    UNSAMPLED_GRAND_PRESETS,
+};
+pub use vocal_chaos_fx::{
+    GutterChaosPreset, IronInductorPreset, SympGutterChaosEngine, SympIronInductor,
+    SympVocalTractEngine, VocalTractPreset, GUTTER_CHAOS_PARAM_COUNT, GUTTER_CHAOS_PARAM_SPECS,
+    GUTTER_CHAOS_PRESETS, GUTTER_CHAOS_PRESET_COUNT, IRON_INDUCTOR_PARAM_COUNT,
+    IRON_INDUCTOR_PARAM_SPECS, IRON_INDUCTOR_PRESETS, IRON_INDUCTOR_PRESET_COUNT,
+    VOCAL_TRACT_PARAM_COUNT, VOCAL_TRACT_PARAM_SPECS, VOCAL_TRACT_PRESETS,
+    VOCAL_TRACT_PRESET_COUNT,
+};
+pub use winds_v3::{
+    BoreGeometry, BoreProfile, SympWindsV3Engine, WindsV3Exciter, WindsV3Model, WindsV3Mute,
+    WindsV3Preset, WINDS_V3_PARAM_COUNT, WINDS_V3_PARAM_SPECS, WINDS_V3_PRESET_COUNT,
+};
+pub use ddsp_neural::{
+    parse_sympddsp_weights, preset_mlp_weights, DdspMlpDecoder, DdspMlpWeights, DdspPreset,
+    DdspWeightError, SympDdspEngine, DDSP_HARMONICS, DDSP_MAX_VOICES, DDSP_NOISE_BANDS,
+    DDSP_PARAM_COUNT, DDSP_PARAM_SPECS, DDSP_PRESET_COUNT, SYMPDDSP_BYTE_LEN, SYMPDDSP_MAGIC,
+    SYMPDDSP_VERSION,
+};
+pub use fdtd_plate::{
+    FdtdBoundary, FdtdExciterKind, FdtdGrid16x16, FdtdPlatePreset, FdtdStepParams,
+    SympFdtdPlateEngine, FDTD_GRID_CELLS, FDTD_GRID_N, FDTD_MAX_VOICES, FDTD_PLATE_PARAM_COUNT,
+    FDTD_PLATE_PARAM_SPECS, FDTD_PLATE_PRESETS, FDTD_PLATE_PRESET_COUNT,
 };
 
 #[cfg(test)]

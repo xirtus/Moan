@@ -3,6 +3,114 @@
 //! Designed with zero external dependencies and zero heap allocations in real-time structures
 //! so desktop (`std`) and SexOS (`no_std`) share an identical data contract.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(not(feature = "std"))]
+mod no_std_math {
+    pub trait FloatExt {
+        fn abs(self) -> f32;
+        fn round(self) -> f32;
+        fn powf(self, exp: f32) -> f32;
+    }
+
+    #[inline]
+    fn floor_f32(x: f32) -> f32 {
+        if x.is_nan() || x >= 8_388_608.0 || x <= -8_388_608.0 {
+            return x;
+        }
+        let i = x as i32;
+        let fi = i as f32;
+        if x < fi { fi - 1.0 } else { fi }
+    }
+
+    #[inline]
+    fn exp2_f32(x: f32) -> f32 {
+        if x.is_nan() {
+            return f32::NAN;
+        }
+        if x <= -126.0 {
+            return 0.0;
+        }
+        if x >= 127.0 {
+            return f32::INFINITY;
+        }
+        let fl = floor_f32(x);
+        let i = fl as i32;
+        let f = x - fl;
+        let p = 1.0
+            + f * (0.693_147_2
+                + f * (0.240_226_5
+                    + f * (0.055_504_1 + f * (0.009_618_1 + f * 0.001_333_4))));
+        let scale = f32::from_bits(((i + 127) as u32) << 23);
+        p * scale
+    }
+
+    #[inline]
+    fn log2_f32(x: f32) -> f32 {
+        const LOG2_E: f32 = 1.442_695_04;
+        if x.is_nan() || x < 0.0 {
+            return f32::NAN;
+        }
+        if x == 0.0 {
+            return -f32::INFINITY;
+        }
+        if x.is_infinite() {
+            return f32::INFINITY;
+        }
+        let bx = x.to_bits();
+        let exp = ((bx >> 23) as i32) - 127;
+        let mant = f32::from_bits((bx & 0x007F_FFFF) | 0x3F80_0000);
+        let u = (mant - 1.0) / (mant + 1.0);
+        let u2 = u * u;
+        let ln_mant = 2.0
+            * u
+            * (1.0
+                + u2 * (0.333_333_33 + u2 * (0.2 + u2 * (0.142_857_14 + u2 * 0.111_111_11))));
+        (exp as f32) + ln_mant * LOG2_E
+    }
+
+    impl FloatExt for f32 {
+        #[inline]
+        fn abs(self) -> f32 {
+            f32::from_bits(self.to_bits() & 0x7FFF_FFFF)
+        }
+
+        #[inline]
+        fn round(self) -> f32 {
+            if self >= 0.0 {
+                floor_f32(self + 0.5)
+            } else {
+                -floor_f32(-self + 0.5)
+            }
+        }
+
+        #[inline]
+        fn powf(self, exp: f32) -> f32 {
+            if exp == 0.0 {
+                return 1.0;
+            }
+            if self == 0.0 {
+                return if exp > 0.0 { 0.0 } else { f32::INFINITY };
+            }
+            if self < 0.0 {
+                let int_exp = self::FloatExt::round(exp);
+                if self::FloatExt::abs(exp - int_exp) < 1e-6 {
+                    let p = exp2_f32(exp * log2_f32(self::FloatExt::abs(self)));
+                    return if (int_exp as i32) % 2 != 0 { -p } else { p };
+                }
+                return f32::NAN;
+            }
+            exp2_f32(exp * log2_f32(self))
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+use no_std_math::FloatExt;
+
 pub mod ui_skin;
 
 #[repr(u32)]

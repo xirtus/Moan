@@ -1,0 +1,155 @@
+name: Release Moan Studio (macOS / Linux / Windows / SexOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.5.0)"
+        required: true
+        default: "v0.5.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (arm64)
+            os: macos-14
+            target: aarch64-apple-darwin
+            artifact: moan-studio-macos-arm64
+            bin: moan
+            archive: tar.gz
+          - label: macOS Intel (x86_64)
+            os: macos-13
+            target: x86_64-apple-darwin
+            artifact: moan-studio-macos-x86_64
+            bin: moan
+            archive: tar.gz
+          - label: Linux x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: moan-studio-linux-x86_64
+            bin: moan
+            archive: tar.gz
+          - label: Windows x86_64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            artifact: moan-studio-windows-x86_64
+            bin: moan.exe
+            archive: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux audio & windowing libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            pkg-config
+
+      - name: Build Moan Studio (${{ matrix.target }})
+        run: cargo build --release --target ${{ matrix.target }} -p moan-studio
+
+      - name: Package Unix release archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          OUT_DIR="dist/${{ matrix.artifact }}-${TAG}"
+          mkdir -p "${OUT_DIR}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${OUT_DIR}/"
+          cp README.md LICENSE SYMP_THIRD_PARTY_NOTICES.md "${OUT_DIR}/" 2>/dev/null || true
+          tar -czf "dist/${{ matrix.artifact }}-${TAG}.tar.gz" -C dist "${{ matrix.artifact }}-${TAG}"
+          shasum -a 256 "dist/${{ matrix.artifact }}-${TAG}.tar.gz" > "dist/${{ matrix.artifact }}-${TAG}.tar.gz.sha256"
+
+      - name: Package Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ github.event.inputs.tag }}"
+          }
+          $outDir = "dist\${{ matrix.artifact }}-$tag"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "$outDir\"
+          foreach ($f in @("README.md", "LICENSE", "SYMP_THIRD_PARTY_NOTICES.md")) {
+            if (Test-Path $f) { Copy-Item $f "$outDir\" }
+          }
+          $zipPath = "dist\${{ matrix.artifact }}-$tag.zip"
+          Compress-Archive -Path "$outDir\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          "$hash  ${{ matrix.artifact }}-$tag.zip" | Out-File -Encoding ascii "$zipPath.sha256"
+
+      - name: Upload release assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+
+  build-sexos-bundle:
+    name: Package SexOS #![no_std] SASOS Bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package SexOS native #![no_std] bundle
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          OUT_DIR="dist/moan-symp-sexos-nostd-${TAG}"
+          mkdir -p "${OUT_DIR}/crates"
+          cp -R crates/moan-core crates/moan-gen crates/moan-modular crates/symp-model crates/symp-dsp "${OUT_DIR}/crates/"
+          if [ -d apps/moan ]; then
+            mkdir -p "${OUT_DIR}/apps"
+            cp -R apps/moan "${OUT_DIR}/apps/"
+          fi
+          cp README.md SYMP_THIRD_PARTY_NOTICES.md "${OUT_DIR}/" 2>/dev/null || true
+          tar -czf "dist/moan-symp-sexos-nostd-${TAG}.tar.gz" -C dist "moan-symp-sexos-nostd-${TAG}"
+          shasum -a 256 "dist/moan-symp-sexos-nostd-${TAG}.tar.gz" > "dist/moan-symp-sexos-nostd-${TAG}.tar.gz.sha256"
+
+      - name: Upload SexOS bundle to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256

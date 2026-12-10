@@ -23,6 +23,8 @@
 //! - Bit-deterministic (`DetRng`), zero NaNs/Infs, bounded output (`peak <= 1.0`)
 
 #[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f32::consts::{PI, TAU};
@@ -877,6 +879,20 @@ fn quantize_levels(x: f32, levels: f32) -> f32 {
     (x * half).round() / half
 }
 
+/// Lightweight 2-sample polynomial BLEP residual for clean anti-aliased edges at high pitches.
+#[inline]
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if t < dt {
+        let x = t / dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
+}
+
 /// 4-bit 32-step triangle wave (0..15..0 mapped to [-1, 1]).
 #[inline]
 fn tri_4bit_32(phase: f32) -> f32 {
@@ -1629,8 +1645,9 @@ fn render_chip_voice(
             let pulse = PULSE8_DUTY[duty_idx][step_idx] * 2.0 - 1.0;
             let ram = wave_ram_32(waveform, v.phase, 15.0);
             let sub = wave_ram_32(0, v.sub_phase, 15.0);
-            let tap_b = if eff_duty > 0.55 { 6 } else { 1 };
-            let noise = v.lfsr.next_sample((freq * 14.0).clamp(400.0, 20_000.0), 15, 0, tap_b, sr);
+            // Authentic handheld 15-bit white / 7-bit metallic LFSR (taps 0^1)
+            let lfsr_bits = if eff_duty > 0.55 { 7 } else { 15 };
+            let noise = v.lfsr.next_sample((freq * 14.0).clamp(400.0, 20_000.0), lfsr_bits, 0, 1, sr);
             let core = match waveform & 3 {
                 0 => pulse,
                 _ => ram,
@@ -1640,15 +1657,23 @@ fn render_chip_voice(
         }
 
         ChipArch::Psg3Ch => {
-            // 50% square + hardware envelope saw/tri modulation + 17-bit LFSR noise
-            let sq = if v.phase < 0.5 { 1.0 } else { -1.0 };
-            let sub_sq = if v.sub_phase < 0.5 { 1.0 } else { -1.0 };
+            // Band-limited 50% square + authentic 16-step logarithmic hardware envelope + 17-bit LFSR noise
+            let mut sq = if v.phase < 0.5 { 1.0 } else { -1.0 };
+            sq += poly_blep(v.phase, dt);
+            sq -= poly_blep((v.phase + 0.5).fract(), dt);
+            let mut sub_sq = if v.sub_phase < 0.5 { 1.0 } else { -1.0 };
+            sub_sq += poly_blep(v.sub_phase, sub_dt);
+            sub_sq -= poly_blep((v.sub_phase + 0.5).fract(), sub_dt);
+
             v.mod_phase += dt * (0.5 + 1.5 * eff_duty);
             if v.mod_phase >= 1.0 {
                 v.mod_phase -= 1.0;
             }
-            let hw_saw = 1.0 - v.mod_phase;
-            let hw_tri = 1.0 - (2.0 * v.mod_phase - 1.0).abs();
+            // Authentic 16-step (4-bit) logarithmic PSG hardware envelope curves
+            let saw_step = ((1.0 - v.mod_phase) * 15.99).floor().clamp(0.0, 15.0) / 15.0;
+            let tri_step = ((1.0 - (2.0 * v.mod_phase - 1.0).abs()) * 15.99).floor().clamp(0.0, 15.0) / 15.0;
+            let hw_saw = saw_step * saw_step;
+            let hw_tri = tri_step * tri_step;
             let noise = v.lfsr.next_sample((freq * 16.0).clamp(350.0, 22_000.0), 17, 0, 3, sr);
             let core = match waveform & 3 {
                 0 => sq,
@@ -1681,17 +1706,26 @@ fn render_chip_voice(
             // 24-bit phase accumulator + Ring Mod + Hard Sync + gritty 12dB analog SVF
             let mod_ratio = 1.0 + (eff_duty - 0.25).clamp(0.0, 0.75) * 2.0;
             v.mod_phase += dt * mod_ratio;
+            let mut synced = false;
             if v.mod_phase >= 1.0 {
                 v.mod_phase -= 1.0;
                 // Hard Sync when FM / Ring Mod > 0.5
                 if fm_ring_mod > 0.50 && (waveform == 0 || waveform == 1) {
                     v.phase = 0.0;
+                    synced = true;
                 }
             }
-            let saw = 2.0 * v.phase - 1.0;
-            // Subtle slow PWM drift on 6581 pulse
+            let mut saw = 2.0 * v.phase - 1.0;
+            if !synced {
+                saw -= poly_blep(v.phase, dt);
+            }
+            // Subtle slow PWM drift on 6581 pulse with PolyBLEP anti-aliasing
             let pw = (eff_duty + 0.14 * vib_tri * vib_depth).clamp(0.06, 0.94);
-            let pulse = if v.phase < pw { 1.0 } else { -1.0 };
+            let mut pulse = if v.phase < pw { 1.0 } else { -1.0 };
+            if !synced {
+                pulse += poly_blep(v.phase, dt);
+                pulse -= poly_blep((v.phase - pw + 1.0).fract(), dt);
+            }
             let mut tri = 4.0 * (v.phase - 0.5).abs() - 1.0;
             // Authentic Ring Mod (XOR-like sign flip of triangle by modulator MSB)
             if fm_ring_mod > 0.02 {
@@ -1705,7 +1739,11 @@ fn render_chip_voice(
                 0 => saw,
                 1 => pulse,
                 2 => tri,
-                _ => (saw * 0.55 + pulse * 0.55) * (1.0 - 0.35 * fm_ring_mod) + noise23 * 0.35 * fm_ring_mod,
+                _ => {
+                    // Authentic 6581 combined Saw+Pulse nonlinear bit-pull interaction
+                    let comb = ((saw + 1.0) * (pulse + 1.0) * 0.5 - 1.0) * 0.65 + (saw * 0.35 + pulse * 0.35);
+                    comb * (1.0 - 0.35 * fm_ring_mod) + noise23 * 0.35 * fm_ring_mod
+                }
             };
             let _ = prev_phase;
             let raw = core + sub * sub_tri_mix * 0.45 + noise23 * noise_mix * 0.50;
@@ -1822,9 +1860,13 @@ fn render_chip_voice(
     } else {
         1.0 + mod_env * 0.35
     };
-    let eff_cutoff = (cutoff_hz * env_cut_mult).clamp(80.0, sr * 0.44);
+    let eff_cutoff = (cutoff_hz * env_cut_mult).clamp(80.0, sr * 0.42);
     let q = 0.7071 + reso * reso * 7.5;
-    let filtered = v.svf.process(osc, eff_cutoff, q, SvfMode::Lp12, sr);
+    let reso_comp = 1.0 / (1.0 + 0.35 * reso * reso);
+    let mut filtered = v.svf.process(osc, eff_cutoff, q, SvfMode::Lp12, sr) * reso_comp;
+    if reso > 0.5 {
+        filtered = soft_limit(filtered * 1.15) * (1.0 / 1.15);
+    }
 
     filtered * amp * (0.35 + 0.65 * v.velocity) * 0.34
 }
@@ -2043,8 +2085,6 @@ impl SympInstrument for SympChipBoxEngine {
 
 #[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
-    use std::{boxed::Box};
     use super::*;
 
     fn count_allocs<F: FnOnce()>(f: F) -> usize {
@@ -2248,5 +2288,81 @@ mod tests {
                 "Sample-rate RMS diverged on preset {preset_idx}: rms48={rms48}, rms96={rms96}, ratio={ratio}"
             );
         }
+    }
+
+    #[test]
+    fn chipbox_filter_resonance_stability_and_arp_timing_invariance() {
+        // 1. Extreme resonance (1.0) stability across cutoff sweep at 48 kHz & 96 kHz
+        for &sr in &[48_000.0_f32, 96_000.0_f32] {
+            for &preset_idx in &[3usize, 5, 7] {
+                let mut eng = Box::new(SympChipBoxEngine::new(sr));
+                eng.load_preset(preset_idx);
+                eng.set_param(7, 1.0); // Max resonance
+                eng.snap_smoothers();
+                let evs = [SympEvent {
+                    sample_offset: 0,
+                    kind: SympEventKind::NoteOn { note: 57, velocity: 0.90 },
+                }];
+                let mut l = [0.0_f32; 128];
+                let mut r = [0.0_f32; 128];
+                for blk in 0..16 {
+                    let cutoff = 120.0 + (blk as f32) * 1000.0;
+                    eng.set_param(6, cutoff);
+                    let e: &[SympEvent] = if blk == 0 { &evs } else { &[] };
+                    eng.process(e, &mut l, &mut r);
+                    for (&sl, &sr_s) in l.iter().zip(r.iter()) {
+                        assert!(
+                            sl.is_finite() && sr_s.is_finite() && sl.abs() <= 1.0 && sr_s.abs() <= 1.0,
+                            "Unstable resonance at sr={sr}, preset={preset_idx}, cutoff={cutoff}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Arpeggiator + ADSR envelope 48k vs 96k timing invariance on Preset 5 (PSG Fast Arp)
+        let mut e48 = Box::new(SympChipBoxEngine::new(48_000.0));
+        let mut e96 = Box::new(SympChipBoxEngine::new(96_000.0));
+        e48.load_preset(5);
+        e96.load_preset(5);
+        e48.snap_smoothers();
+        e96.snap_smoothers();
+
+        let on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 },
+        }];
+        let mut l48 = [0.0_f32; 256];
+        let mut r48 = [0.0_f32; 256];
+        let mut l96 = [0.0_f32; 512];
+        let mut r96 = [0.0_f32; 512];
+        let mut en48 = 0.0_f32;
+        let mut en96 = 0.0_f32;
+        for blk in 0..24 {
+            let e: &[SympEvent] = if blk == 0 { &on } else { &[] };
+            e48.process(e, &mut l48, &mut r48);
+            e96.process(e, &mut l96, &mut r96);
+            for &s in &l48 {
+                en48 += s * s;
+            }
+            for &s in &l96 {
+                en96 += s * s;
+            }
+        }
+        let rms48 = (en48 / (24.0 * 256.0)).sqrt();
+        let rms96 = (en96 / (24.0 * 512.0)).sqrt();
+        let ratio = (rms48 / rms96).max(rms96 / rms48);
+        assert!(
+            ratio < 1.25,
+            "Arp/Env 48k/96k RMS diverged: rms48={rms48}, rms96={rms96}, ratio={ratio}"
+        );
+        // Verify arp_step progressed identically (~6 steps in 128 ms @ 50 Hz)
+        let step_diff = e48.voices[0].arp_step.abs_diff(e96.voices[0].arp_step);
+        assert!(
+            step_diff <= 1,
+            "Arp step timing diverged across 48k/96k: step48={}, step96={}",
+            e48.voices[0].arp_step,
+            e96.voices[0].arp_step
+        );
     }
 }

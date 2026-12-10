@@ -27,6 +27,8 @@
 //! - Bit-deterministic across replays and `reset()`, zero NaNs/Infs, bounded output (`peak <= 1.0`)
 
 #[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f32::consts::TAU;
@@ -1048,6 +1050,7 @@ struct PulseChannel {
     sweep_divider: u8,
     sweep_reload: bool,
     vel_scale: f32,
+    prev_duty_avg: f32,
 }
 
 impl PulseChannel {
@@ -1069,6 +1072,7 @@ impl PulseChannel {
             sweep_divider: 0,
             sweep_reload: false,
             vel_scale: 1.0,
+            prev_duty_avg: 0.0,
         }
     }
 
@@ -1156,7 +1160,14 @@ impl PulseChannel {
         }
 
         let duty_avg = high_cycles as f32 / cpu_cycles.max(1) as f32;
-        (env_out as f32) * duty_avg * mix_level * self.vel_scale
+        // High-pitch Nyquist-nulling 2-tap tent anti-aliasing:
+        // stays 0.0 (100% pure crunchy 2A03 boxcar) below ~0.035*fs (~1.7 kHz @ 48 kHz)
+        // and smoothly suppresses alias foldover at high pitches while preserving exact duty DC.
+        let f_norm = cpu_cycles as f32 / ((step_cycles as f32) * 8.0);
+        let aa_blend = ((f_norm - 0.035) * 4.0).clamp(0.0, 0.5);
+        let smoothed_duty = duty_avg + aa_blend * (self.prev_duty_avg - duty_avg);
+        self.prev_duty_avg = duty_avg;
+        (env_out as f32) * smoothed_duty * mix_level * self.vel_scale
     }
 }
 
@@ -1539,6 +1550,7 @@ struct StereoEcho {
     delay_r: usize,
     lp_l: f32,
     lp_r: f32,
+    lp_coeff: f32,
 }
 
 impl StereoEcho {
@@ -1551,6 +1563,7 @@ impl StereoEcho {
             delay_r: 7200,
             lp_l: 0.0,
             lp_r: 0.0,
+            lp_coeff: 0.42,
         };
         s.set_sample_rate(sample_rate);
         s
@@ -1561,6 +1574,8 @@ impl StereoEcho {
         // Classic 8-bit console slap/ping-pong stereo echo (~112 ms L, ~166 ms R)
         self.delay_l = ((sr * 0.112) as usize).clamp(32, ECHO_BUF_LEN - 16);
         self.delay_r = ((sr * 0.166) as usize).clamp(48, ECHO_BUF_LEN - 16);
+        // Sample-rate-invariant ~4.16 kHz feedback HF damping (matches 0.42 @ 48 kHz)
+        self.lp_coeff = 1.0 - (-TAU * 4_160.0 / sr).exp();
     }
 
     fn clear(&mut self) {
@@ -1581,9 +1596,9 @@ impl StereoEcho {
         let dl = self.buf_l[rl];
         let dr = self.buf_r[rr];
 
-        // Gentle HF damping in feedback path
-        self.lp_l = self.lp_l + 0.42 * (dl - self.lp_l);
-        self.lp_r = self.lp_r + 0.42 * (dr - self.lp_r);
+        // Sample-rate-invariant HF damping in feedback path
+        self.lp_l += self.lp_coeff * (dl - self.lp_l);
+        self.lp_r += self.lp_coeff * (dr - self.lp_r);
 
         let fb = 0.34 * mix;
         self.buf_l[self.write_idx] = mono_in + self.lp_r * fb;
@@ -2520,7 +2535,14 @@ impl SympFami8Engine {
             SympEventKind::ChannelPressure { pressure } => {
                 self.mod_wheel = pressure.clamp(0.0, 1.0);
             }
-            SympEventKind::ParamSet { .. } => {}
+            SympEventKind::ParamSet { id, norm } => {
+                let idx = id.index();
+                if idx < FAMI8_PARAM_COUNT {
+                    let spec = FAMI8_PARAM_SPECS[idx];
+                    let val = spec.min + norm.clamp(0.0, 1.0) * (spec.max - spec.min);
+                    self.set_param(spec.id, val);
+                }
+            }
         }
     }
 }
@@ -2987,5 +3009,78 @@ mod tests {
                 "Sample-rate RMS diverged on preset {preset_idx}: rms48={rms48}, rms96={rms96}, ratio={ratio}"
             );
         }
+    }
+
+    #[test]
+    fn fami8_duty_cycles_triangle_lfsr_and_high_pitch_clean() {
+        // 1. Exact 12.5% / 25% / 50% / 75% duty cycle ratios
+        let expected_duties = [0.125_f32, 0.25, 0.50, 0.75];
+        for (d_idx, &exp_duty) in expected_duties.iter().enumerate() {
+            let mut p = PulseChannel::new(true);
+            p.enabled = true;
+            p.duty = d_idx;
+            p.set_period(200);
+            p.env.trigger(true, false, 15);
+            p.length_counter = 255;
+            // Warm up 1 step so 2-tap tent filter is in steady state, then measure 1 exact 8-step period
+            let step_cycles = (200u32 + 1) * 2;
+            for _ in 0..8 {
+                let _ = p.step(step_cycles, 1.0);
+            }
+            let mut sum = 0.0_f32;
+            for _ in 0..8 {
+                sum += p.step(step_cycles, 1.0);
+            }
+            let avg_duty = sum / (8.0 * 15.0);
+            assert!(
+                (avg_duty - exp_duty).abs() < 1e-4,
+                "Duty {d_idx} mismatch: expected {exp_duty}, got {avg_duty}"
+            );
+        }
+
+        // 2. Exact 32-step 4-bit quantized triangle sequence
+        assert_eq!(TRIANGLE_TABLE.len(), 32);
+        assert_eq!(TRIANGLE_TABLE[0], 15);
+        assert_eq!(TRIANGLE_TABLE[15], 0);
+        assert_eq!(TRIANGLE_TABLE[16], 0);
+        assert_eq!(TRIANGLE_TABLE[31], 15);
+
+        // 3. LongWhite vs ShortMetallic 15-bit LFSR periodicity
+        let mut n_long = NoiseChannel::new();
+        let mut n_short = NoiseChannel::new();
+        n_long.mode = Fami8NoiseMode::LongWhite;
+        n_short.mode = Fami8NoiseMode::ShortMetallic;
+        let mut short_period = 0usize;
+        let mut long_repeated_early = false;
+        for step in 1..=200 {
+            n_long.shift_lfsr();
+            if n_long.lfsr == 1 {
+                long_repeated_early = true;
+            }
+            n_short.shift_lfsr();
+            if short_period == 0 && n_short.lfsr == 1 {
+                short_period = step;
+            }
+        }
+        assert!(!long_repeated_early, "LongWhite 15-bit LFSR (period 32767) must not repeat in 200 steps");
+        assert_eq!(short_period, 93, "ShortMetallic 15-bit LFSR (tap 0^6) must have period 93");
+
+        // 4. High-pitch pulse anti-aliasing stability across 48k / 96k
+        let high_note = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn { note: 96, velocity: 0.90 },
+        }];
+        let mut e48 = Box::new(SympFami8Engine::new(48_000.0));
+        let mut e96 = Box::new(SympFami8Engine::new(96_000.0));
+        e48.load_preset(0);
+        e96.load_preset(0);
+        let mut l48 = [0.0_f32; 256];
+        let mut r48 = [0.0_f32; 256];
+        let mut l96 = [0.0_f32; 512];
+        let mut r96 = [0.0_f32; 512];
+        e48.process(&high_note, &mut l48, &mut r48);
+        e96.process(&high_note, &mut l96, &mut r96);
+        assert!(l48.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(l96.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! Architecture (clean-room implementation modeled strictly from published 4-op FM & PSG silicon specs):
 //! - 14-bit hardware Log-Sin (256-entry quarter-wave) + Exponential Attenuator (256-entry) lookup
-//!   tables initialized once via `OnceCell` (zero real-time allocations).
+//!   tables initialized once via `OnceLock` (zero real-time allocations).
 //! - All 8 authentic 4-operator FM algorithms (`0..=7`) plus Op 1 2-sample averaged self-feedback
 //!   (`0..=7`, spanning `0` to `4*pi` phase modulation).
 //! - Full 5-stage Envelope Generator (`AR`, `D1R`, `SL`, `D2R`, `RR`) with exact sample-rate-invariant
@@ -22,7 +22,8 @@
 //! - Zero heap allocations in `process()`, `set_param()`, `load_preset()`, `set_sample_rate()`, `reset()`.
 //! - Bit-deterministic (`DetRng`), zero NaNs/Infs, bounded stereo output (`peak <= 1.0`).
 
-use alloc::{boxed::Box, vec};
+#[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
@@ -68,7 +69,7 @@ const DELAY_BUF_LEN: usize = 32768;
 const DELAY_BUF_MASK: usize = DELAY_BUF_LEN - 1;
 
 // ============================================================================
-// 14-Bit Hardware Log-Sin + Exponential Attenuator Lookup Tables (`OnceCell`)
+// 14-Bit Hardware Log-Sin + Exponential Attenuator Lookup Tables (`OnceLock`)
 // ============================================================================
 
 struct Fm4Tables {
@@ -1545,8 +1546,9 @@ impl Fm4OpState {
                 if step <= 0.0 {
                     // Hold if AR == 0
                 } else {
-                    // Authentic convex exponential OPN2 attack curve
-                    let delta = ((self.atten + 16.0) * 0.0625 * step * 3.5).max(step * 1.5);
+                    // Authentic convex exponential OPN2 attack curve (exact SR-invariant step)
+                    let exp_factor = 1.0 - (-0.21875 * step).exp();
+                    let delta = ((self.atten + 16.0) * exp_factor).max(step * 1.5);
                     self.atten -= delta;
                     if self.atten <= 0.0 {
                         self.atten = 0.0;
@@ -1605,9 +1607,10 @@ impl Fm4OpState {
                 if ssg_alt {
                     self.ssg_inverted = !self.ssg_inverted;
                 }
-                self.atten = 0.0;
+                let overshoot = (self.atten - 512.0).clamp(0.0, 511.0);
                 let eff_ar = ((cfg.ar as u32) * 2 + self.ksr as u32).min(63);
                 if eff_ar >= 60 {
+                    self.atten = overshoot;
                     self.stage = EgStage::Decay1;
                 } else {
                     self.atten = 512.0;
@@ -1720,12 +1723,15 @@ impl Fm4LayerState {
         eg_dt: f32,
         lfo_am_atten: f32,
     ) -> f32 {
-        // Op 1 2-sample averaged self-feedback (0..=7 -> 0, pi/16..4*pi)
+        // Authentic OPN2 Op-1 2-sample averaged self-feedback:
+        // `(fb_prev + fb_curr) * 0.5` scaled by exact hardware shift ratios (`fb=1..7 -> pi/16..4*pi`
+        // in 10-bit phase units where 512 = pi and 14-bit op full-scale = 8192).
         let fb = patch.feedback.min(7);
         let fb_mod = if fb == 0 {
             0
         } else {
-            (self.op1_prev0 + self.op1_prev1) >> (10 - fb)
+            let fb_avg = (self.op1_prev0 + self.op1_prev1) >> 1;
+            fb_avg >> (9 - fb)
         };
 
         let o1 = self.ops[0].process(
@@ -2150,12 +2156,19 @@ fn process_hardware_dac(x: f32, mode: Fm4DacMode, ladder_grit: f32) -> f32 {
     let xc = x.clamp(-1.0, 1.0);
     match mode {
         Fm4DacMode::Model1Ladder => {
-            // 9-bit signed quantization (256 steps per polarity)
-            let q = (xc * 256.0).trunc() * (1.0 / 256.0);
-            // Authentic zero-crossing ladder crossover step: discrete bias jump around 0
-            // that produces unmistakable crunchy low-level 16-bit console warmth.
-            let step = (0.008 + 0.020 * ladder_grit.clamp(0.0, 1.0)) * if q >= 0.0 { 1.0 } else { -1.0 };
-            let gate = (xc.abs() * 320.0).min(1.0);
+            // 9-bit signed quantization (-256..=255 discrete R-2R ladder steps)
+            let q = (xc * 256.0).trunc().clamp(-256.0, 255.0) * (1.0 / 256.0);
+            // Authentic zero-crossing ladder crossover step: discrete polarity jump around 0
+            // (polarity derived from `xc`, avoiding IEEE-754 `-0.0 >= 0.0` sign inversion).
+            let sign = if xc > 0.0 {
+                1.0
+            } else if xc < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            let step = (1.5 + 4.5 * ladder_grit.clamp(0.0, 1.0)) * (1.0 / 256.0) * sign;
+            let gate = (xc.abs() * 512.0).min(1.0);
             (q + step * gate).clamp(-1.0, 1.0)
         }
         Fm4DacMode::Model2Clean => {
@@ -2816,8 +2829,6 @@ impl SympInstrument for SympFm4Engine {
 
 #[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
-    use std::{boxed::Box};
     use super::*;
 
     #[test]
@@ -3053,6 +3064,52 @@ mod tests {
         assert!(
             ratio < 1.35,
             "Sample rate RMS diverged: rms48={rms48}, rms96={rms96}"
+        );
+    }
+
+    #[test]
+    fn fm4_ladder_dac_polarity_and_envelope_sr_invariance() {
+        // 1. Exact silence must produce 0.0; tiny negative values must stay negative (no -0.0 sign flip)
+        assert_eq!(process_hardware_dac(0.0, Fm4DacMode::Model1Ladder, 1.0), 0.0);
+        let pos_tiny = process_hardware_dac(0.001, Fm4DacMode::Model1Ladder, 0.8);
+        let neg_tiny = process_hardware_dac(-0.001, Fm4DacMode::Model1Ladder, 0.8);
+        assert!(pos_tiny > 0.0, "Positive tiny sample should be > 0, got {pos_tiny}");
+        assert!(neg_tiny < 0.0, "Negative tiny sample should be < 0, got {neg_tiny}");
+        assert!((pos_tiny + neg_tiny).abs() < 1e-6, "Zero-crossing crossover should be odd-symmetric");
+
+        // 2. Envelope attack & LFO 48 kHz vs 96 kHz invariance on slow-attack pad (preset 9)
+        let evs = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 },
+        }];
+        let mut e48 = Box::new(SympFm4Engine::new(48_000.0));
+        let mut e96 = Box::new(SympFm4Engine::new(96_000.0));
+        e48.load_preset(9);
+        e96.load_preset(9);
+
+        let mut l48 = [0.0_f32; 256];
+        let mut r48 = [0.0_f32; 256];
+        let mut l96 = [0.0_f32; 512];
+        let mut r96 = [0.0_f32; 512];
+        let mut en48 = 0.0_f32;
+        let mut en96 = 0.0_f32;
+        for blk in 0..40 {
+            let e: &[SympEvent] = if blk == 0 { &evs } else { &[] };
+            e48.process(e, &mut l48, &mut r48);
+            e96.process(e, &mut l96, &mut r96);
+            for &s in &l48 {
+                en48 += s * s;
+            }
+            for &s in &l96 {
+                en96 += s * s;
+            }
+        }
+        let rms48 = (en48 / (40.0 * 256.0)).sqrt();
+        let rms96 = (en96 / (40.0 * 512.0)).sqrt();
+        let ratio = (rms48 / rms96).max(rms96 / rms48);
+        assert!(
+            ratio < 1.25,
+            "Slow-attack pad 48k/96k RMS diverged: rms48={rms48}, rms96={rms96}, ratio={ratio}"
         );
     }
 }

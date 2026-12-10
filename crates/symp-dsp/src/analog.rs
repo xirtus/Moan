@@ -30,6 +30,7 @@
 //! - Exact sample-rate-invariant time constants (`exp(-1 / (tau * fs))`)
 //! - Bit-deterministic PRNG (`DetRng`), prime-block-size invariant, peak <= 1.0, 0 NaNs/Infs.
 
+#[allow(unused_imports)]
 use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
@@ -233,22 +234,31 @@ struct ThermalDrift {
     target: f32,
     phase: f32,
     rate_hz: f32,
+    init_value: f32,
+    init_target: f32,
+    init_phase: f32,
 }
 
 impl ThermalDrift {
     fn new(rng: &mut DetRng) -> Self {
+        let init_value = rng.next_bipolar() * 0.25;
+        let init_target = rng.next_bipolar() * 0.5;
+        let init_phase = (rng.next_bipolar() * 0.5 + 0.5) * 0.99;
         Self {
-            value: rng.next_bipolar() * 0.25,
-            target: rng.next_bipolar() * 0.5,
-            phase: (rng.next_bipolar() * 0.5 + 0.5) * 0.99,
+            value: init_value,
+            target: init_target,
+            phase: init_phase,
             rate_hz: 0.14 + (rng.next_bipolar() * 0.5 + 0.5) * 0.18,
+            init_value,
+            init_target,
+            init_phase,
         }
     }
 
     fn reset(&mut self) {
-        self.value = 0.0;
-        self.target = 0.0;
-        self.phase = 0.0;
+        self.value = self.init_value;
+        self.target = self.init_target;
+        self.phase = self.init_phase;
     }
 
     #[inline]
@@ -515,6 +525,7 @@ struct Poly60Voice {
     drift: ThermalDrift,
     cal_detune_cents: f32,
     cal_cutoff_ratio: f32,
+    cal_env_scale: f32,
 }
 
 impl Poly60Voice {
@@ -533,6 +544,7 @@ impl Poly60Voice {
             drift: ThermalDrift::new(rng),
             cal_detune_cents: rng.next_bipolar() * 4.5,
             cal_cutoff_ratio: 1.0 + rng.next_bipolar() * 0.045,
+            cal_env_scale: 1.0 + rng.next_bipolar() * 0.035,
         }
     }
 
@@ -576,6 +588,7 @@ pub struct SympPoly60Engine {
     voices: [Poly60Voice; POLY60_VOICES],
     voice_age_counter: u64,
     rng: DetRng,
+    rng_init: DetRng,
     lfo_phase: f32,
     pitch_bend_semi: f32,
     mod_wheel: f32,
@@ -593,12 +606,14 @@ impl SympPoly60Engine {
         let sr = sample_rate.max(8000.0);
         let mut rng = DetRng::new(0x4A55_4E4F_5836_3001);
         let voices = core::array::from_fn(|_| Poly60Voice::new(sr, &mut rng));
+        let rng_init = rng.clone();
         Self {
             sample_rate: sr,
             preset,
             voices,
             voice_age_counter: 0,
             rng,
+            rng_init,
             lfo_phase: 0.0,
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
@@ -629,6 +644,7 @@ impl SympPoly60Engine {
             v.reset();
         }
         self.voice_age_counter = 0;
+        self.rng = self.rng_init.clone();
         self.lfo_phase = 0.0;
         self.pitch_bend_semi = 0.0;
         self.mod_wheel = 0.0;
@@ -759,14 +775,22 @@ impl SympPoly60Engine {
                 if !v.active {
                     continue;
                 }
-                let env = v.env.next(self.preset.adsr, sr);
+                let tol = 0.25 + 0.75 * self.preset.age_drift;
+                let env_scale = 1.0 + (v.cal_env_scale - 1.0) * tol;
+                let voice_adsr = [
+                    self.preset.adsr[0] * env_scale,
+                    self.preset.adsr[1] * env_scale,
+                    self.preset.adsr[2],
+                    self.preset.adsr[3] * env_scale,
+                ];
+                let env = v.env.next(voice_adsr, sr);
                 if !v.env.is_active() {
                     v.active = false;
                     continue;
                 }
 
-                let drift = v.drift.next(sr, &mut self.rng) * self.preset.age_drift;
-                let detune_semi = (v.cal_detune_cents * self.preset.age_drift + drift * 6.0) / 100.0;
+                let drift = v.drift.next(sr, &mut self.rng) * tol;
+                let detune_semi = (v.cal_detune_cents * tol + drift * 5.0) / 100.0;
                 let midi = v.note as f32
                     + self.pitch_bend_semi
                     + detune_semi
@@ -797,7 +821,7 @@ impl SympPoly60Engine {
 
                 // Keyboard tracking relative to middle C (MIDI 60)
                 let kbd_ratio = 2.0_f32.powf(((v.note as f32 - 60.0) / 12.0) * self.preset.kbd_tracking);
-                let age_fc = 1.0 + (v.cal_cutoff_ratio - 1.0) * self.preset.age_drift + drift * 0.03;
+                let age_fc = 1.0 + (v.cal_cutoff_ratio - 1.0) * tol + drift * 0.03;
                 let fc = ((base_cutoff * kbd_ratio
                     + env * self.preset.env_to_cutoff_hz * (0.45 + 0.55 * v.velocity)
                     + lfo * self.preset.lfo_to_filter_hz * mod_scale)
@@ -1003,6 +1027,7 @@ impl TransistorLadder {
 
     pub fn clear(&mut self) {
         self.s = [0.0; 4];
+        self.denormal_flip = 1e-20;
     }
 
     #[inline]
@@ -1029,15 +1054,17 @@ impl TransistorLadder {
         // Resonance feedback gain (0..4.15; self-oscillation above 4.0)
         let k = resonance.clamp(0.0, 1.0) * 4.15;
 
-        // Exact TPT zero-delay feedback state sum
+        // Exact TPT zero-delay feedback state sum with soft thermal saturation
         let s_sum = one_minus_g
             * (g3 * self.s[0] + g2 * self.s[1] + big_g * self.s[2] + self.s[3]);
+        let s_sat = Self::stage_sat(s_sum);
 
-        // Bass-preserving compensation restores DC passband gain under high resonance
-        let x_comp = input * (1.0 + 0.42 * k) + self.denormal_flip;
-        let u = (x_comp - k * s_sum) / (1.0 + k * g4);
+        // Authentic bass-compensated resonance restores low-end fundamental under high Q
+        // (at DC, H(0) = (1 + 0.80*k) / (1 + k) >= -1.5 dB even near self-oscillation).
+        let x_comp = input * (1.0 + 0.80 * k) + self.denormal_flip;
+        let u = (x_comp - k * s_sat) / (1.0 + k * g4);
 
-        // 4 cascaded TPT 1-pole stages with per-stage transistor tanh saturation
+        // 4 cascaded TPT 1-pole stages with per-stage transistor thermal tanh saturation
         let mut sig = u;
         for st in &mut self.s {
             let sat_in = Self::stage_sat(sig);
@@ -1064,6 +1091,7 @@ pub struct SympMonoDEngine {
     pitch_bend_semi: f32,
     mod_wheel: f32,
     osc_phase: [f32; 3],
+    osc_drift: [ThermalDrift; 2],
     fb_prev: f32,
     mixer_sat: Adaa1Tanh,
     ladder: TransistorLadder,
@@ -1073,6 +1101,7 @@ pub struct SympMonoDEngine {
     cutoff_smoother: Smoother,
     res_smoother: Smoother,
     rng: DetRng,
+    rng_init: DetRng,
     delay_l: Vec<f32>,
     delay_r: Vec<f32>,
     delay_idx: usize,
@@ -1084,6 +1113,9 @@ pub struct SympMonoDEngine {
 impl SympMonoDEngine {
     pub fn new(sample_rate: f32, preset: MonoDPreset) -> Self {
         let sr = sample_rate.max(8000.0);
+        let mut rng = DetRng::new(0x4D4F_4F47_5844_1971);
+        let osc_drift = [ThermalDrift::new(&mut rng), ThermalDrift::new(&mut rng)];
+        let rng_init = rng.clone();
         Self {
             sample_rate: sr,
             preset,
@@ -1096,6 +1128,7 @@ impl SympMonoDEngine {
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
             osc_phase: [0.0; 3],
+            osc_drift,
             fb_prev: 0.0,
             mixer_sat: Adaa1Tanh::new(),
             ladder: TransistorLadder::new(),
@@ -1104,7 +1137,8 @@ impl SympMonoDEngine {
             loudness_env: AnalogAdsr::new(),
             cutoff_smoother: Smoother::new(preset.cutoff_hz, 8.0, sr),
             res_smoother: Smoother::new(preset.resonance, 8.0, sr),
-            rng: DetRng::new(0x4D4F_4F47_5844_1971),
+            rng,
+            rng_init,
             delay_l: vec![0.0; MONOD_DELAY_BUF],
             delay_r: vec![0.0; MONOD_DELAY_BUF],
             delay_idx: 0,
@@ -1127,10 +1161,16 @@ impl SympMonoDEngine {
 
     pub fn reset(&mut self) {
         self.note_count = 0;
+        self.current_note = 48;
+        self.velocity = 0.8;
         self.gate = false;
+        self.pitch_midi_smoother.reset(48.0);
         self.pitch_bend_semi = 0.0;
         self.mod_wheel = 0.0;
         self.osc_phase = [0.0; 3];
+        for d in &mut self.osc_drift {
+            d.reset();
+        }
         self.fb_prev = 0.0;
         self.mixer_sat.clear();
         self.ladder.clear();
@@ -1139,6 +1179,7 @@ impl SympMonoDEngine {
         self.loudness_env.reset();
         self.cutoff_smoother.reset(self.preset.cutoff_hz);
         self.res_smoother.reset(self.preset.resonance);
+        self.rng = self.rng_init.clone();
         self.delay_l.fill(0.0);
         self.delay_r.fill(0.0);
         self.delay_idx = 0;
@@ -1293,9 +1334,21 @@ impl SympMonoDEngine {
             let mut mono = 0.0_f32;
             if self.loudness_env.is_active() || self.gate {
                 let base_midi = midi_glide + self.pitch_bend_semi;
+                let d2_semi = self.osc_drift[0].next(sr, &mut self.rng) * 0.008;
+                let d3_semi = self.osc_drift[1].next(sr, &mut self.rng) * 0.010;
                 let o1 = Self::render_osc(&mut self.osc_phase[0], self.preset.osc1, base_midi, sr);
-                let o2 = Self::render_osc(&mut self.osc_phase[1], self.preset.osc2, base_midi, sr);
-                let o3 = Self::render_osc(&mut self.osc_phase[2], self.preset.osc3, base_midi, sr);
+                let o2 = Self::render_osc(
+                    &mut self.osc_phase[1],
+                    self.preset.osc2,
+                    base_midi + d2_semi,
+                    sr,
+                );
+                let o3 = Self::render_osc(
+                    &mut self.osc_phase[2],
+                    self.preset.osc3,
+                    base_midi + d3_semi,
+                    sr,
+                );
                 let noise = self.rng.next_bipolar() * self.preset.noise_level;
 
                 // CP3-style mixer with headphone-out-to-ext-in feedback overload + ADAA1 tanh
@@ -1317,7 +1370,7 @@ impl SympMonoDEngine {
                 self.fb_prev = clean.clamp(-1.5, 1.5);
                 mono = clean * a_env * (0.40 + 0.60 * self.velocity) * 0.78;
             } else {
-                self.fb_prev *= 0.99;
+                self.fb_prev *= 1.0 - exp_coeff(0.002, sr);
             }
 
             // Stereo Ping-Pong Delay
@@ -1366,9 +1419,9 @@ const POLY5_DELAY_MASK: usize = POLY5_DELAY_BUF - 1;
 /// Selectable Poly-5 hardware filter revision voicing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Poly5Revision {
-    /// Vintage Warm: warm, liquid, organic saturation & smooth resonance bloom.
+    /// Rev 2 (`SSM2040`-class): warm soft-knee 4-pole saturation & natural low-end bass drop under high resonance.
     VintageWarm,
-    /// Bright Modern: punchy, focused, tighter bass & crisp resonant bite.
+    /// Rev 4 (`SSI2140`-class): higher saturation headroom knee, tighter bass retention & punchier Poly-Mod response.
     BrightModern,
 }
 
@@ -1499,6 +1552,98 @@ impl Poly5Preset {
     }
 }
 
+/// 24 dB/oct 4-Pole Zero-Delay OTA Filter with Rev 2 (`SSM2040`-class) vs
+/// Rev 4 (`SSI2140`-class) hardware differentiation.
+#[derive(Debug, Clone, Copy)]
+struct Poly5Filter24 {
+    s: [f32; 4],
+    denormal_flip: f32,
+}
+
+impl Poly5Filter24 {
+    const fn new() -> Self {
+        Self {
+            s: [0.0; 4],
+            denormal_flip: 1e-20,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.s = [0.0; 4];
+        self.denormal_flip = 1e-20;
+    }
+
+    #[inline]
+    fn process(
+        &mut self,
+        input: f32,
+        cutoff_hz: f32,
+        resonance_q: f32,
+        revision: Poly5Revision,
+        sample_rate: f32,
+    ) -> f32 {
+        self.denormal_flip = -self.denormal_flip;
+        let fc_scale = match revision {
+            Poly5Revision::VintageWarm => 0.96,
+            Poly5Revision::BrightModern => 1.04,
+        };
+        let fc = (cutoff_hz * fc_scale).clamp(22.0, sample_rate * 0.42);
+        let g = (PI * fc / sample_rate).tan();
+        let big_g = g / (1.0 + g);
+        let one_minus_g = 1.0 - big_g;
+        let g2 = big_g * big_g;
+        let g3 = g2 * big_g;
+        let g4 = g2 * g2;
+
+        // Smoothly map Q in [0.5, 14.0] to 4-pole feedback gain k in [0.0, 3.92]
+        let res_norm = ((resonance_q - 0.5) / 13.5).clamp(0.0, 1.0);
+        let k = 3.92 * res_norm.powf(0.55);
+
+        let s_sum =
+            one_minus_g * (g3 * self.s[0] + g2 * self.s[1] + big_g * self.s[2] + self.s[3]);
+
+        // Rev 2 (SSM2040-class): natural passband bass drop under high resonance + warmer soft knee
+        // Rev 4 (SSI2140-class): tighter bass retention + higher saturation headroom knee
+        let (x_comp, vt, asym) = match revision {
+            Poly5Revision::VintageWarm => (input + self.denormal_flip, 0.88_f32, 0.045_f32),
+            Poly5Revision::BrightModern => (
+                input * (1.0 + 0.72 * k) + self.denormal_flip,
+                1.85_f32,
+                0.01_f32,
+            ),
+        };
+
+        let fb = match revision {
+            Poly5Revision::VintageWarm => k * (1.35 * (s_sum / 1.35).tanh()),
+            Poly5Revision::BrightModern => k * s_sum,
+        };
+
+        let u = (x_comp - fb) / (1.0 + k * g4);
+        let inv_vt = 1.0 / vt;
+
+        let mut sig = u;
+        for state in &mut self.s {
+            let shaped = sig + asym * sig * sig.clamp(-1.5, 1.5);
+            let sat_in = vt * (shaped * inv_vt).tanh();
+            let v = (sat_in - *state) * big_g;
+            let out = v + *state;
+            *state = out + v;
+            sig = out;
+        }
+        sig
+    }
+}
+
+/// Deterministic per-voice CD4051 sample-and-hold calibration spreads across voice cards
+/// (balanced near zero-mean so 5-voice chords bloom organically without losing tuning center).
+const CD4051_PITCH_CENTS: [f32; POLY5_VOICES] = [-4.2, 3.1, -1.8, 4.6, -2.9, 2.4, -3.5, 1.9];
+const CD4051_CUTOFF_RATIO: [f32; POLY5_VOICES] =
+    [0.972, 1.028, 0.986, 1.034, 0.968, 1.019, 0.981, 1.022];
+const CD4051_ENV_SCALE: [f32; POLY5_VOICES] =
+    [0.960, 1.045, 0.980, 1.030, 0.955, 1.025, 0.975, 1.035];
+const CD4051_RES_SCALE: [f32; POLY5_VOICES] =
+    [0.970, 1.030, 0.990, 1.020, 0.980, 1.010, 0.985, 1.015];
+
 #[derive(Clone)]
 struct Poly5Voice {
     active: bool,
@@ -1509,20 +1654,22 @@ struct Poly5Voice {
     phase_b: f32,
     filter_env: AnalogAdsr,
     amp_env: AnalogAdsr,
-    svf: CytomicSvf,
+    filter24: Poly5Filter24,
     pre_sat: Adaa1Tanh,
     post_sat: Adaa1Tanh,
     dc: SrDcBlocker,
     drift: ThermalDrift,
-    // Vintage per-voice hardware tolerances
+    // Deterministic per-voice CD4051 S&H voice-card tolerances
     cal_detune_cents: f32,
     cal_cutoff_ratio: f32,
     cal_env_scale: f32,
+    cal_res_scale: f32,
     pan: f32,
 }
 
 impl Poly5Voice {
     fn new(sample_rate: f32, voice_idx: usize, rng: &mut DetRng) -> Self {
+        let idx = voice_idx % POLY5_VOICES;
         let spread = ((voice_idx as f32 / (POLY5_VOICES - 1) as f32) * 2.0 - 1.0) * 0.55;
         Self {
             active: false,
@@ -1533,14 +1680,15 @@ impl Poly5Voice {
             phase_b: 0.0,
             filter_env: AnalogAdsr::new(),
             amp_env: AnalogAdsr::new(),
-            svf: CytomicSvf::new(),
+            filter24: Poly5Filter24::new(),
             pre_sat: Adaa1Tanh::new(),
             post_sat: Adaa1Tanh::new(),
             dc: SrDcBlocker::new(sample_rate, 15.0),
             drift: ThermalDrift::new(rng),
-            cal_detune_cents: rng.next_bipolar() * 8.0,
-            cal_cutoff_ratio: 1.0 + rng.next_bipolar() * 0.07,
-            cal_env_scale: 1.0 + rng.next_bipolar() * 0.08,
+            cal_detune_cents: CD4051_PITCH_CENTS[idx] + rng.next_bipolar() * 1.1,
+            cal_cutoff_ratio: CD4051_CUTOFF_RATIO[idx] + rng.next_bipolar() * 0.008,
+            cal_env_scale: CD4051_ENV_SCALE[idx] + rng.next_bipolar() * 0.010,
+            cal_res_scale: CD4051_RES_SCALE[idx],
             pan: spread,
         }
     }
@@ -1555,7 +1703,7 @@ impl Poly5Voice {
         self.phase_b = 0.0;
         self.filter_env.reset();
         self.amp_env.reset();
-        self.svf.clear();
+        self.filter24.clear();
         self.pre_sat.clear();
         self.post_sat.clear();
         self.dc.clear();
@@ -1590,6 +1738,7 @@ pub struct SympPoly5Engine {
     voices: [Poly5Voice; POLY5_VOICES],
     voice_age_counter: u64,
     rng: DetRng,
+    rng_init: DetRng,
     lfo_phase: f32,
     pitch_bend_semi: f32,
     mod_wheel: f32,
@@ -1613,12 +1762,14 @@ impl SympPoly5Engine {
         let sr = sample_rate.max(8000.0);
         let mut rng = DetRng::new(0x5052_4F50_4845_5435);
         let voices = core::array::from_fn(|idx| Poly5Voice::new(sr, idx, &mut rng));
+        let rng_init = rng.clone();
         Self {
             sample_rate: sr,
             preset,
             voices,
             voice_age_counter: 0,
             rng,
+            rng_init,
             lfo_phase: 0.0,
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
@@ -1653,6 +1804,7 @@ impl SympPoly5Engine {
             v.reset();
         }
         self.voice_age_counter = 0;
+        self.rng = self.rng_init.clone();
         self.lfo_phase = 0.0;
         self.pitch_bend_semi = 0.0;
         self.mod_wheel = 0.0;
@@ -1789,7 +1941,8 @@ impl SympPoly5Engine {
                 if !v.active {
                     continue;
                 }
-                let env_scale = 1.0 + (v.cal_env_scale - 1.0) * self.preset.vintage_drift;
+                let tol = 0.20 + 0.80 * self.preset.vintage_drift;
+                let env_scale = 1.0 + (v.cal_env_scale - 1.0) * tol;
                 let f_adsr = [
                     self.preset.filter_adsr[0] * env_scale,
                     self.preset.filter_adsr[1] * env_scale,
@@ -1810,9 +1963,9 @@ impl SympPoly5Engine {
                     continue;
                 }
 
-                let drift = v.drift.next(sr, &mut self.rng) * self.preset.vintage_drift;
+                let drift = v.drift.next(sr, &mut self.rng) * tol;
                 let vintage_semi =
-                    (v.cal_detune_cents * self.preset.vintage_drift + drift * 7.5) * 0.01;
+                    (v.cal_detune_cents * tol + drift * 7.5) * 0.01;
                 let base_midi = v.note as f32
                     + self.pitch_bend_semi
                     + vintage_semi
@@ -1831,8 +1984,14 @@ impl SympPoly5Engine {
                 );
 
                 // 2. Per-voice audio-rate Poly-Mod targeting Osc A frequency & pulse width
-                let poly_freq_a_semi = f_env * self.preset.poly_mod_env_to_freq_a_semi
-                    + osc_b * self.preset.poly_mod_osc_b_to_freq_a_semi;
+                // Rev 4 (BrightModern) delivers tighter, punchier Poly-Mod articulation
+                let poly_mod_scale = match self.preset.revision {
+                    Poly5Revision::VintageWarm => 1.0,
+                    Poly5Revision::BrightModern => 1.18,
+                };
+                let poly_freq_a_semi = (f_env * self.preset.poly_mod_env_to_freq_a_semi
+                    + osc_b * self.preset.poly_mod_osc_b_to_freq_a_semi)
+                    * poly_mod_scale;
                 let poly_pw_a = (self.preset.osc_a_pw
                     + f_env * self.preset.poly_mod_env_to_pw_a
                     + osc_b * self.preset.poly_mod_osc_b_to_pw_a)
@@ -1873,34 +2032,34 @@ impl SympPoly5Engine {
                     + osc_b * self.preset.osc_b_level
                     + noise;
 
-                // 3. Filter Cutoff with Keyboard Tracking + Env + Audio-Rate Poly-Mod + Vintage
+                // 3. Filter Cutoff with Keyboard Tracking + Env + Audio-Rate Poly-Mod + CD4051 S&H
                 let kbd_ratio =
                     2.0_f32.powf(((v.note as f32 - 60.0) / 12.0) * self.preset.kbd_tracking);
                 let vintage_fc = 1.0
-                    + (v.cal_cutoff_ratio - 1.0) * self.preset.vintage_drift
+                    + (v.cal_cutoff_ratio - 1.0) * tol
                     + drift * 0.035;
                 let fc = ((base_cutoff * kbd_ratio
                     + f_env
-                        * (self.preset.filter_env_amount_hz + self.preset.poly_mod_env_to_cutoff_hz)
+                        * (self.preset.filter_env_amount_hz
+                            + self.preset.poly_mod_env_to_cutoff_hz * poly_mod_scale)
                         * (0.45 + 0.55 * v.velocity)
-                    + osc_b * self.preset.poly_mod_osc_b_to_cutoff_hz
+                    + osc_b * self.preset.poly_mod_osc_b_to_cutoff_hz * poly_mod_scale
                     + lfo * self.preset.lfo_to_cutoff_hz * mod_scale)
                     * vintage_fc)
                     .clamp(25.0, sr * 0.42);
 
-                // 4. Vintage Warm2040 (warm/liquid) vs Bright Modern3320 (punchy/focused) voicing
+                // 4. Rev 2 (SSM2040-class warm/liquid) vs Rev 4 (SSI2140-class headroom/tight bass)
+                let voice_res = (base_res * (1.0 + (v.cal_res_scale - 1.0) * tol)).clamp(0.5, 14.0);
                 let filtered = match self.preset.revision {
                     Poly5Revision::VintageWarm => {
-                        let pre = v.pre_sat.process(osc_mix * 0.92);
-                        let q_ssm = (base_res * 0.92).clamp(0.5, 13.0);
-                        let lp = v.svf.process(pre, fc * 0.94, q_ssm, SvfMode::Lp24, sr);
-                        v.post_sat.process(lp * 1.18) * 0.92
+                        let pre = v.pre_sat.process(osc_mix * 0.94);
+                        let lp = v.filter24.process(pre, fc, voice_res, Poly5Revision::VintageWarm, sr);
+                        v.post_sat.process(lp * 1.24) * 0.92
                     }
                     Poly5Revision::BrightModern => {
-                        let pre = v.pre_sat.process(osc_mix * 0.68) * 1.22;
-                        let q_cem = (base_res * 1.10).clamp(0.5, 14.0);
-                        let lp = v.svf.process(pre, fc * 1.04, q_cem, SvfMode::Lp24, sr);
-                        v.post_sat.process(lp * 1.02)
+                        let pre = v.pre_sat.process(osc_mix * 0.66) * 1.24;
+                        let lp = v.filter24.process(pre, fc, voice_res, Poly5Revision::BrightModern, sr);
+                        v.post_sat.process(lp * 1.04)
                     }
                 };
 
@@ -1964,6 +2123,174 @@ impl SympPoly5Engine {
             ev_idx += 1;
         }
     }
+}
+
+/// Safely parse a classic 5-voice analog `.syx` single-patch MIDI SysEx payload into a
+/// [`Poly5Preset`] with zero heap allocation and strict bounds checking.
+///
+/// Supported framing:
+/// `0xF0, <mfg_id: 0x01 | 0x7D>, <opcode: 0x01..=0x03>, <program: 0..=127>, <payload...>, 0xF7`
+///
+/// Supported payload encodings:
+/// - **Direct 7-bit parameter dump** (24..=64 bytes, each `0..=127`)
+/// - **Classic 4-bit nibble-packed dump** (64 bytes, each `0..=15`, unpacked to 32 bytes)
+///
+/// Never panics on malformed, truncated, or corrupted input.
+pub fn parse_poly5_syx(bytes: &[u8]) -> Result<Poly5Preset, &'static str> {
+    if bytes.len() < 29 {
+        return Err("syx buffer too short for Poly-5 single-patch payload");
+    }
+    if bytes.len() > 4096 {
+        return Err("syx buffer exceeds maximum supported patch size");
+    }
+    if bytes[0] != 0xF0 {
+        return Err("syx must begin with 0xF0 status byte");
+    }
+    if bytes[bytes.len() - 1] != 0xF7 {
+        return Err("syx must end with 0xF7 end-of-exclusive byte");
+    }
+
+    // All interior MIDI SysEx bytes must be 7-bit (< 0x80)
+    let body = &bytes[1..bytes.len() - 1];
+    if body.iter().any(|&b| b >= 0x80) {
+        return Err("syx payload contains non-7-bit MIDI data byte");
+    }
+
+    let mfg_id = body[0];
+    if mfg_id != 0x01 && mfg_id != 0x7D {
+        return Err("unsupported syx manufacturer id");
+    }
+    let opcode = body[1];
+    if !(1..=3).contains(&opcode) {
+        return Err("unsupported syx program dump opcode");
+    }
+    // body[2] is program number (0..=127), already verified < 0x80
+    let raw_payload = &body[3..];
+    if raw_payload.len() < 24 {
+        return Err("syx parameter payload too short (expected >= 24 bytes)");
+    }
+
+    // Unpack either 64-byte nibble-encoded payload or direct 7-bit parameter bytes onto stack
+    let mut params = [0u8; 32];
+    let mut max_val = 127.0_f32;
+    let param_count: usize;
+
+    if raw_payload.len() == 64 && raw_payload.iter().all(|&b| b < 0x10) {
+        for (i, dst) in params.iter_mut().enumerate() {
+            let lo = raw_payload[i * 2] & 0x0F;
+            let hi = raw_payload[i * 2 + 1] & 0x0F;
+            *dst = lo | (hi << 4);
+        }
+        max_val = 255.0;
+        param_count = 32;
+    } else if raw_payload.len() <= 64 {
+        param_count = raw_payload.len().min(32);
+        params[..param_count].copy_from_slice(&raw_payload[..param_count]);
+    } else {
+        return Err("unsupported syx parameter payload length");
+    }
+
+    let norm = |idx: usize, fallback: f32| -> f32 {
+        if idx < param_count {
+            (params[idx] as f32 / max_val).clamp(0.0, 1.0)
+        } else {
+            fallback
+        }
+    };
+    let exp_range = |u: f32, lo: f32, hi: f32| -> f32 { lo * (hi / lo).powf(u.clamp(0.0, 1.0)) };
+    let decode_wave = |u: f32| -> Poly5Wave {
+        if u < 0.34 {
+            Poly5Wave::Saw
+        } else if u < 0.67 {
+            Poly5Wave::Pulse
+        } else {
+            Poly5Wave::Triangle
+        }
+    };
+
+    let osc_a_wave = decode_wave(norm(0, 0.0));
+    let osc_a_pw = 0.08 + norm(1, 0.5) * 0.84;
+    let osc_a_level = norm(2, 0.78);
+    let osc_b_wave = decode_wave(norm(3, 0.0));
+    let osc_b_semi = ((norm(4, 0.5) * 48.0) - 24.0).round().clamp(-24.0, 24.0);
+    let osc_b_detune_cents = ((norm(5, 0.5) * 100.0) - 50.0).clamp(-50.0, 50.0);
+    let osc_b_pw = 0.08 + norm(6, 0.5) * 0.84;
+    let osc_b_level = norm(7, 0.72);
+    let noise_level = norm(8, 0.02) * 0.45;
+    let osc_a_sync = norm(9, 0.0) >= 0.5;
+
+    let cutoff_hz = exp_range(norm(10, 0.45), 40.0, 16_000.0);
+    let resonance = 0.5 + norm(11, 0.12) * 13.0;
+    let filter_env_amount_hz = norm(12, 0.42) * 9500.0;
+    let kbd_tracking = norm(13, 0.60);
+
+    let filter_adsr = [
+        exp_range(norm(14, 0.15), 0.002, 3.5),
+        exp_range(norm(15, 0.45), 0.005, 4.0),
+        norm(16, 0.45),
+        exp_range(norm(17, 0.40), 0.005, 4.5),
+    ];
+    let amp_adsr = [
+        exp_range(norm(18, 0.12), 0.002, 3.5),
+        exp_range(norm(19, 0.42), 0.005, 4.0),
+        norm(20, 0.75),
+        exp_range(norm(21, 0.42), 0.005, 4.5),
+    ];
+
+    let pm_env = (norm(22, 0.5) * 2.0 - 1.0).clamp(-1.0, 1.0);
+    let pm_oscb = (norm(23, 0.5) * 2.0 - 1.0).clamp(-1.0, 1.0);
+    let pm_dest_bits = if param_count > 29 { params[29] } else { 0x05 };
+    let dst_freq = (pm_dest_bits & 0x01) != 0;
+    let dst_pw = (pm_dest_bits & 0x02) != 0;
+    let dst_cut = (pm_dest_bits & 0x04) != 0;
+
+    let lfo_rate_hz = exp_range(norm(24, 0.35), 0.10, 20.0);
+    let lfo_to_pitch_semi = norm(25, 0.02) * 2.0;
+    let lfo_to_cutoff_hz = norm(26, 0.05) * 1800.0;
+    let vintage_drift = norm(27, 0.38);
+    let revision = if norm(28, 0.0) < 0.5 {
+        Poly5Revision::VintageWarm
+    } else {
+        Poly5Revision::BrightModern
+    };
+    let chorus_mix = norm(30, 0.25) * 0.85;
+    let plate_mix = norm(31, 0.30) * 0.85;
+
+    Ok(Poly5Preset {
+        revision,
+        osc_a_wave,
+        osc_a_level,
+        osc_a_pw,
+        osc_b_wave,
+        osc_b_level,
+        osc_b_semi,
+        osc_b_detune_cents,
+        osc_b_pw,
+        osc_a_sync,
+        noise_level,
+        cutoff_hz,
+        resonance,
+        filter_env_amount_hz,
+        kbd_tracking,
+        poly_mod_env_to_freq_a_semi: if dst_freq { pm_env * 12.0 } else { 0.0 },
+        poly_mod_env_to_pw_a: if dst_pw { pm_env * 0.35 } else { 0.0 },
+        poly_mod_env_to_cutoff_hz: if dst_cut { pm_env * 3200.0 } else { 0.0 },
+        poly_mod_osc_b_to_freq_a_semi: if dst_freq { pm_oscb * 6.0 } else { 0.0 },
+        poly_mod_osc_b_to_pw_a: if dst_pw { pm_oscb * 0.35 } else { 0.0 },
+        poly_mod_osc_b_to_cutoff_hz: if dst_cut { pm_oscb * 1600.0 } else { 0.0 },
+        filter_adsr,
+        amp_adsr,
+        lfo_rate_hz,
+        lfo_to_pitch_semi,
+        lfo_to_cutoff_hz,
+        vintage_drift,
+        chorus_mix,
+        delay_mix: 0.16,
+        plate_mix,
+        plate_size: 0.68,
+        plate_damp: 0.38,
+        master_gain: 0.84,
+    })
 }
 
 // ============================================================================
@@ -2494,8 +2821,6 @@ impl SympInstrument for SympPoly5Engine {
 
 #[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
-    use std::{vec::Vec, vec};
     use super::*;
 
     fn assert_clean_stereo(l: &[f32], r: &[f32], min_rms: f32) {
@@ -2670,5 +2995,238 @@ mod tests {
                 assert!((ar[i] - br[i]).abs() <= 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn reset_bit_determinism_all_engines() {
+        let sr = 48_000.0_f32;
+        let n = 1024usize;
+        let evs = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 48, velocity: 0.9 } },
+            SympEvent { sample_offset: 64, kind: SympEventKind::NoteOn { note: 55, velocity: 0.85 } },
+            SympEvent { sample_offset: 512, kind: SympEventKind::NoteOff { note: 48 } },
+        ];
+
+        // Poly60
+        {
+            let mut eng = SympPoly60Engine::new(sr, Poly60Preset::warm_brass_pad());
+            let (mut l1, mut r1) = (vec![0.0; n], vec![0.0; n]);
+            let (mut l2, mut r2) = (vec![0.0; n], vec![0.0; n]);
+            eng.process(&evs, &mut l1, &mut r1);
+            eng.reset();
+            eng.process(&evs, &mut l2, &mut r2);
+            assert_eq!(l1, l2, "Poly60 L not bit-deterministic across reset()");
+            assert_eq!(r1, r2, "Poly60 R not bit-deterministic across reset()");
+        }
+
+        // MonoD
+        {
+            let mut eng = SympMonoDEngine::new(sr, MonoDPreset::sub_bass_1971());
+            let (mut l1, mut r1) = (vec![0.0; n], vec![0.0; n]);
+            let (mut l2, mut r2) = (vec![0.0; n], vec![0.0; n]);
+            eng.process(&evs, &mut l1, &mut r1);
+            eng.reset();
+            eng.process(&evs, &mut l2, &mut r2);
+            assert_eq!(l1, l2, "MonoD L not bit-deterministic across reset()");
+            assert_eq!(r1, r2, "MonoD R not bit-deterministic across reset()");
+        }
+
+        // Poly5
+        {
+            let mut eng = SympPoly5Engine::new(sr, Poly5Preset::blade_swell());
+            let (mut l1, mut r1) = (vec![0.0; n], vec![0.0; n]);
+            let (mut l2, mut r2) = (vec![0.0; n], vec![0.0; n]);
+            eng.process(&evs, &mut l1, &mut r1);
+            eng.reset();
+            eng.process(&evs, &mut l2, &mut r2);
+            assert_eq!(l1, l2, "Poly5 L not bit-deterministic across reset()");
+            assert_eq!(r1, r2, "Poly5 R not bit-deterministic across reset()");
+        }
+    }
+
+    #[test]
+    fn transistor_ladder_bass_compensation_and_sr_invariance() {
+        // Measure 80 Hz fundamental passband level at cutoff = 800 Hz across resonance = 0.0 vs 0.85
+        let measure_rms = |sr: f32, reso: f32| -> f32 {
+            let mut ladder = TransistorLadder::new();
+            let total = (sr * 0.25) as usize;
+            let skip = total / 2;
+            let mut sum_sq = 0.0_f64;
+            for i in 0..total {
+                let x = 0.25 * (TAU * 80.0 * (i as f32) / sr).sin();
+                let y = ladder.process(x, 800.0, reso, sr);
+                assert!(y.is_finite());
+                if i >= skip {
+                    sum_sq += (y as f64) * (y as f64);
+                }
+            }
+            (sum_sq / (total - skip) as f64).sqrt() as f32
+        };
+
+        let rms_low_q_48 = measure_rms(48_000.0, 0.0);
+        let rms_hi_q_48 = measure_rms(48_000.0, 0.85);
+        let rms_hi_q_96 = measure_rms(96_000.0, 0.85);
+
+        // Bass compensation must keep 80 Hz fundamental within ~2.5 dB (> 0.75x) even at Q=0.85
+        let bass_ratio = rms_hi_q_48 / rms_low_q_48;
+        assert!(
+            bass_ratio > 0.75,
+            "Bass collapsed under high resonance: ratio={bass_ratio} (low_q={rms_low_q_48}, hi_q={rms_hi_q_48})"
+        );
+
+        // 48k vs 96k invariance within 3%
+        let sr_ratio = (rms_hi_q_48 / rms_hi_q_96).max(rms_hi_q_96 / rms_hi_q_48);
+        assert!(
+            sr_ratio < 1.03,
+            "Ladder 48k/96k RMS diverged: rms48={rms_hi_q_48}, rms96={rms_hi_q_96}"
+        );
+    }
+
+    #[test]
+    fn poly5_rev2_vs_rev4_filter_resonance_and_headroom() {
+        let measure_80hz_rms = |rev: Poly5Revision, q: f32, sr: f32| -> f32 {
+            let mut f = Poly5Filter24::new();
+            let total = (sr * 0.25) as usize;
+            let skip = total / 2;
+            let mut sum_sq = 0.0_f64;
+            for i in 0..total {
+                let x = 0.30 * (TAU * 80.0 * (i as f32) / sr).sin();
+                let y = f.process(x, 1000.0, q, rev, sr);
+                assert!(y.is_finite());
+                if i >= skip {
+                    sum_sq += (y as f64) * (y as f64);
+                }
+            }
+            (sum_sq / (total - skip) as f64).sqrt() as f32
+        };
+
+        let rev2_low_q = measure_80hz_rms(Poly5Revision::VintageWarm, 0.5, 48_000.0);
+        let rev2_hi_q = measure_80hz_rms(Poly5Revision::VintageWarm, 8.5, 48_000.0);
+        let rev4_low_q = measure_80hz_rms(Poly5Revision::BrightModern, 0.5, 48_000.0);
+        let rev4_hi_q = measure_80hz_rms(Poly5Revision::BrightModern, 8.5, 48_000.0);
+        let rev4_hi_q_96 = measure_80hz_rms(Poly5Revision::BrightModern, 8.5, 96_000.0);
+
+        let rev2_bass_retention = rev2_hi_q / rev2_low_q;
+        let rev4_bass_retention = rev4_hi_q / rev4_low_q;
+
+        // Rev 2 (SSM2040-class) exhibits authentic natural low-end bass drop under high resonance
+        assert!(
+            rev2_bass_retention < 0.45,
+            "Rev 2 should drop low-end under high resonance: ratio={rev2_bass_retention:.3}"
+        );
+        // Rev 4 (SSI2140-class) retains significantly tighter bass under identical high resonance
+        assert!(
+            rev4_bass_retention > 0.72 && rev4_bass_retention > rev2_bass_retention * 1.8,
+            "Rev 4 should retain tighter bass than Rev 2: rev2={rev2_bass_retention:.3}, rev4={rev4_bass_retention:.3}"
+        );
+
+        // Verify 48k vs 96k sample-rate invariance on Poly5Filter24
+        let sr_ratio = (rev4_hi_q / rev4_hi_q_96).max(rev4_hi_q_96 / rev4_hi_q);
+        assert!(
+            sr_ratio < 1.03,
+            "Poly5Filter24 48k/96k diverged: rms48={rev4_hi_q:.4}, rms96={rev4_hi_q_96:.4}"
+        );
+
+        // Verify full engine produces distinct Rev 2 vs Rev 4 output on the same patch
+        let evs = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 48, velocity: 0.9 } },
+            SympEvent { sample_offset: 32, kind: SympEventKind::NoteOn { note: 55, velocity: 0.85 } },
+            SympEvent { sample_offset: 64, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+        ];
+        let mut p_rev2 = Poly5Preset::poly_brass();
+        p_rev2.revision = Poly5Revision::VintageWarm;
+        p_rev2.resonance = 7.5;
+        let mut p_rev4 = p_rev2;
+        p_rev4.revision = Poly5Revision::BrightModern;
+
+        let mut e2 = SympPoly5Engine::new(48_000.0, p_rev2);
+        let mut e4 = SympPoly5Engine::new(48_000.0, p_rev4);
+        let (mut l2, mut r2) = (vec![0.0_f32; 4096], vec![0.0_f32; 4096]);
+        let (mut l4, mut r4) = (vec![0.0_f32; 4096], vec![0.0_f32; 4096]);
+        e2.process(&evs, &mut l2, &mut r2);
+        e4.process(&evs, &mut l4, &mut r4);
+        assert_clean_stereo(&l2, &r2, 0.01);
+        assert_clean_stereo(&l4, &r4, 0.01);
+
+        let diff: f32 = l2.iter().zip(l4.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>() / l2.len() as f32;
+        assert!(diff > 0.015, "Rev 2 vs Rev 4 engine output too similar: diff={diff:.5}");
+    }
+
+    #[test]
+    fn poly5_syx_parser_valid_and_malformed() {
+        // 1. Valid direct 7-bit 32-byte single-patch dump
+        let mut syx = vec![0xF0, 0x01, 0x02, 0x05];
+        let payload: [u8; 32] = [
+            10,  // Osc A: Saw
+            64,  // Osc A PW
+            105, // Osc A level
+            55,  // Osc B: Pulse
+            64,  // Osc B semi (0)
+            74,  // Osc B detune
+            50,  // Osc B PW
+            95,  // Osc B level
+            8,   // Noise
+            100, // Hard sync ON
+            62,  // Cutoff
+            38,  // Resonance
+            78,  // Filter env amt
+            80,  // Kbd track
+            18, 55, 60, 50, // Filter ADSR
+            12, 48, 96, 52, // Amp ADSR
+            84, 72, // Poly-Mod Env & Osc B
+            40, 12, 20, 48, // LFO & vintage drift
+            96, // BrightModern (Rev 4)
+            0x05, // Poly-Mod dest: Freq A + Cutoff
+            36, 44, // Chorus & Plate
+        ];
+        syx.extend_from_slice(&payload);
+        syx.push(0xF7);
+
+        let preset = parse_poly5_syx(&syx).expect("valid 7-bit syx should parse");
+        assert_eq!(preset.revision, Poly5Revision::BrightModern);
+        assert_eq!(preset.osc_a_wave, Poly5Wave::Saw);
+        assert_eq!(preset.osc_b_wave, Poly5Wave::Pulse);
+        assert!(preset.osc_a_sync);
+        assert!(preset.cutoff_hz.is_finite() && preset.cutoff_hz >= 40.0 && preset.cutoff_hz <= 16_000.0);
+
+        // Render audio from parsed preset to verify clean output
+        let mut eng = SympPoly5Engine::new(48_000.0, preset);
+        let evs = [SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.9 } }];
+        let (mut l, mut r) = (vec![0.0_f32; 2048], vec![0.0_f32; 2048]);
+        eng.process(&evs, &mut l, &mut r);
+        assert_clean_stereo(&l, &r, 0.01);
+
+        // 2. Valid 64-byte nibble-packed dump
+        let mut nib_syx = vec![0xF0, 0x01, 0x02, 0x00];
+        for &b in &payload {
+            let scaled = b.saturating_mul(2);
+            nib_syx.push(scaled & 0x0F);
+            nib_syx.push((scaled >> 4) & 0x0F);
+        }
+        nib_syx.push(0xF7);
+        let nib_preset = parse_poly5_syx(&nib_syx).expect("valid nibble-packed syx should parse");
+        assert_eq!(nib_preset.revision, Poly5Revision::BrightModern);
+        assert!(nib_preset.cutoff_hz.is_finite());
+
+        // 3. Malformed inputs must return Err without panicking
+        assert!(parse_poly5_syx(&[]).is_err());
+        assert!(parse_poly5_syx(&[0xF0, 0x01, 0x02, 0x00, 0xF7]).is_err());
+        let mut bad_start = syx.clone();
+        bad_start[0] = 0xF1;
+        assert!(parse_poly5_syx(&bad_start).is_err());
+        let mut bad_end = syx.clone();
+        *bad_end.last_mut().unwrap() = 0x00;
+        assert!(parse_poly5_syx(&bad_end).is_err());
+        let mut bad_7bit = syx.clone();
+        bad_7bit[10] = 0x80;
+        assert!(parse_poly5_syx(&bad_7bit).is_err());
+        let mut bad_mfg = syx.clone();
+        bad_mfg[1] = 0x42;
+        assert!(parse_poly5_syx(&bad_mfg).is_err());
+        let mut bad_op = syx.clone();
+        bad_op[2] = 0x7F;
+        assert!(parse_poly5_syx(&bad_op).is_err());
+        let oversized = vec![0x00; 5000];
+        assert!(parse_poly5_syx(&oversized).is_err());
     }
 }

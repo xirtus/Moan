@@ -23,6 +23,7 @@
 //!      resonators (`AluminumSlap` metallic overtones, `UprightDouble` carved spruce double-bass
 //!      body modes, electric models with tube tube warmth via `Adaa1Tanh`), and studio room reverb.
 
+#[allow(unused_imports)]
 use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
@@ -47,6 +48,15 @@ use crate::waveguide::{Allpass1, FracDelayLine, LossFilter};
 #[inline]
 fn sr_decay(tau_s: f32, fs: f32) -> f32 {
     (-1.0 / (tau_s.max(1e-5) * fs.max(8000.0))).exp()
+}
+
+/// Maps a 48 kHz `LossFilter` brightness parameter into an equivalent sample-rate-invariant
+/// brightness at `fs` so bass string damping timbre matches across 48 kHz and 96 kHz.
+#[inline]
+fn sr_brightness(bright_48k: f32, fs: f32) -> f32 {
+    let a_48k = (1.0 - bright_48k.clamp(0.08, 0.98)).clamp(0.02, 0.92);
+    let a_sr = a_48k.powf(48_000.0 / fs.max(8000.0)).clamp(0.02, 0.92);
+    (1.0 - a_sr).clamp(0.08, 0.98)
 }
 
 /// Equal-power stereo pan gains for `pan` in `[-1.0, 1.0]`.
@@ -253,6 +263,7 @@ pub struct SympStringsEngine {
     vib_delay_env: f32,
     pizz_age_s: f32,
     pizz_transient_env: f32,
+    pizz_knock_env: f32,
     // Smoothers
     expr_smooth: Smoother,
     pressure_smooth: Smoother,
@@ -306,6 +317,7 @@ impl SympStringsEngine {
             vib_delay_env: 0.0,
             pizz_age_s: 0.0,
             pizz_transient_env: 0.0,
+            pizz_knock_env: 0.0,
             expr_smooth: Smoother::new(0.84, 4.5, fs),
             pressure_smooth: Smoother::new(preset.bow_pressure, 5.0, fs),
             bow_pos_smooth: Smoother::new(preset.bow_position, 12.0, fs),
@@ -371,6 +383,7 @@ impl SympStringsEngine {
         self.vib_delay_env = 0.0;
         self.pizz_age_s = 0.0;
         self.pizz_transient_env = 0.0;
+        self.pizz_knock_env = 0.0;
         self.expr_smooth.reset(0.84);
         self.pressure_smooth.reset(self.preset.bow_pressure);
         self.bow_pos_smooth.reset(self.preset.bow_position);
@@ -420,9 +433,10 @@ impl SympStringsEngine {
                     // Fresh bow attack accent
                     self.bow_accel_env = (self.bow_accel_env + 0.55 * self.velocity).min(1.5);
                 }
-                // Trigger pizzicato pluck timer & finger-pad transient
+                // Trigger pizzicato pluck timer, finger-pad transient & woody body-knock thump
                 self.pizz_age_s = 0.0;
                 self.pizz_transient_env = self.velocity;
+                self.pizz_knock_env = self.velocity;
                 if self.preset.play_mode == StringPlayMode::Pizzicato {
                     self.bow_env = self.velocity;
                 }
@@ -497,6 +511,7 @@ impl SympStringsEngine {
         let accel_rel_a = sr_decay(0.045, fs);
         let vib_ramp_a = sr_decay(0.14, fs);
         let pizz_pad_a = sr_decay(0.0055, fs);
+        let pizz_knock_a = sr_decay(0.032, fs);
         let drift_a = sr_decay(0.35, fs);
 
         let (pan_l, pan_r) = match self.preset.model {
@@ -533,6 +548,7 @@ impl SympStringsEngine {
                         let decay = sr_decay(pizz_tau, fs);
                         self.bow_env *= decay;
                         self.pizz_transient_env *= pizz_pad_a;
+                        self.pizz_knock_env *= pizz_knock_a;
                         if self.bow_env < 1e-5 {
                             self.bow_env = 0.0;
                             self.active = false;
@@ -671,9 +687,16 @@ impl SympStringsEngine {
                         }
                         StringPlayMode::Pizzicato => {
                             let comb = 0.22 + 0.78 * (kf * PI * beta).sin().abs();
-                            // Higher harmonics decay progressively faster on a plucked string
-                            let damp_rate = 0.55 + 0.42 * kf * kf.sqrt();
-                            let partial_decay = (-self.pizz_age_s * damp_rate).exp();
+                            // Two-stage pizzicato decay: fast initial shimmer on upper harmonics
+                            // plus slower singing low-harmonic sustain tail (second polarization).
+                            let damp_fast = 0.75 + 0.46 * kf * kf.sqrt();
+                            let damp_tail = 0.28 + 0.22 * kf;
+                            let partial_decay = if k <= 6 {
+                                0.62 * (-self.pizz_age_s * damp_fast).exp()
+                                    + 0.38 * (-self.pizz_age_s * damp_tail).exp()
+                            } else {
+                                (-self.pizz_age_s * damp_fast).exp()
+                            };
                             let rolloff = 1.0 / kf.powf(1.05 + 0.45 * bow_pos);
                             comb * rolloff * partial_decay * 1.45
                         }
@@ -720,7 +743,7 @@ impl SympStringsEngine {
                         * harm_air;
                     (n1 * 0.75 + n2 * 0.45) * rosin_drive * 0.55
                 } else {
-                    // Pizzicato finger-pad thump transient routed through body resonances
+                    // Pizzicato finger-pad click + woody spruce body-knock thump (25-50 ms)
                     let pad_fc = match self.preset.model {
                         StringModel::SoloViolin => 950.0,
                         StringModel::SoloCello => 520.0,
@@ -732,13 +755,14 @@ impl SympStringsEngine {
                         SvfMode::Lp12,
                         fs,
                     );
+                    let knock_exc = pad + white * self.pizz_knock_env * 0.42;
                     let (b_a, b_b) = match self.preset.model {
                         StringModel::SoloViolin => (277.0, 536.0),
                         StringModel::SoloCello => (100.0, 175.0),
                     };
-                    let ra = self.body_transient_svf_a.process(pad, b_a, 3.5, SvfMode::Bp12, fs);
-                    let rb = self.body_transient_svf_b.process(pad, b_b, 3.2, SvfMode::Bp12, fs);
-                    (pad * 0.40 + (ra + rb) * 0.65) * 0.55
+                    let ra = self.body_transient_svf_a.process(knock_exc, b_a, 3.2, SvfMode::Bp12, fs);
+                    let rb = self.body_transient_svf_b.process(knock_exc, b_b, 2.8, SvfMode::Bp12, fs);
+                    (pad * 0.36 + (ra + rb) * 0.68) * 0.55
                 };
 
                 voice_sig += rosin_sig;
@@ -994,12 +1018,17 @@ struct SympBassVoice {
     loss: LossFilter,
     disp: Allpass1,
     dc: SrDcBlocker,
-    // Excitation, fret-buzz, & fretless mwah shapers
+    // Excitation, fret-buzz, woody body-knock, & fretless mwah shapers
     pluck_svf: CytomicSvf,
     buzz_svf: CytomicSvf,
     mwah_svf: CytomicSvf,
+    knock_svf: CytomicSvf,
     pluck_remaining: usize,
     pluck_total: usize,
+    comb_tail: usize,
+    shimmer_env: f32,
+    knock_env: f32,
+    attack_click_env: f32,
     buzz_env: f32,
     energy_env: f32,
 }
@@ -1024,8 +1053,13 @@ impl SympBassVoice {
             pluck_svf: CytomicSvf::new(),
             buzz_svf: CytomicSvf::new(),
             mwah_svf: CytomicSvf::new(),
+            knock_svf: CytomicSvf::new(),
             pluck_remaining: 0,
             pluck_total: 1,
+            comb_tail: 0,
+            shimmer_env: 0.0,
+            knock_env: 0.0,
+            attack_click_env: 0.0,
             buzz_env: 0.0,
             energy_env: 0.0,
         }
@@ -1048,7 +1082,12 @@ impl SympBassVoice {
         self.pluck_svf.clear();
         self.buzz_svf.clear();
         self.mwah_svf.clear();
+        self.knock_svf.clear();
         self.pluck_remaining = 0;
+        self.comb_tail = 0;
+        self.shimmer_env = 0.0;
+        self.knock_env = 0.0;
+        self.attack_click_env = 0.0;
         self.buzz_env = 0.0;
         self.energy_env = 0.0;
     }
@@ -1063,6 +1102,13 @@ impl SympBassVoice {
         prev_freq_hz: Option<f32>,
     ) {
         let vel = velocity.clamp(0.05, 1.0);
+        let reuse_same = self.active && self.note == note;
+        if !reuse_same {
+            self.str_line.clear();
+            self.loss.clear();
+            self.disp.clear();
+            self.dc.clear();
+        }
         self.active = true;
         self.held = true;
         self.note = note;
@@ -1079,6 +1125,11 @@ impl SympBassVoice {
         let burst = ((sample_rate / f0) as usize).clamp(32, 1280);
         self.pluck_remaining = burst;
         self.pluck_total = burst;
+        // Let the pluck-position comb delay line drain cleanly after burst ends
+        self.comb_tail = ((sample_rate / f0) * 0.30) as usize;
+        self.shimmer_env = vel;
+        self.knock_env = vel;
+        self.attack_click_env = vel;
         self.buzz_env = vel;
         self.energy_env = vel;
         self.mwah_bloom_env = 0.0;
@@ -1087,6 +1138,7 @@ impl SympBassVoice {
         self.pluck_svf.clear();
         self.buzz_svf.clear();
         self.mwah_svf.clear();
+        self.knock_svf.clear();
     }
 }
 
@@ -1384,6 +1436,9 @@ impl SympBassEngine {
 
         let env_decay = sr_decay(0.055, fs);
         let buzz_decay = sr_decay(0.048, fs);
+        let shimmer_decay = sr_decay(0.090, fs);
+        let knock_decay = sr_decay(0.034, fs);
+        let click_decay = sr_decay(0.0022, fs);
         let mwah_glide_a = sr_decay(0.036, fs);
         let mwah_bloom_atk = sr_decay(0.042, fs);
         let mwah_bloom_rel = sr_decay(0.42, fs);
@@ -1441,10 +1496,20 @@ impl SympBassEngine {
                     SympBassModel::AluminumSlap => (0.91, 5.4, 0.22),
                 };
 
-                // String Age (0 = bright new roundwound, 1 = warm flatwound) & continuous Palm Mute %
+                // String Age (0 = bright new roundwound, 1 = warm flatwound), continuous Palm Mute %,
+                // and two-stage plucked string decay (initial transient shimmer + singing sustain tail)
+                v.shimmer_env *= shimmer_decay;
+                v.knock_env *= knock_decay;
+                v.attack_click_env *= click_decay;
                 let age_bright = (model_bright - 0.30 * str_age).clamp(0.24, 0.94);
-                let muted_bright = (age_bright * (1.0 - 0.58 * palm_mute)).clamp(0.18, 0.94);
-                let eff_bright = if damped { (muted_bright * 0.42).max(0.14) } else { muted_bright };
+                let shimmer_boost = match self.preset.play_style {
+                    BassPlayStyle::Slap => 0.12 * v.shimmer_env,
+                    BassPlayStyle::Pick => 0.10 * v.shimmer_env,
+                    BassPlayStyle::Finger => 0.06 * v.shimmer_env,
+                };
+                let muted_bright = ((age_bright + shimmer_boost) * (1.0 - 0.58 * palm_mute)).clamp(0.18, 0.96);
+                let bright_48k = if damped { (muted_bright * 0.42).max(0.14) } else { muted_bright };
+                let eff_bright = sr_brightness(bright_48k, fs);
 
                 let muted_tau = model_tau * (1.0 - 0.94 * palm_mute).max(0.055);
                 let eff_tau = if damped { 0.075 } else { muted_tau };
@@ -1457,39 +1522,55 @@ impl SympBassEngine {
                 .clamp(4.0, (BASS_WG_CAP - 8) as f32);
 
                 let raw = v.str_line.read(total_delay);
+                let noise = self.rng.next_bipolar();
 
-                // Play-style excitation burst passed through continuous pluck-position spatial comb
+                // Play-style excitation burst passed through exact continuous pluck-position spatial comb:
+                // `raw_exc - z^(-beta*L) * raw_exc` has exact magnitude `2 * |sin(pi * k * beta)|`.
+                let comb_delay = ((pluck_in / 34.0) * total_delay).clamp(1.5, 1900.0);
                 let exc = if v.pluck_remaining > 0 {
                     let frac = v.pluck_remaining as f32 / v.pluck_total.max(1) as f32;
                     let win = (PI * frac).sin();
                     v.pluck_remaining -= 1;
-                    let noise = self.rng.next_bipolar();
 
-                    let (fc, q, amp) = match self.preset.play_style {
+                    let (fc, q, amp, click_gain) = match self.preset.play_style {
                         BassPlayStyle::Finger => (
-                            (1300.0 + 1300.0 * v.velocity) * (1.0 - 0.38 * str_age),
+                            (1300.0 + 1350.0 * v.velocity) * (1.0 - 0.38 * str_age),
                             0.85,
-                            0.95,
+                            0.96,
+                            0.0,
                         ),
                         BassPlayStyle::Pick => (
-                            (3400.0 + 2600.0 * v.velocity) * (1.0 - 0.32 * str_age),
-                            1.15,
-                            1.08,
+                            (3600.0 + 2800.0 * v.velocity) * (1.0 - 0.30 * str_age),
+                            1.18,
+                            1.10,
+                            0.28,
                         ),
                         BassPlayStyle::Slap => (
-                            (4600.0 + 3400.0 * v.velocity) * (1.0 - 0.25 * str_age),
-                            1.35,
-                            1.25,
+                            (4800.0 + 3400.0 * v.velocity) * (1.0 - 0.22 * str_age),
+                            1.38,
+                            1.26,
+                            0.42,
                         ),
                     };
 
-                    let raw_exc = v.pluck_svf.process(noise * win * v.velocity * amp, fc, q, SvfMode::Lp12, fs);
-                    // Continuous pluck-position spatial comb (`3.5"..9.0"` on 34" scale)
-                    let comb_delay = ((pluck_in / 34.0) * total_delay).clamp(1.5, 1900.0);
+                    let click = noise * v.attack_click_env * click_gain;
+                    let raw_exc = v.pluck_svf.process(
+                        noise * win * v.velocity * amp + click,
+                        fc.clamp(350.0, fs * 0.42),
+                        q,
+                        SvfMode::Lp12,
+                        fs,
+                    );
                     let comb_delayed = v.pluck_comb.read(comb_delay);
                     v.pluck_comb.push(raw_exc);
                     // Blend comb with gentle fundamental support so low notes remain authoritative
                     0.78 * (raw_exc - comb_delayed) + 0.22 * raw_exc
+                } else if v.comb_tail > 0 {
+                    // Drain the pluck-position comb delay line cleanly so spatial notches stay crisp
+                    v.comb_tail -= 1;
+                    let comb_delayed = v.pluck_comb.read(comb_delay);
+                    v.pluck_comb.push(0.0);
+                    -0.78 * comb_delayed
                 } else {
                     v.pluck_comb.push(0.0);
                     0.0
@@ -1537,17 +1618,17 @@ impl SympBassEngine {
 
                 v.str_line.push((fb + exc).clamp(-2.0, 2.0));
 
-                // Spatial pickup taps along the string waveguide
-                let neck_d = (total_delay * 0.24).clamp(1.5, total_delay - 1.5);
-                let bridge_d = (total_delay * 0.11).clamp(1.5, total_delay - 1.5);
-                let piezo_d = (total_delay * 0.045).clamp(1.5, total_delay - 1.5);
+                // Exact magnetic pickup spatial combs: `raw - z^(-x_p * L)` gives `2*|sin(pi*k*x_p)|`
+                // with no 2x comb-delay bug; bridge saddle piezo senses direct bridge force `raw`.
+                let neck_d = (total_delay * 0.22).clamp(1.5, total_delay - 1.5);
+                let bridge_d = (total_delay * 0.095).clamp(1.5, total_delay - 1.5);
 
-                let mut tap_neck = v.str_line.read(neck_d);
-                let mut tap_bridge = v.str_line.read(bridge_d);
-                let mut tap_piezo = v.str_line.read(piezo_d);
+                let mut tap_neck = 0.58 * (raw - v.str_line.read(neck_d)) + 0.24 * raw;
+                let mut tap_bridge = 0.64 * (raw - v.str_line.read(bridge_d)) + 0.16 * raw;
+                let mut tap_piezo = raw;
 
                 if is_fretless {
-                    // Apply singing ebony-fingerboard "mwah" formant bloom to fretless models
+                    // Apply singing ebony-fingerboard "mwah" formant bloom + woody body-knock thump
                     let mwah_fc = match self.preset.model {
                         SympBassModel::FretlessStudio => 720.0 + 420.0 * v.mwah_bloom_env,
                         SympBassModel::UprightDouble => 310.0 + 180.0 * v.mwah_bloom_env,
@@ -1563,6 +1644,24 @@ impl SympBassEngine {
                     tap_neck += mwah_res * mwah_gain;
                     tap_bridge += mwah_res * mwah_gain;
                     tap_piezo += mwah_res * mwah_gain * 0.7;
+
+                    // Woody carved-spruce body-knock thump in first 25-50 ms on UprightDouble
+                    if v.knock_env > 1e-4 {
+                        let (k_fc, k_gain) = match self.preset.model {
+                            SympBassModel::UprightDouble => (118.0 + 0.35 * f0, 0.36),
+                            SympBassModel::FretlessStudio => (165.0 + 0.30 * f0, 0.10),
+                            _ => (140.0, 0.0),
+                        };
+                        let knock = v.knock_svf.process(
+                            noise * v.knock_env,
+                            k_fc.clamp(90.0, 320.0),
+                            2.2,
+                            SvfMode::Bp12,
+                            fs,
+                        ) * k_gain;
+                        tap_piezo += knock;
+                        tap_neck += knock * 0.35;
+                    }
                 }
 
                 neck_bus += tap_neck;
@@ -1967,8 +2066,6 @@ impl SympInstrument for SympBassEngine {
 
 #[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
-    use std::{vec::Vec};
     use super::*;
 
     fn render_strings(

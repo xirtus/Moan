@@ -15,6 +15,7 @@ pub mod band;
 pub mod body_ir;
 pub mod bow;
 pub mod bowed_v3;
+pub mod bowed_v6;
 pub mod brass;
 pub mod chip_fm4;
 pub mod chipbox;
@@ -23,6 +24,7 @@ pub mod coupled_bodies;
 pub mod ddsp_neural;
 pub mod fami8;
 pub mod fdtd_plate;
+pub mod fm6_pro;
 pub mod fm_drums;
 pub mod freyja;
 pub mod freyja_presets;
@@ -34,19 +36,25 @@ pub mod fx_presets_imported;
 pub mod fx_rack;
 pub mod fx_reverb;
 pub mod fx_spatial;
+pub mod fx_studio_analog;
 pub mod granular_world;
 pub mod keys_strings;
+pub mod md_fm;
 pub mod modal;
 pub mod modal_physics;
 pub mod obx;
+pub mod opl3;
 pub mod piano_pluck_v3;
 pub mod presets_imported;
 pub mod primitives;
 pub mod rng;
 pub mod sax;
+pub mod semimod;
+pub mod semimod_presets;
 pub mod simd_core;
 pub mod smoother;
 pub mod sms;
+pub mod sms_v5;
 pub mod space;
 pub mod strings_bass;
 pub mod swtd_drums_fx;
@@ -77,6 +85,10 @@ pub use band::{
     BandMidiEvent, BandMidiKind, BandParams, BandStems, BandStyle, LeadMode, PhraseMode,
     SympBandEngine, SympBandPreset, MIDI_CH_BASS, MIDI_CH_CHORDS, MIDI_CH_DRUMS, MIDI_CH_LEAD,
 };
+pub use bowed_v6::{
+    BowedV6Kind, SympBowedV6Engine, BOWED_V6_PARAM_COUNT, BOWED_V6_PARAM_SPECS,
+    BOWED_V6_PRESET_COUNT,
+};
 pub use brass::{BrassEngine, BrassProfile, BrassVoice};
 pub use chip_fm4::{
     parse_tfi_patch_bytes, Fm4ConsoleFilter, Fm4DacMode, Fm4LayerPreset, Fm4OpPreset, Fm4Preset,
@@ -99,6 +111,7 @@ pub use fami8::{
     Fami8SfxMacro, SympFami8Engine, FAMI8_CPU_CLOCK_HZ, FAMI8_PARAM_COUNT, FAMI8_PARAM_SPECS,
     FAMI8_PRESETS, FAMI8_PRESET_COUNT,
 };
+pub use fm6_pro::*;
 pub use fm_drums::{
     DrumKitPreset, Fm6Algorithm, Fm6OpParams, Fm6Preset, SympDrumsEngine, SympFm6Engine,
 };
@@ -138,10 +151,12 @@ pub use fx_spatial::{
     SwarmMode, SwarmParam, SwarmPreset, SympSwarm, MAX_SWARM_VOICES, SWARM_PARAMS,
     SWARM_PARAM_COUNT, SWARM_PRESETS, SWARM_PRESET_COUNT,
 };
+pub use fx_studio_analog::*;
 pub use obx::{
     ObxLfoTarget, ObxPreset, ObxWave, SympObxEngine, OBX_FACTORY_PRESETS, OBX_MAX_VOICES,
     OBX_PARAM_COUNT, OBX_PARAM_SPECS, OBX_PRESET_COUNT,
 };
+pub use opl3::*;
 pub use granular_world::{
     CloudPreset, CloudSource, SympCloudEngine, SympWorldEngine, WorldInstrument, WorldPreset,
     MAX_GRAINS,
@@ -151,17 +166,28 @@ pub use keys_strings::{
     PickupPosition, SympElecBassEngine, SympGrandEngine, SympGuitarEngine, SympTineEngine,
     TinePreset,
 };
+pub use md_fm::{
+    apply_dac_revision, eval_log_fm_op, BoardFilter, ClockRegion, ConsoleFmOp, ConsoleFmPreset,
+    DacRevision, PsgNoiseMode, PsgNoiseRate, SnPsg, SympConsoleFmEngine, CONSOLE_FM_MAX_VOICES,
+    CONSOLE_FM_NTSC_RATE_HZ, CONSOLE_FM_PAL_RATE_HZ, CONSOLE_FM_PARAM_COUNT,
+    CONSOLE_FM_PARAM_SPECS, CONSOLE_FM_PRESETS, CONSOLE_FM_PRESET_COUNT, EXP_POW_TABLE,
+    LOG_SIN_TABLE,
+};
 pub use modal_physics::{
     CollideParams, CollidePreset, CollideScale, CouplingMode, ModalBodyModel, ResonatorParams,
     ResonatorPreset, SympCollideEngine, SympResonatorEngine,
 };
 pub use primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
 pub use sax::{SaxEngine, SaxProfile, SaxVoice};
+pub use semimod::*;
 pub use simd_core::{
     AdaptiveOversampler2x, F32x4, F32x8, SimdCytomicSvf4, SimdCytomicSvf8, SimdModalBank64,
     SimdPolyBlep4, VoiceSleepGate,
 };
 pub use sms::{SmsEngine, SmsModelData, SmsVoice, TENOR_SAX_MODEL};
+pub use sms_v5::{
+    SmsV5Instrument, SympSmsV5Engine, SMS_V5_PARAM_COUNT, SMS_V5_PARAM_SPECS, SMS_V5_PRESET_COUNT,
+};
 pub use strings_bass::{
     BassPlayStyle, BassPreset, StringModel, StringPlayMode, StringsPreset, SympBassEngine,
     SympBassModel, SympStringsEngine,

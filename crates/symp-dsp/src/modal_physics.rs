@@ -22,7 +22,8 @@
 //! - Sample-rate-invariant resonators, exciters, physics sub-stepping, and reverb across 44.1 / 48 / 96 kHz.
 //! - Bit-deterministic (`DetRng`), finite, bounded stereo output (`peak <= 1.0`).
 
-use alloc::{boxed::Box};
+#[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
@@ -511,19 +512,22 @@ impl DualExciter {
     }
 
     fn trigger(&mut self, velocity: f32, hardness: f32, sr: f32) {
+        let vel = velocity.clamp(0.05, 1.0);
         let hard = hardness.clamp(0.0, 1.0);
-        // Harder mallet = shorter, brighter, snappier contact duration (1.5 ms .. 14 ms)
-        let contact_s = 0.014 * (0.0015 / 0.014_f32).powf(hard);
+        // Hertzian contact law: harder mallet & higher velocity shorten contact time (1.0 ms .. 9.0 ms)
+        let vel_contact = vel.powf(-0.2).clamp(0.75, 1.5);
+        let contact_s = (0.009 * (0.0010 / 0.009_f32).powf(hard) * vel_contact).clamp(0.0008, 0.014);
         self.mallet_decay_mul = (-1.0 / (contact_s * sr)).exp();
-        self.mallet_env = velocity.clamp(0.05, 1.0);
+        self.mallet_env = vel;
 
-        let click_s = 0.0018 * (0.0004 / 0.0018_f32).powf(hard);
+        // Crisp 0.5..1.6 ms stick/mallet click transient
+        let click_s = 0.0016 * (0.0005 / 0.0016_f32).powf(hard);
         self.mallet_click_mul = (-1.0 / (click_s * sr)).exp();
-        self.mallet_click_env = velocity.clamp(0.05, 1.0) * (0.15 + 0.85 * hard);
+        self.mallet_click_env = vel * (0.20 + 0.80 * hard);
 
         // Velocity + hardness brighten mallet contact spectrum
-        let eff_hard = (hard * 0.75 + velocity * 0.25).clamp(0.0, 1.0);
-        self.mallet_cutoff_hz = 320.0 * (12_000.0 / 320.0_f32).powf(eff_hard);
+        let eff_hard = (hard * 0.72 + vel * 0.28).clamp(0.0, 1.0);
+        self.mallet_cutoff_hz = 420.0 * (13_500.0 / 420.0_f32).powf(eff_hard);
         self.noise_gate = true;
     }
 
@@ -541,15 +545,16 @@ impl DualExciter {
         sr: f32,
     ) -> f32 {
         let mut out = 0.0_f32;
+        let sr_comp = (sr / 48_000.0).sqrt();
 
-        // 1. Mallet strike impulse + wood/felt contact click
+        // 1. Mallet strike impulse + crisp wood/felt contact click
         if self.mallet_env > 1e-5 || self.mallet_click_env > 1e-5 {
-            let raw_noise = rng.next_bipolar();
-            let pulse = self.mallet_env * (1.0 + 0.35 * raw_noise) + self.mallet_click_env * raw_noise * 0.65;
+            let raw_noise = rng.next_bipolar() * sr_comp;
+            let pulse = self.mallet_env * (1.0 + 0.32 * raw_noise) + self.mallet_click_env * raw_noise * 0.65;
             let shaped = self
                 .mallet_svf
                 .process(pulse, self.mallet_cutoff_hz, 0.85, SvfMode::Lp12, sr);
-            out += shaped * mallet_level * 2.2;
+            out += shaped * mallet_level * 2.35;
             self.mallet_env *= self.mallet_decay_mul;
             self.mallet_click_env *= self.mallet_click_mul;
         }
@@ -565,7 +570,6 @@ impl DualExciter {
 
         if noise_level > 1e-4 && self.noise_env > 1e-5 {
             // Scale white noise by sqrt(sr / 48000) for sample-rate-invariant modal excitation energy
-            let sr_comp = (sr / 48_000.0).sqrt();
             let n = rng.next_bipolar() * sr_comp;
             let bp = self
                 .noise_svf
@@ -1438,7 +1442,8 @@ impl ImpactModalVoice {
             return (0.0, 0.0);
         }
         let exc = if self.exc_env > 1e-5 {
-            let e = self.exc_env * (0.85 + 0.30 * rng.next_bipolar()) * 1.9;
+            let sr_comp = (sr / 48_000.0).sqrt();
+            let e = self.exc_env * (0.85 + 0.30 * rng.next_bipolar() * sr_comp) * 1.9;
             self.exc_env *= self.exc_decay;
             e
         } else {

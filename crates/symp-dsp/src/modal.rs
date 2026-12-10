@@ -6,9 +6,11 @@
 //! - 2-tap early back-plate wood coupling + natural high-frequency wood radiation roll-off
 
 #[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
-use core::f32::consts::PI;
+use core::f32::consts::{PI, TAU};
 
 pub const NUM_MODES: usize = 64;
 pub const NUM_LANES: usize = NUM_MODES / 4; // 16 groups of 4
@@ -53,18 +55,23 @@ pub struct ModalBody {
     y2: [[f32; 4]; NUM_LANES],
     x1: f32,
     x2: f32,
-    // Short back-plate wood coupling line (64 samples = 1.33 ms @ 48 kHz)
-    plate_buf: [f32; 64],
+    // Short back-plate wood coupling line (128 samples covers 1.125 ms cleanly up to 96 kHz+)
+    plate_buf: [f32; 128],
     plate_idx: usize,
-    // Wood radiation low-pass & warm chest emphasis
+    tap1_samples: usize,
+    tap2_samples: usize,
+    // Sample-rate-invariant wood radiation low-pass & warm chest emphasis
     rad_lp: f32,
     chest_lp: f32,
+    rad_coeff: f32,
+    chest_coeff: f32,
 }
 
 impl ModalBody {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
         let mut body = Self {
-            sample_rate,
+            sample_rate: sr,
             current_scale: -1.0,
             b0: [[0.0; 4]; NUM_LANES],
             c1: [[0.0; 4]; NUM_LANES],
@@ -73,13 +80,39 @@ impl ModalBody {
             y2: [[0.0; 4]; NUM_LANES],
             x1: 0.0,
             x2: 0.0,
-            plate_buf: [0.0; 64],
+            plate_buf: [0.0; 128],
             plate_idx: 0,
+            tap1_samples: 21,
+            tap2_samples: 54,
             rad_lp: 0.0,
             chest_lp: 0.0,
+            rad_coeff: 0.52,
+            chest_coeff: 0.058,
         };
+        body.update_sr_coeffs();
         body.set_body_size(0.5);
         body
+    }
+
+    fn update_sr_coeffs(&mut self) {
+        let sr = self.sample_rate;
+        self.tap1_samples = ((0.000_437_5 * sr).round() as usize).clamp(1, 125);
+        self.tap2_samples = ((0.001_125 * sr).round() as usize).clamp(2, 126);
+        self.chest_coeff = (1.0 - (-TAU * 450.0 / sr).exp()).clamp(0.005, 0.95);
+        self.rad_coeff = (1.0 - (-TAU * 5600.0 / sr).exp()).clamp(0.05, 0.98);
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        self.sample_rate = sample_rate.max(8_000.0);
+        self.update_sr_coeffs();
+        let prev_scale = self.current_scale;
+        self.current_scale = -1.0;
+        if prev_scale > 0.0 {
+            let size_norm = ((1.28 - prev_scale) / 0.76).clamp(0.0, 1.0);
+            self.set_body_size(size_norm);
+        } else {
+            self.set_body_size(0.5);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -145,18 +178,18 @@ impl ModalBody {
 
         let modal_sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
 
-        // 2-tap early wood back-plate coupling (0.44 ms & 1.12 ms @ 48 kHz)
-        let tap1 = self.plate_buf[self.plate_idx.wrapping_sub(21) & 63];
-        let tap2 = self.plate_buf[self.plate_idx.wrapping_sub(54) & 63];
+        // 2-tap early wood back-plate coupling (0.44 ms & 1.125 ms, sample-rate invariant)
+        let tap1 = self.plate_buf[self.plate_idx.wrapping_sub(self.tap1_samples) & 127];
+        let tap2 = self.plate_buf[self.plate_idx.wrapping_sub(self.tap2_samples) & 127];
         self.plate_buf[self.plate_idx] = modal_sum;
-        self.plate_idx = (self.plate_idx + 1) & 63;
+        self.plate_idx = (self.plate_idx + 1) & 127;
 
         let coupled = modal_sum + 0.24 * tap1 - 0.14 * tap2;
 
-        // Warm wooden chest shelf (~450 Hz) + natural HF wood radiation roll-off (~5.4 kHz)
-        self.chest_lp += 0.058 * (coupled - self.chest_lp);
+        // Warm wooden chest shelf (~450 Hz) + natural HF wood radiation roll-off (~5.6 kHz)
+        self.chest_lp += self.chest_coeff * (coupled - self.chest_lp);
         let warmed = coupled + 0.32 * self.chest_lp;
-        self.rad_lp += 0.52 * (warmed - self.rad_lp);
+        self.rad_lp += self.rad_coeff * (warmed - self.rad_lp);
         self.rad_lp
     }
 }

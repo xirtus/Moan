@@ -21,7 +21,8 @@
 //!   continuous bowed friction exciter, optional 8-step Euclidean/pattern mallet sequencer,
 //!   per-body stereo pickup panning, stereo DC blocker, `PlateReverb`, and `soft_limit` (`peak <= 1.0`).
 
-use alloc::{boxed::Box};
+#[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
@@ -29,7 +30,7 @@ use core::f32::consts::{PI, TAU};
 
 use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
 
-use crate::primitives::{Adaa1Tanh, PlateReverb, SrDcBlocker};
+use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
 use crate::space::soft_limit;
 
@@ -692,8 +693,19 @@ impl CoupledBody {
             self.modes[m].cos_w = w.cos();
             self.modes[m].sin_w = w.sin();
 
-            // Mode-specific T60 decay (global_decay_s is T60-like nominal decay)
-            let tau = (global_decay_s / mat_damp)
+            // Mode-specific T60 decay (global_decay_s is T60-like nominal decay).
+            // For String bodies, emulate two-stage plucked decay: upper modes shimmer & fade
+            // faster while fundamental & 2nd partial sing on in the sustain tail.
+            let two_stage_scale = if matches!(kind, CoupledBodyKind::String) {
+                match m {
+                    0 => 1.24,
+                    1 => 1.08,
+                    _ => 0.86,
+                }
+            } else {
+                1.0
+            };
+            let tau = (global_decay_s * two_stage_scale / mat_damp)
                 / (1.0 + hf_slope * (ratio - 1.0).max(0.0));
             let tau_clamped = tau.clamp(0.018, 12.0);
             // -ln(1000) / 3 ~= -2.302585 -> smooth musical T60 decay
@@ -797,6 +809,9 @@ struct Coupled4Voice {
     mallet_amp: f32,
     mallet_target_body: usize,
     mallet_lp: f32,
+    // Per-voice woody body-knock thump in first 25-50 ms (strings, bars, membranes)
+    knock_env: f32,
+    knock_svf: CytomicSvf,
     // Continuous bow envelope state
     bow_env: f32,
     // Voice release damping envelope (allows natural tail while letting released bowed notes fade)
@@ -824,6 +839,8 @@ impl Coupled4Voice {
             mallet_amp: 0.0,
             mallet_target_body: 0,
             mallet_lp: 0.0,
+            knock_env: 0.0,
+            knock_svf: CytomicSvf::new(),
             bow_env: 0.0,
             idle_samples: 0,
         }
@@ -845,18 +862,24 @@ impl Coupled4Voice {
         self.mallet_amp = 0.0;
         self.mallet_target_body = 0;
         self.mallet_lp = 0.0;
+        self.knock_env = 0.0;
+        self.knock_svf.clear();
         self.bow_env = 0.0;
         self.idle_samples = 0;
     }
 
     fn trigger_mallet(&mut self, target_body: usize, velocity: f32, hardness: f32, sample_rate: f32) {
-        let contact_s = 0.0055 - 0.0049 * hardness.clamp(0.0, 1.0);
+        let vel = velocity.clamp(0.05, 1.0);
+        // Velocity-to-brightness: softer strikes have longer contact time and warmer spectrum
+        let eff_hard = (hardness.clamp(0.0, 1.0) * (0.55 + 0.55 * vel)).clamp(0.0, 1.0);
+        let contact_s = 0.0055 - 0.0049 * eff_hard;
         let contact_samples = (contact_s * sample_rate).max(6.0);
         self.mallet_phase = 0.0;
         self.mallet_inc = 1.0 / contact_samples;
         // Scale impulse amplitude inversely with pulse width so total delivered momentum stays musical
-        self.mallet_amp = velocity.clamp(0.05, 1.0) * (1.85 / contact_samples.sqrt());
+        self.mallet_amp = vel * (1.85 / contact_samples.sqrt());
         self.mallet_target_body = target_body % COUPLED4_BODIES_PER_VOICE;
+        self.knock_env = vel;
         self.idle_samples = 0;
     }
 }
@@ -943,7 +966,9 @@ impl SympCoupled4Engine {
         let f0 = midi_note_to_hz(base_note).clamp(24.0, 4200.0);
         let decay = self.params[PARAM_GLOBAL_DECAY as usize];
         let inharm = (self.params[PARAM_INHARMONICITY as usize] + self.mod_wheel * 0.25).clamp(0.0, 1.0);
-        let hardness = self.params[PARAM_MALLET_HARDNESS as usize];
+        // Per-voice velocity-to-brightness curve (soft hits warmer, hard hits brighter)
+        let vel = self.voices[voice_idx].velocity.clamp(0.05, 1.0);
+        let hardness = (self.params[PARAM_MALLET_HARDNESS as usize] * (0.55 + 0.55 * vel)).clamp(0.0, 1.0);
         let sr = self.sample_rate;
 
         let pitch_ratios = [
@@ -1265,9 +1290,19 @@ impl SympInstrument for SympCoupled4Engine {
         // Always retain a tiny passive junction dissipation floor when stiffness > 0
         let c_c = (0.012 + damping_param * 0.16) * inv_deg * sr_scale;
 
-        // Sample-rate-invariant bow envelope slew coefficients
+        // Sample-rate-invariant bow envelope slew & woody body-knock decay coefficients
         let bow_attack = 1.0 - (-1.0 / (0.045 * sr)).exp();
         let bow_release = 1.0 - (-1.0 / (0.080 * sr)).exp();
+        let knock_decay = (-1.0 / (0.032 * sr)).exp();
+        let body0_woody = matches!(
+            self.body_kind(0),
+            CoupledBodyKind::String | CoupledBodyKind::Bar | CoupledBodyKind::Membrane
+        );
+        let woody_knock_gain = if body0_woody {
+            (0.14 * (1.0 - 0.45 * hardness) * (1.0 - 0.65 * bow_param)).max(0.0)
+        } else {
+            0.0
+        };
         // Mallet contact noise filter coefficient
         let mallet_lp_a = (-TAU * (600.0 + 7400.0 * hardness) / sr)
             .exp()
@@ -1389,6 +1424,18 @@ impl SympInstrument for SympCoupled4Engine {
                     voice_energy += be;
                 }
 
+                // Woody body-knock thump in first 25-50 ms on plucked/struck wooden/membrane bodies
+                voice.knock_env *= knock_decay;
+                if woody_knock_gain > 1e-4 && voice.knock_env > 1e-4 {
+                    let knock_fc = (135.0 + 1.4 * (voice.note as f32 - 36.0).clamp(0.0, 60.0)).clamp(120.0, 240.0);
+                    let knock = voice
+                        .knock_svf
+                        .process(noise * voice.knock_env, knock_fc, 2.2, SvfMode::Bp12, sr)
+                        * woody_knock_gain;
+                    v_l += knock * 0.72;
+                    v_r += knock * 0.72;
+                }
+
                 mix_l += v_l * 0.42;
                 mix_r += v_r * 0.42;
 
@@ -1424,8 +1471,6 @@ impl SympInstrument for SympCoupled4Engine {
 
 #[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
-    use std::{vec::Vec, vec};
     use super::*;
 
     fn render_blocks(

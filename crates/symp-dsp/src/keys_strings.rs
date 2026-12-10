@@ -16,6 +16,7 @@
 //!    pluck-position comb, fret-buzz nonlinearity, active 3-band preamp, optical compressor,
 //!    Tube Stack all-tube head, 8x10 Fridge cab, subtle room).
 
+#[allow(unused_imports)]
 use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
@@ -45,6 +46,28 @@ fn sr_decay(tau_s: f32, fs: f32) -> f32 {
 fn lp_pole(fc_hz: f32, fs: f32) -> f32 {
     let f = fc_hz.clamp(5.0, fs * 0.45);
     (-TAU * f / fs.max(8000.0)).exp().clamp(0.0, 0.9999)
+}
+
+/// Maps a 48 kHz `LossFilter` brightness parameter into an equivalent sample-rate-invariant
+/// brightness at `fs` so string damping timbre matches across 48 kHz and 96 kHz.
+#[inline]
+fn sr_brightness(bright_48k: f32, fs: f32) -> f32 {
+    let a_48k = (1.0 - bright_48k.clamp(0.08, 0.98)).clamp(0.02, 0.92);
+    let a_sr = a_48k.powf(48_000.0 / fs.max(8000.0)).clamp(0.02, 0.92);
+    (1.0 - a_sr).clamp(0.08, 0.98)
+}
+
+/// Railsback stretched piano tuning offset in cents for MIDI key `note`.
+#[inline]
+fn railsback_cents(note: u8) -> f32 {
+    let m = note as f32;
+    if m < 50.0 {
+        let x = 50.0 - m;
+        (-0.014 * x * x).max(-11.5)
+    } else {
+        let x = m - 50.0;
+        (0.0096 * x * x).min(28.0)
+    }
 }
 
 /// Equal-power stereo pan gains for `pan` in `[-1.0, 1.0]`.
@@ -855,6 +878,12 @@ impl SympTineEngine {
                     v.phase1 -= 1.0;
                 }
                 let s1 = (v.phase1 * TAU).sin() * v.env1;
+                // Subtle tonebar 2nd harmonic warmth for singing sustain body
+                let s_bar = if f1 * 2.0 < nyq_guard {
+                    (v.phase1 * 2.0 * TAU).sin() * v.env1 * (0.04 + 0.06 * v.velocity)
+                } else {
+                    0.0
+                };
 
                 let s2 = if f2 < nyq_guard {
                     v.phase2 += f2 / fs;
@@ -876,14 +905,14 @@ impl SympTineEngine {
                     0.0
                 };
 
-                // Mechanical keybed / neoprene hammer tip thump
+                // Mechanical keybed / neoprene hammer tip thump (velocity-scaled brightness)
                 let noise = self.rng.next_bipolar();
-                let thump_fc = (180.0 + f0 * 0.45).clamp(140.0, 900.0);
+                let thump_fc = ((150.0 + f0 * 0.42) * (0.75 + 0.55 * v.velocity)).clamp(120.0, 1100.0);
                 let thump = v.thump_svf.process(noise * v.thump_env, thump_fc, 2.4, SvfMode::Bp12, fs)
                     * self.preset.key_thump
                     * 1.4;
 
-                let tine = (s1 + s2 + s3) * v.attack_env;
+                let tine = (s1 + s_bar + s2 + s3) * v.attack_env;
 
                 // Asymmetric nonlinear magnetic pickup ("bark" even-harmonic overdrive on high velocity)
                 let bark_gain = 1.0 + self.preset.pickup_bark * (1.2 + 2.4 * v.velocity);
@@ -1120,6 +1149,11 @@ struct PianoVoice {
     hammer_k: f32,
     felt_env: f32,
     felt_svf: CytomicSvf,
+    // Per-voice velocity-to-brightness hammer shaper, two-stage shimmer, and woody bridge knock
+    hammer_svf: CytomicSvf,
+    shimmer_env: f32,
+    knock_env: f32,
+    knock_svf: CytomicSvf,
     // Coupled 2-string unison waveguides + 2-stage all-pass dispersion
     str_a: FracDelayLine,
     str_b: FracDelayLine,
@@ -1150,6 +1184,10 @@ impl PianoVoice {
             hammer_k: 1.0,
             felt_env: 0.0,
             felt_svf: CytomicSvf::new(),
+            hammer_svf: CytomicSvf::new(),
+            shimmer_env: 0.0,
+            knock_env: 0.0,
+            knock_svf: CytomicSvf::new(),
             str_a: FracDelayLine::new(),
             str_b: FracDelayLine::new(),
             loss_a: LossFilter::new(),
@@ -1178,6 +1216,10 @@ impl PianoVoice {
         self.hammer_prev_delta = 0.0;
         self.felt_env = 0.0;
         self.felt_svf.clear();
+        self.hammer_svf.clear();
+        self.shimmer_env = 0.0;
+        self.knock_env = 0.0;
+        self.knock_svf.clear();
         self.str_a.clear();
         self.str_b.clear();
         self.loss_a.clear();
@@ -1193,6 +1235,19 @@ impl PianoVoice {
 
     fn note_on(&mut self, note: u8, velocity: f32, age: u64, preset: &GrandPreset) {
         let vel = velocity.clamp(0.05, 1.0);
+        let reuse_same = self.active && self.note == note;
+        if !reuse_same {
+            self.str_a.clear();
+            self.str_b.clear();
+            self.loss_a.clear();
+            self.loss_b.clear();
+            self.disp_a1.clear();
+            self.disp_a2.clear();
+            self.disp_b1.clear();
+            self.disp_b2.clear();
+            self.dc_a.clear();
+            self.dc_b.clear();
+        }
         self.active = true;
         self.held = true;
         self.note = note;
@@ -1209,8 +1264,12 @@ impl PianoVoice {
         self.hammer_prev_delta = 0.0;
         self.hammer_active = true;
         self.felt_env = vel;
+        self.shimmer_env = vel;
+        self.knock_env = vel;
         self.energy_env = vel;
         self.felt_svf.clear();
+        self.hammer_svf.clear();
+        self.knock_svf.clear();
     }
 }
 
@@ -1348,6 +1407,8 @@ impl SympGrandEngine {
         }
         let fs = self.sample_rate;
         let felt_decay = sr_decay(0.011, fs);
+        let knock_decay = sr_decay(0.028, fs);
+        let shimmer_decay = sr_decay(0.115, fs);
         let env_decay = sr_decay(0.035, fs);
         let symp_pole = lp_pole(2200.0, fs);
         // Normalized discrete time step for Hunt-Crossley felt hammer ODE (2 sub-steps/sample)
@@ -1371,7 +1432,9 @@ impl SympGrandEngine {
                     continue;
                 }
                 let reg = ((v.note as f32 - 21.0) / 87.0).clamp(0.0, 1.0);
-                let midi_f = v.note as f32 + self.pitch_bend_semi;
+                // Railsback stretched piano tuning + slight unison spread
+                let stretch_semi = railsback_cents(v.note) * 0.01;
+                let midi_f = v.note as f32 + stretch_semi + self.pitch_bend_semi;
                 let detune_semi = self.preset.unison_detune_cents * 0.005;
                 let fa = midi_note_to_hz(midi_f - detune_semi);
                 let fb = midi_note_to_hz(midi_f + detune_semi);
@@ -1380,17 +1443,23 @@ impl SympGrandEngine {
                 let disp_c = (self.preset.inharmonicity_b * (0.20 + 0.65 * reg)).clamp(0.02, 0.58);
                 let disp_delay = 2.0 * Allpass1::phase_delay_samples(disp_c);
 
-                // Continuous damper engagement (0 = undamped, 1 = fully damped)
+                // Two-stage brightness: initial transient shimmer + singing sustain tail (SR-invariant)
+                v.shimmer_env *= shimmer_decay;
                 let damper = if v.held { 0.0 } else { (1.0 - pedal).clamp(0.0, 1.0) };
-                let base_bright = (self.preset.string_brightness - 0.22 * reg).clamp(0.25, 0.94);
-                let bright = (base_bright * (1.0 - 0.55 * damper)).clamp(0.12, 0.94);
+                let vel_bright_scale = 0.82 + 0.18 * v.velocity;
+                let base_bright = (self.preset.string_brightness * vel_bright_scale
+                    - 0.22 * reg
+                    + 0.07 * v.shimmer_env)
+                    .clamp(0.24, 0.95);
+                let bright_48k = (base_bright * (1.0 - 0.55 * damper)).clamp(0.12, 0.95);
+                let bright = sr_brightness(bright_48k, fs);
                 let loss_delay = LossFilter::phase_delay_samples(bright);
 
                 // Sample-rate-invariant loop gain (RT60 shorter in treble, fast under damper)
-                let tau_ring = (7.5 - 5.2 * reg).clamp(1.2, 8.5);
+                let tau_ring = (7.8 - 5.2 * reg).clamp(1.3, 8.8);
                 let tau_eff = tau_ring * (1.0 - damper) + 0.055 * damper;
                 let per_cycle_a = (-1.0 / (tau_eff * fa.max(25.0))).exp().clamp(0.86, 0.9993);
-                let per_cycle_b = (-1.0 / ((tau_eff * 1.06) * fb.max(25.0))).exp().clamp(0.86, 0.9993);
+                let per_cycle_b = (-1.0 / ((tau_eff * 1.05) * fb.max(25.0))).exp().clamp(0.86, 0.9993);
 
                 let delay_a = (fs / fa - disp_delay - loss_delay).clamp(2.0, (MAX_DELAY - 8) as f32);
                 let delay_b = (fs / fb - disp_delay - loss_delay).clamp(2.0, (MAX_DELAY - 8) as f32);
@@ -1420,20 +1489,35 @@ impl SympGrandEngine {
                     }
                 }
 
-                // Subtle mechanical felt thump on strike
+                // Per-voice velocity-to-brightness felt hammer LP (pp = warm/soft, ff = bright/hard)
+                let stiff_scale = (self.preset.hammer_stiffness_k / 1.05).clamp(0.35, 1.9);
+                let hammer_fc =
+                    ((650.0 + 9200.0 * v.velocity.powf(1.55) * stiff_scale) * (0.75 + 0.5 * reg))
+                        .clamp(450.0, fs * 0.42);
+                let shaped_hammer = v.hammer_svf.process(hammer_force, hammer_fc, 0.72, SvfMode::Lp12, fs);
+
+                // Subtle mechanical felt thump + woody soundboard knock in first 25-45 ms
                 v.felt_env *= felt_decay;
-                let felt_noise = self.rng.next_bipolar() * v.felt_env;
+                v.knock_env *= knock_decay;
+                let noise = self.rng.next_bipolar();
+                let felt_noise = noise * v.felt_env;
                 let felt_thump = v
                     .felt_svf
                     .process(felt_noise, 260.0 + 380.0 * reg, 1.6, SvfMode::Bp12, fs)
                     * self.preset.felt_thump
                     * 0.35;
+                let knock_fc = (135.0 + 165.0 * reg).clamp(110.0, 340.0);
+                let wood_knock = v
+                    .knock_svf
+                    .process(noise * v.knock_env, knock_fc, 2.2, SvfMode::Bp12, fs)
+                    * (0.06 + 0.14 * self.preset.felt_thump);
 
-                // Coupled bridge reflection (Weinreich two-stage prompt/aftersound decay)
-                let cpl = self.preset.unison_coupling.clamp(0.0, 0.04);
+                // Weinreich resistive bridge coupling: in-phase motion decays faster (prompt sound)
+                // while anti-phase motion rings on as a singing aftersound with organic unison beating.
+                let bridge_r = (self.preset.unison_coupling * 0.45).clamp(0.0, 0.032);
                 let symp_drive = symp_in * (1.0 - damper) * 0.025;
                 let sr_impulse_scale = (48_000.0 / fs).clamp(0.25, 2.0);
-                let exc = hammer_force * 0.28 * sr_impulse_scale + symp_drive;
+                let exc = shaped_hammer * 0.30 * sr_impulse_scale + symp_drive;
 
                 let fb_a = v.dc_a.process(
                     v.disp_a2
@@ -1444,13 +1528,14 @@ impl SympGrandEngine {
                         .process(v.disp_b1.process(v.loss_b.process(raw_b, bright, per_cycle_b), disp_c), disp_c),
                 );
 
-                // Passive bridge coupling between unison strings
-                let next_a = ((1.0 - cpl) * fb_a + cpl * fb_b + exc).clamp(-2.0, 2.0);
-                let next_b = ((1.0 - cpl) * fb_b + cpl * fb_a + exc * 0.96).clamp(-2.0, 2.0);
+                // Passive Weinreich resistive bridge coupling (`|1 - 2*bridge_r| < 1`)
+                let in_phase_loss = bridge_r * (fb_a + fb_b);
+                let next_a = (fb_a - in_phase_loss + exc).clamp(-2.0, 2.0);
+                let next_b = (fb_b - in_phase_loss + exc * 0.92).clamp(-2.0, 2.0);
                 v.str_a.push(next_a);
                 v.str_b.push(next_b);
 
-                let voice_sig = (raw_a + raw_b) * 0.5 + felt_thump;
+                let voice_sig = (raw_a + raw_b) * 0.5 + felt_thump + wood_knock;
                 v.energy_env = v.energy_env * env_decay + voice_sig.abs() * (1.0 - env_decay);
                 if !v.hammer_active && !v.held && v.energy_env < 2e-5 && v.felt_env < 1e-5 {
                     v.active = false;
@@ -1616,8 +1701,11 @@ struct GuitarVoice {
     disp: Allpass1,
     dc: SrDcBlocker,
     pluck_svf: CytomicSvf,
+    knock_svf: CytomicSvf,
     pluck_remaining: usize,
     pluck_total: usize,
+    shimmer_env: f32,
+    knock_env: f32,
     swell_env: f32,
     energy_env: f32,
 }
@@ -1635,8 +1723,11 @@ impl GuitarVoice {
             disp: Allpass1::new(),
             dc: SrDcBlocker::new(sample_rate, 22.0),
             pluck_svf: CytomicSvf::new(),
+            knock_svf: CytomicSvf::new(),
             pluck_remaining: 0,
             pluck_total: 1,
+            shimmer_env: 0.0,
+            knock_env: 0.0,
             swell_env: 1.0,
             energy_env: 0.0,
         }
@@ -1654,7 +1745,10 @@ impl GuitarVoice {
         self.disp.clear();
         self.dc.clear();
         self.pluck_svf.clear();
+        self.knock_svf.clear();
         self.pluck_remaining = 0;
+        self.shimmer_env = 0.0;
+        self.knock_env = 0.0;
         self.swell_env = 1.0;
         self.energy_env = 0.0;
     }
@@ -1668,6 +1762,13 @@ impl GuitarVoice {
         sample_rate: f32,
     ) {
         let vel = velocity.clamp(0.05, 1.0);
+        let reuse_same = self.active && self.note == note;
+        if !reuse_same {
+            self.str_line.clear();
+            self.loss.clear();
+            self.disp.clear();
+            self.dc.clear();
+        }
         self.active = true;
         self.held = true;
         self.note = note;
@@ -1678,6 +1779,8 @@ impl GuitarVoice {
         let burst = ((sample_rate / f0) as usize).clamp(24, 512);
         self.pluck_remaining = burst;
         self.pluck_total = burst;
+        self.shimmer_env = vel;
+        self.knock_env = vel;
         self.swell_env = if articulation == GuitarArticulation::VolumeSwell {
             0.0
         } else {
@@ -1685,6 +1788,7 @@ impl GuitarVoice {
         };
         self.energy_env = vel;
         self.pluck_svf.clear();
+        self.knock_svf.clear();
     }
 }
 
@@ -1864,12 +1968,12 @@ impl SympGuitarEngine {
     }
 
     #[inline]
-    fn pickup_sample(line: &FracDelayLine, total_delay: f32, pos: PickupPosition) -> f32 {
-        // Magnetic pickup spatial comb: s(0) - s(beta * L)
+    fn pickup_sample(line: &FracDelayLine, raw: f32, total_delay: f32, pos: PickupPosition) -> f32 {
+        // Exact magnetic pickup spatial comb: |1 - z^(-beta*L)| = 2 * |sin(pi * k * beta)|
+        // (avoids the 2x comb-delay bug of reading `beta*L` vs `(1-beta)*L`).
         let comb = |beta: f32| -> f32 {
-            let d1 = (total_delay * beta).clamp(1.5, (MAX_DELAY - 8) as f32);
-            let d2 = (total_delay * (1.0 - beta)).clamp(1.5, (MAX_DELAY - 8) as f32);
-            0.5 * (line.read(d1) - line.read(d2))
+            let d_beta = (total_delay * beta).clamp(1.5, (total_delay - 1.5).max(1.5));
+            0.5 * (raw - line.read(d_beta))
         };
         match pos {
             PickupPosition::Neck => comb(0.24),
@@ -1960,6 +2064,8 @@ impl SympGuitarEngine {
         }
         let fs = self.sample_rate;
         let swell_a = sr_decay(0.32, fs);
+        let shimmer_decay = sr_decay(0.095, fs);
+        let knock_decay = sr_decay(0.030, fs);
         let env_decay = sr_decay(0.030, fs);
         let mut ev_idx = 0usize;
 
@@ -1975,6 +2081,14 @@ impl SympGuitarEngine {
                 self.vib_phase -= 1.0;
             }
             let vib_semi = (self.vib_phase * TAU).sin() * self.mod_wheel * 0.35;
+            // Acoustic / clean / hollowbody presets get tactile woody body-knock in first 25-45 ms
+            let woody_body_gain = ((1.0 - self.preset.amp_gain).clamp(0.0, 1.0)
+                * self.preset.cab_resonance.clamp(0.0, 1.0))
+                * if matches!(self.preset.amp_head, AmpHead::CleanCombo) {
+                    0.22
+                } else {
+                    0.06
+                };
 
             let mut strings_sum = 0.0_f32;
             for v in &mut self.voices {
@@ -1984,14 +2098,23 @@ impl SympGuitarEngine {
                 let f0 = midi_note_to_hz(v.note as f32 + self.pitch_bend_semi + vib_semi).max(50.0);
                 let damped = !v.held && !self.sustain_pedal;
 
+                v.shimmer_env *= shimmer_decay;
+                v.knock_env *= knock_decay;
+
                 let (bright, tau_ring, pluck_fc): (f32, f32, f32) = match self.preset.articulation {
-                    GuitarArticulation::Pick => (0.86, 4.8, 4200.0 + 3600.0 * v.velocity),
-                    GuitarArticulation::Finger => (0.68, 4.2, 1800.0 + 1800.0 * v.velocity),
-                    GuitarArticulation::VolumeSwell => (0.82, 6.2, 3200.0 + 2200.0 * v.velocity),
+                    GuitarArticulation::Pick => (0.84, 4.8, 4200.0 + 3600.0 * v.velocity),
+                    GuitarArticulation::Finger => (0.66, 4.2, 1800.0 + 1800.0 * v.velocity),
+                    GuitarArticulation::VolumeSwell => (0.80, 6.2, 3200.0 + 2200.0 * v.velocity),
                     GuitarArticulation::PalmMute => (0.34, 0.32, 1600.0 + 1200.0 * v.velocity),
                 };
 
-                let eff_bright = if damped { (bright * 0.45).max(0.15) } else { bright };
+                // Two-stage plucked string decay: crisp transient shimmer + warm singing sustain
+                let bright_48k = if damped {
+                    (bright * 0.45).max(0.15)
+                } else {
+                    (bright + 0.09 * v.shimmer_env).clamp(0.15, 0.96)
+                };
+                let eff_bright = sr_brightness(bright_48k, fs);
                 let eff_tau = if damped { 0.065 } else { tau_ring };
                 let loop_gain = (-1.0 / (eff_tau * f0)).exp().clamp(0.84, 0.9992);
                 let disp_c = 0.14;
@@ -2001,13 +2124,14 @@ impl SympGuitarEngine {
                 .clamp(2.0, (MAX_DELAY - 8) as f32);
 
                 let raw = v.str_line.read(total_delay);
+                let noise = self.rng.next_bipolar();
 
                 // Pluck excitation burst
                 let exc = if v.pluck_remaining > 0 {
                     let frac = v.pluck_remaining as f32 / v.pluck_total.max(1) as f32;
                     let win = (PI * frac).sin();
                     v.pluck_remaining -= 1;
-                    let n = self.rng.next_bipolar() * win * v.velocity * 0.85;
+                    let n = noise * win * v.velocity * 0.85;
                     v.pluck_svf.process(n, pluck_fc, 0.9, SvfMode::Lp12, fs)
                 } else {
                     0.0
@@ -2022,7 +2146,16 @@ impl SympGuitarEngine {
                     v.swell_env = 1.0;
                 }
 
-                let picked = Self::pickup_sample(&v.str_line, total_delay, self.preset.pickup) * v.swell_env;
+                let knock = if woody_body_gain > 1e-4 && v.knock_env > 1e-4 {
+                    let k_fc = (125.0 + 0.22 * f0).clamp(115.0, 240.0);
+                    v.knock_svf.process(noise * v.knock_env, k_fc, 2.4, SvfMode::Bp12, fs) * woody_body_gain
+                } else {
+                    0.0
+                };
+
+                let picked =
+                    (Self::pickup_sample(&v.str_line, raw, total_delay, self.preset.pickup) + knock)
+                        * v.swell_env;
                 v.energy_env = v.energy_env * env_decay + picked.abs() * (1.0 - env_decay);
                 if v.pluck_remaining == 0 && !v.held && v.energy_env < 2e-5 {
                     v.active = false;
@@ -2172,6 +2305,7 @@ struct BassVoice {
     buzz_svf: CytomicSvf,
     pluck_remaining: usize,
     pluck_total: usize,
+    shimmer_env: f32,
     buzz_env: f32,
     energy_env: f32,
 }
@@ -2192,6 +2326,7 @@ impl BassVoice {
             buzz_svf: CytomicSvf::new(),
             pluck_remaining: 0,
             pluck_total: 1,
+            shimmer_env: 0.0,
             buzz_env: 0.0,
             energy_env: 0.0,
         }
@@ -2211,12 +2346,20 @@ impl BassVoice {
         self.pluck_svf.clear();
         self.buzz_svf.clear();
         self.pluck_remaining = 0;
+        self.shimmer_env = 0.0;
         self.buzz_env = 0.0;
         self.energy_env = 0.0;
     }
 
     fn note_on(&mut self, note: u8, velocity: f32, age: u64, sample_rate: f32) {
         let vel = velocity.clamp(0.05, 1.0);
+        let reuse_same = self.active && self.note == note;
+        if !reuse_same {
+            self.str_line.clear();
+            self.loss.clear();
+            self.disp.clear();
+            self.dc.clear();
+        }
         self.active = true;
         self.held = true;
         self.note = note;
@@ -2226,6 +2369,7 @@ impl BassVoice {
         let burst = ((sample_rate / f0) as usize).clamp(32, 960);
         self.pluck_remaining = burst;
         self.pluck_total = burst;
+        self.shimmer_env = vel;
         self.buzz_env = vel;
         self.energy_env = vel;
         self.pluck_svf.clear();
@@ -2379,6 +2523,7 @@ impl SympElecBassEngine {
         }
         let fs = self.sample_rate;
         let buzz_decay = sr_decay(0.065, fs);
+        let shimmer_decay = sr_decay(0.085, fs);
         let env_decay = sr_decay(0.035, fs);
         let mut ev_idx = 0usize;
 
@@ -2396,8 +2541,14 @@ impl SympElecBassEngine {
                 let f0 = midi_note_to_hz(v.note as f32 + self.pitch_bend_semi).max(28.0);
                 let damped = !v.held && !self.sustain_pedal;
 
+                v.shimmer_env *= shimmer_decay;
                 let base_bright = self.preset.pluck_brightness.clamp(0.30, 0.94);
-                let eff_bright = if damped { (base_bright * 0.40).max(0.14) } else { base_bright };
+                let bright_48k = if damped {
+                    (base_bright * 0.40).max(0.14)
+                } else {
+                    (base_bright + 0.08 * v.shimmer_env).clamp(0.18, 0.96)
+                };
+                let eff_bright = sr_brightness(bright_48k, fs);
                 let eff_tau = if damped { 0.055 } else { 4.6 };
                 let loop_gain = (-1.0 / (eff_tau * f0)).exp().clamp(0.85, 0.9993);
                 let disp_c = 0.18;
@@ -2436,17 +2587,17 @@ impl SympElecBassEngine {
                 let fb = v.dc.process(v.disp.process(v.loss.process(raw, eff_bright, loop_gain), disp_c));
                 v.str_line.push((fb + exc).clamp(-2.0, 2.0));
 
-                // Pickup & pluck-position comb
+                // Pickup & pluck-position comb: exact |1 - z^(-beta*L)| = 2*|sin(pi*k*beta)|
+                // (avoids 2x comb-delay bug).
                 let p_beta = self.preset.pluck_position.clamp(0.08, 0.42);
                 let pickup = match self.preset.style {
                     ElecBassStyle::SplitCoil => {
-                        let d1 = (total_delay * p_beta).clamp(1.5, (MAX_DELAY - 8) as f32);
-                        let d2 = (total_delay * (1.0 - p_beta)).clamp(1.5, (MAX_DELAY - 8) as f32);
-                        0.68 * raw + 0.32 * (v.str_line.read(d1) - v.str_line.read(d2))
+                        let d_p = (total_delay * p_beta).clamp(1.5, (total_delay - 1.5).max(1.5));
+                        0.62 * raw + 0.38 * (raw - v.str_line.read(d_p))
                     }
                     ElecBassStyle::DualCoil => {
-                        let dn = (total_delay * 0.24).clamp(1.5, (MAX_DELAY - 8) as f32);
-                        let db = (total_delay * 0.11).clamp(1.5, (MAX_DELAY - 8) as f32);
+                        let dn = (total_delay * 0.22).clamp(1.5, (total_delay - 1.5).max(1.5));
+                        let db = (total_delay * 0.095).clamp(1.5, (total_delay - 1.5).max(1.5));
                         0.50 * (raw - v.str_line.read(dn)) + 0.50 * (raw - v.str_line.read(db))
                     }
                 };
@@ -2620,7 +2771,10 @@ impl SympInstrument for SympTineEngine {
             5 => self.preset.tremolo_depth = v,
             6 => self.preset.phaser_mix = v,
             7 => self.preset.chorus_mix = v,
-            8 => self.preset.preamp_drive = v,
+            8 => {
+                self.preset.preamp_drive = v;
+                self.drive_smooth.set_target(v);
+            }
             9 => self.preset.eq_low = v,
             10 => self.preset.eq_mid = v,
             11 => self.preset.eq_high = v,
@@ -2979,5 +3133,73 @@ impl SympInstrument for SympGuitarEngine {
     fn reset(&mut self) { SympGuitarEngine::reset(self); }
     fn process(&mut self, events: &[SympEvent], out_l: &mut [f32], out_r: &mut [f32]) {
         SympGuitarEngine::process(self, events, out_l, out_r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_engine<F>(mut process_fn: F, note: u8, velocity: f32, blocks: usize) -> (f32, f32, Vec<f32>, Vec<f32>)
+    where
+        F: FnMut(&[SympEvent], &mut [f32], &mut [f32]),
+    {
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn { note, velocity },
+        }];
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+        let mut cap_l = Vec::with_capacity(blocks * 64);
+        let mut cap_r = Vec::with_capacity(blocks * 64);
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0_f32;
+
+        for b in 0..blocks {
+            let evs: &[SympEvent] = if b == 0 { &note_on } else { &[] };
+            process_fn(evs, &mut out_l, &mut out_r);
+            for (&l, &r) in out_l.iter().zip(out_r.iter()) {
+                assert!(l.is_finite() && r.is_finite(), "Non-finite keys_strings sample!");
+                peak = peak.max(l.abs()).max(r.abs());
+                energy += l * l + r * r;
+                cap_l.push(l);
+                cap_r.push(r);
+            }
+        }
+        let rms = (energy / (blocks as f32 * 128.0)).sqrt();
+        (rms, peak, cap_l, cap_r)
+    }
+
+    #[test]
+    fn keys_strings_all_four_engines_audible_bounded_deterministic_48k_and_96k() {
+        for &fs in &[48_000.0_f32, 96_000.0_f32] {
+            let blocks = if fs > 60_000.0 { 300 } else { 150 };
+
+            let mut tine = SympTineEngine::new(fs, TinePreset::neo_soul_butter());
+            tine.set_param(8, 2.2);
+            let (rms, peak, l1, r1) = render_engine(|e, l, r| tine.process(e, l, r), 60, 0.85, blocks);
+            assert!(rms > 0.01 && peak <= 1.0, "Tine failed at {fs}: rms={rms} peak={peak}");
+            let mut tine2 = SympTineEngine::new(fs, TinePreset::neo_soul_butter());
+            tine2.set_param(8, 2.2);
+            let (_, _, l2, r2) = render_engine(|e, l, r| tine2.process(e, l, r), 60, 0.85, blocks);
+            assert_eq!(l1, l2);
+            assert_eq!(r1, r2);
+
+            let mut grand = SympGrandEngine::new(fs, GrandPreset::concert_grand());
+            let (rms, peak, g1l, g1r) = render_engine(|e, l, r| grand.process(e, l, r), 60, 0.88, blocks);
+            assert!(rms > 0.01 && peak <= 1.0, "Grand failed at {fs}: rms={rms} peak={peak}");
+            let mut grand2 = SympGrandEngine::new(fs, GrandPreset::concert_grand());
+            let (_, _, g2l, g2r) = render_engine(|e, l, r| grand2.process(e, l, r), 60, 0.88, blocks);
+            assert_eq!(g1l, g2l);
+            assert_eq!(g1r, g2r);
+
+            let mut gtr = SympGuitarEngine::new(fs, GuitarPreset::acoustic_dreadnought());
+            let (rms, peak, _, _) = render_engine(|e, l, r| gtr.process(e, l, r), 52, 0.85, blocks);
+            assert!(rms > 0.01 && peak <= 1.0, "Guitar failed at {fs}: rms={rms} peak={peak}");
+
+            let mut bass = SympElecBassEngine::new(fs, ElecBassPreset::fat_splitcoil_studio());
+            let (rms, peak, _, _) = render_engine(|e, l, r| bass.process(e, l, r), 40, 0.88, blocks);
+            assert!(rms > 0.01 && peak <= 1.0, "ElecBass failed at {fs}: rms={rms} peak={peak}");
+        }
     }
 }

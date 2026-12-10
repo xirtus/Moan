@@ -20,7 +20,8 @@
 //! - Sample-rate invariant (`set_sample_rate` & `reset`), peak <= 1.0, 0 NaNs/Infs.
 //! - Bit-deterministic across identical replays.
 
-use alloc::{boxed::Box};
+#[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
@@ -347,6 +348,7 @@ enum BrassInstrumentKind {
 struct BrassMuteStage {
     hp: CytomicSvf,
     lp: CytomicSvf,
+    notch: CytomicSvf,
     formant_a: CytomicSvf,
     formant_b: CytomicSvf,
     bite_sat: Adaa1Tanh,
@@ -357,6 +359,7 @@ impl BrassMuteStage {
         Self {
             hp: CytomicSvf::new(),
             lp: CytomicSvf::new(),
+            notch: CytomicSvf::new(),
             formant_a: CytomicSvf::new(),
             formant_b: CytomicSvf::new(),
             bite_sat: Adaa1Tanh::new(),
@@ -366,6 +369,7 @@ impl BrassMuteStage {
     fn clear(&mut self) {
         self.hp.clear();
         self.lp.clear();
+        self.notch.clear();
         self.formant_a.clear();
         self.formant_b.clear();
         self.bite_sat.clear();
@@ -384,68 +388,82 @@ impl BrassMuteStage {
         match mode {
             BrassMuteMode::NoMute => x,
             BrassMuteMode::Straight => {
-                // Bright metallic nasal straight mute: tightens lows, boosts metallic peak
-                let (hp_fc, peak_a, peak_b, lp_fc) = match kind {
+                // Bright metallic aluminum straight mute:
+                // Preserves low trombone fundamentals while adding signature mid-band notch + bright upper peaks.
+                let (hp_fc, notch_fc, peak_a, peak_b, lp_fc) = match kind {
                     BrassInstrumentKind::Trombone => (
-                        190.0 + 90.0 * c,
-                        1350.0 + 550.0 * c,
-                        2350.0 + 450.0 * c,
-                        6200.0 + 2200.0 * c,
+                        165.0 + 75.0 * c,
+                        860.0 + 180.0 * c,
+                        2050.0 + 550.0 * c,
+                        3400.0 + 600.0 * c,
+                        6800.0 + 2200.0 * c,
                     ),
                     BrassInstrumentKind::Trumpet => (
                         310.0 + 130.0 * c,
-                        2150.0 + 750.0 * c,
-                        3350.0 + 650.0 * c,
-                        7800.0 + 2400.0 * c,
+                        1150.0 + 220.0 * c,
+                        2750.0 + 650.0 * c,
+                        4600.0 + 750.0 * c,
+                        8400.0 + 2400.0 * c,
                     ),
                 };
                 let thin = self.hp.process(x, hp_fc, 0.72, SvfMode::Hp12, sample_rate);
-                let p1 = self.formant_a.process(thin, peak_a, 3.2, SvfMode::Bp12, sample_rate);
-                let p2 = self.formant_b.process(thin, peak_b, 2.8, SvfMode::Bp12, sample_rate);
-                let metal = self.bite_sat.process((thin * 0.58 + p1 * 1.15 + p2 * 0.85) * 1.25);
+                let hollowed =
+                    0.58 * self.notch.process(thin, notch_fc, 2.3, SvfMode::Notch, sample_rate)
+                        + 0.42 * thin;
+                let p1 = self.formant_a.process(hollowed, peak_a, 2.3, SvfMode::Bp12, sample_rate);
+                let p2 = self.formant_b.process(hollowed, peak_b, 2.8, SvfMode::Bp12, sample_rate);
+                let metal =
+                    self.bite_sat.process((hollowed * 0.56 + p1 * 1.12 + p2 * 0.78) * 1.22);
                 self.lp.process(metal, lp_fc, 0.75, SvfMode::Lp12, sample_rate) * 0.88
             }
             BrassMuteMode::Cup => {
-                // Dark velvety jazz cup mute: warm low-mid body, damped highs
-                let (hp_fc, body_fc, lp_fc) = match kind {
+                // Dark velvety jazz cup mute: gentle HP, warm low-mid body, upper-mid dip, smooth LP rolloff.
+                let (hp_fc, body_fc, dip_fc, lp_fc) = match kind {
                     BrassInstrumentKind::Trombone => (
-                        115.0 + 45.0 * c,
-                        520.0 + 260.0 * c,
-                        950.0 + 850.0 * c,
+                        95.0 + 40.0 * c,
+                        620.0 + 240.0 * c,
+                        1480.0 + 320.0 * c,
+                        1150.0 + 1050.0 * c,
                     ),
                     BrassInstrumentKind::Trumpet => (
-                        190.0 + 60.0 * c,
-                        760.0 + 380.0 * c,
-                        1250.0 + 1050.0 * c,
+                        180.0 + 60.0 * c,
+                        920.0 + 320.0 * c,
+                        2100.0 + 400.0 * c,
+                        1450.0 + 1350.0 * c,
                     ),
                 };
                 let clean = self.hp.process(x, hp_fc, 0.70, SvfMode::Hp12, sample_rate);
-                let dark = self.lp.process(clean, lp_fc, 0.82, SvfMode::Lp24, sample_rate);
-                let warmth = self.formant_a.process(dark, body_fc, 1.8, SvfMode::Bp12, sample_rate);
-                (dark * 0.78 + warmth * 0.55) * 0.96
+                let scooped =
+                    0.45 * self.notch.process(clean, dip_fc, 2.0, SvfMode::Notch, sample_rate)
+                        + 0.55 * clean;
+                let dark = self.lp.process(scooped, lp_fc, 0.76, SvfMode::Lp24, sample_rate);
+                let warmth = self.formant_a.process(dark, body_fc, 1.5, SvfMode::Bp12, sample_rate);
+                (dark * 0.78 + warmth * 0.52) * 0.96
             }
             BrassMuteMode::Harmon => {
-                // Classic stem-out jazz wah-stem mute:
-                // Sharp nasal formant (~1.9 kHz on trumpet at mid-open) + metallic bite + thinned lows
+                // Classic jazz Harmon / wah-stem mute:
+                // Exponential wah sweep from closed dark peak through stem-out ~1.9 kHz sweet spot to bright open wah.
                 let (hp_fc, nasal_fc, bite_fc, lp_fc) = match kind {
                     BrassInstrumentKind::Trombone => (
-                        260.0 + 110.0 * c,
-                        820.0 + 1150.0 * c,  // 820 Hz (closed) -> 1.97 kHz (open wah)
-                        1850.0 + 950.0 * c,
-                        4600.0 + 2800.0 * c,
+                        220.0 + 110.0 * c,
+                        680.0 * 2.85_f32.powf(c),
+                        1650.0 * 1.90_f32.powf(c),
+                        1600.0 * 4.20_f32.powf(c),
                     ),
                     BrassInstrumentKind::Trumpet => (
-                        390.0 + 150.0 * c,
-                        1300.0 + 1200.0 * c, // 1.3 kHz -> 1.9 kHz (at c=0.5) -> 2.5 kHz!
-                        2900.0 + 1100.0 * c,
-                        5800.0 + 3000.0 * c,
+                        360.0 + 160.0 * c,
+                        1050.0 * 2.45_f32.powf(c),
+                        2400.0 * 1.85_f32.powf(c),
+                        2200.0 * 3.80_f32.powf(c),
                     ),
                 };
-                let thin = self.hp.process(x, hp_fc, 0.85, SvfMode::Hp12, sample_rate);
-                let nasal = self.formant_a.process(thin, nasal_fc, 4.4, SvfMode::Bp12, sample_rate);
-                let zing = self.formant_b.process(thin, bite_fc, 3.4, SvfMode::Bp12, sample_rate);
-                let driven = self.bite_sat.process((thin * 0.24 + nasal * 1.65 + zing * 0.95) * 1.45);
-                self.lp.process(driven, lp_fc, 0.78, SvfMode::Lp12, sample_rate) * 0.86
+                let thin = self.hp.process(x, hp_fc, 0.82, SvfMode::Hp12, sample_rate);
+                let nasal = self.formant_a.process(thin, nasal_fc, 3.8, SvfMode::Bp12, sample_rate);
+                let zing = self.formant_b.process(thin, bite_fc, 3.0, SvfMode::Bp12, sample_rate);
+                let driven =
+                    self.bite_sat.process((thin * 0.24 + nasal * 1.58 + zing * 0.90) * 1.38);
+                let gain = 0.84 + 0.14 * c;
+                self.lp.process(driven, lp_fc, 0.76, SvfMode::Lp12, sample_rate) * gain
             }
         }
     }
@@ -461,6 +479,7 @@ struct SympBrassVoice {
     rng: DetRng,
     noise_bank: SympNoiseBank,
     mute_stage: BrassMuteStage,
+    tone_svf: CytomicSvf,
     cuivre_sat: Adaa1Tanh,
     valve_click_svf: CytomicSvf,
     dc_blocker: SrDcBlocker,
@@ -521,9 +540,16 @@ impl SympBrassVoice {
             rng: DetRng::new(seed),
             noise_bank: SympNoiseBank::new(fs),
             mute_stage: BrassMuteStage::new(),
+            tone_svf: CytomicSvf::new(),
             cuivre_sat: Adaa1Tanh::new(),
             valve_click_svf: CytomicSvf::new(),
-            dc_blocker: SrDcBlocker::new(fs, 18.0),
+            dc_blocker: SrDcBlocker::new(
+                fs,
+                match kind {
+                    BrassInstrumentKind::Trombone => 14.0,
+                    BrassInstrumentKind::Trumpet => 18.0,
+                },
+            ),
             log_fmin,
             inv_log_span,
             expr_sm: Smoother::new(params.expression.clamp(0.0, 1.0), 5.0, fs),
@@ -558,7 +584,13 @@ impl SympBrassVoice {
         let fs = sample_rate.max(8000.0);
         self.sample_rate = fs;
         self.noise_bank.set_sample_rate(fs);
-        self.dc_blocker.set_sample_rate(fs, 18.0);
+        self.dc_blocker.set_sample_rate(
+            fs,
+            match self.kind {
+                BrassInstrumentKind::Trombone => 14.0,
+                BrassInstrumentKind::Trumpet => 18.0,
+            },
+        );
         self.expr_sm.set_time_ms(5.0, fs);
         self.vib_depth_sm.set_time_ms(8.0, fs);
         self.vib_rate_sm.set_time_ms(15.0, fs);
@@ -575,6 +607,7 @@ impl SympBrassVoice {
         self.rng = DetRng::new(self.seed);
         self.noise_bank.clear();
         self.mute_stage.clear();
+        self.tone_svf.clear();
         self.cuivre_sat.clear();
         self.valve_click_svf.clear();
         self.dc_blocker.clear();
@@ -663,8 +696,8 @@ impl SympBrassVoice {
         if self.active_note == Some(note) {
             self.active_note = None;
             let rel_ms = match self.kind {
-                BrassInstrumentKind::Trombone => 52.0,
-                BrassInstrumentKind::Trumpet => 36.0,
+                BrassInstrumentKind::Trombone => 62.0,
+                BrassInstrumentKind::Trumpet => 44.0,
             };
             self.breath_env.set_time_ms(rel_ms, self.sample_rate);
             self.breath_env.set_target(0.0);
@@ -712,21 +745,32 @@ impl SympBrassVoice {
         let vib_env = self.vibrato_onset * self.vibrato_onset;
         let vib_semi = vib_wave * vib_depth * 0.24 * vib_env;
 
-        // 26 Hz Flutter Tongue (crisp rhythmic tongue trill)
-        self.flutter_phase += (26.0 + 1.4 * human_drift) / fs;
+        // Zero-mean Flutter Tongue (crisp rolled-tongue chop without loudness/pitch droop)
+        let fl_base_hz = match self.kind {
+            BrassInstrumentKind::Trombone => 24.2,
+            BrassInstrumentKind::Trumpet => 30.5,
+        };
+        self.flutter_phase += (fl_base_hz + 1.5 * human_drift) / fs;
         if self.flutter_phase >= 1.0 {
             self.flutter_phase -= 1.0;
         }
-        let flutter_wave = (self.flutter_phase * TAU).sin();
-        let flutter_am = 1.0 - flutter * 0.52 * (0.5 + 0.5 * flutter_wave);
+        let fl_cos = (self.flutter_phase * TAU).cos();
+        let fl_pulse = (0.5 - 0.5 * fl_cos).powf(1.4);
+        let fl_centered = fl_pulse - 0.435;
+        let flutter_am = (1.0 - flutter * 0.62 * fl_centered).clamp(0.32, 1.35);
 
-        // 34 Hz Throat Growl (vocal-cord roughness + harmonic grit)
-        self.growl_phase += (34.0 + 2.5 * human_drift) / fs;
+        // Zero-mean two-harmonic Throat Growl (vocal-cord roughness without pitch droop)
+        let gr_base_hz = match self.kind {
+            BrassInstrumentKind::Trombone => 43.9,
+            BrassInstrumentKind::Trumpet => 68.0,
+        };
+        self.growl_phase += (gr_base_hz + 2.8 * human_drift) / fs;
         if self.growl_phase >= 1.0 {
             self.growl_phase -= 1.0;
         }
-        let growl_wave = (self.growl_phase * TAU).sin();
-        let growl_am = 1.0 - growl * 0.34 * (0.5 + 0.5 * growl_wave);
+        let gr_phi = self.growl_phase * TAU;
+        let gr_sig = 0.65 * gr_phi.sin() + 0.35 * (2.0 * gr_phi).sin();
+        let growl_am = (1.0 + growl * 0.24 * gr_sig).clamp(0.55, 1.45);
 
         // Startup lip-lock scoop
         let scoop_depth = match self.kind {
@@ -751,75 +795,6 @@ impl SympBrassVoice {
         let phi = self.phase * TAU;
 
         let gate = self.breath_env.next();
-        if gate < 1e-5 {
-            return (0.0, room_mix);
-        }
-
-        let valve_dip_scale = 1.0 - 0.24 * self.valve_dip_env;
-        let breath_am = 1.0 + 0.028 * human_drift + 0.06 * vib_wave * vib_depth * vib_env;
-        // Tongued attack momentarily pushes dynamics slightly brighter for authentic brass "ta"
-        let dyn_level = (expr * (0.42 + 0.58 * self.note_velocity) * valve_dip_scale
-            + 0.14 * self.chiff_env * self.note_velocity)
-            .clamp(0.0, 1.0);
-        let amp_env = gate * (0.16 + 0.84 * dyn_level) * breath_am * flutter_am * growl_am;
-
-        // ====================================================================
-        // 48-Harmonic Phase-Synchronous Bank (1 sin/cos + Chebyshev recurrence)
-        // ====================================================================
-        let c1 = phi.cos();
-        let s1 = phi.sin();
-        let two_c1 = 2.0 * c1;
-        let nyquist_limit = fs * 0.45;
-
-        let mut s_prev2 = 0.0_f32;
-        let mut s_prev1 = s1;
-        let mut harm_sum = 0.0_f32;
-
-        let a1 = eval_formant_envelope(
-            &self.model,
-            freq_hz,
-            dyn_level,
-            self.log_fmin,
-            self.inv_log_span,
-        );
-        harm_sum += a1 * s1;
-
-        for k in 2..=MAX_HARMONICS {
-            let fk = freq_hz * k as f32;
-            if fk >= nyquist_limit {
-                break;
-            }
-            let s_k = two_c1 * s_prev1 - s_prev2;
-            s_prev2 = s_prev1;
-            s_prev1 = s_k;
-
-            let a_k = eval_formant_envelope(
-                &self.model,
-                fk,
-                dyn_level,
-                self.log_fmin,
-                self.inv_log_span,
-            );
-            let nyq_taper = ((nyquist_limit - fk) / 1500.0).clamp(0.0, 1.0);
-            harm_sum += a_k * nyq_taper * s_k;
-        }
-
-        // Nonlinear cuivré / shockwave brass flare & throat growl grit via ADAA1 tanh
-        let cuivre_drive = 1.0
-            + (dyn_level * dyn_level) * 1.15
-            + growl * 0.85 * (0.5 + 0.5 * growl_wave);
-        let brass_tone = self.cuivre_sat.process(harm_sum * 0.34 * cuivre_drive)
-            / (0.72 + 0.28 * cuivre_drive);
-
-        // ====================================================================
-        // 16-Band Shaped Breath Noise + Tongued Chiff + Valve Click
-        // ====================================================================
-        let base_nr = update_noise_weights(&self.model, dyn_level, &mut self.cached_noise_w);
-        let shaped_noise = self.noise_bank.process(white, &self.cached_noise_w);
-        let flutter_air = 1.0 + 0.65 * flutter * (0.5 - 0.5 * flutter_wave);
-        let noise_gain =
-            base_nr * (0.8 + 2.6 * breath_amt) * flutter_air + 0.095 * self.chiff_env;
-
         let valve_click_raw = self.valve_click_svf.process(
             white * self.valve_click_env,
             1950.0,
@@ -829,7 +804,86 @@ impl SympBrassVoice {
         );
         let valve_click = valve_click_raw * 0.035;
 
-        let pre_mute = (brass_tone + shaped_noise * noise_gain * 1.75) * amp_env + valve_click;
+        let pre_mute = if gate < 1e-6 {
+            // Keep draining mute_stage and dc_blocker so resonant mute tails decay naturally!
+            valve_click
+        } else {
+            let valve_dip_scale = 1.0 - 0.24 * self.valve_dip_env;
+            let breath_am = 1.0 + 0.028 * human_drift + 0.06 * vib_wave * vib_depth * vib_env;
+            // Tongued attack momentarily pushes dynamics slightly brighter for authentic brass "ta"
+            let dyn_level = (expr * (0.42 + 0.58 * self.note_velocity) * valve_dip_scale
+                + 0.14 * self.chiff_env * self.note_velocity)
+                .clamp(0.0, 1.0);
+            let amp_env = gate * (0.16 + 0.84 * dyn_level) * breath_am * flutter_am * growl_am;
+
+            // ====================================================================
+            // 48-Harmonic Phase-Synchronous Bank (1 sin/cos + Chebyshev recurrence)
+            // ====================================================================
+            let c1 = phi.cos();
+            let s1 = phi.sin();
+            let two_c1 = 2.0 * c1;
+            let nyquist_limit = fs * 0.45;
+
+            let mut s_prev2 = 0.0_f32;
+            let mut s_prev1 = s1;
+            let mut harm_sum = 0.0_f32;
+
+            let a1 = eval_formant_envelope(
+                &self.model,
+                freq_hz,
+                dyn_level,
+                self.log_fmin,
+                self.inv_log_span,
+            );
+            harm_sum += a1 * s1;
+
+            for k in 2..=MAX_HARMONICS {
+                let fk = freq_hz * k as f32;
+                if fk >= nyquist_limit {
+                    break;
+                }
+                let s_k = two_c1 * s_prev1 - s_prev2;
+                s_prev2 = s_prev1;
+                s_prev1 = s_k;
+
+                let a_k = eval_formant_envelope(
+                    &self.model,
+                    fk,
+                    dyn_level,
+                    self.log_fmin,
+                    self.inv_log_span,
+                );
+                let nyq_taper = ((nyquist_limit - fk) / 1500.0).clamp(0.0, 1.0);
+                harm_sum += a_k * nyq_taper * s_k;
+            }
+
+            // Nonlinear cuivré / shockwave brass flare & throat growl grit via ADAA1 tanh
+            let cuivre_drive =
+                1.0 + (dyn_level * dyn_level) * 1.18 + growl * 0.85 * gr_sig.abs();
+            let brass_sat = self.cuivre_sat.process(harm_sum * 0.34 * cuivre_drive)
+                / (0.72 + 0.28 * cuivre_drive);
+
+            // Dynamic bell brightness filter scaling smoothly with expression (no frozen tone LP)
+            let tone_fc = match self.kind {
+                BrassInstrumentKind::Trombone => 1150.0 + 6800.0 * dyn_level.powf(1.35),
+                BrassInstrumentKind::Trumpet => 1650.0 + 9800.0 * dyn_level.powf(1.25),
+            };
+            let brass_tone =
+                self.tone_svf.process(brass_sat, tone_fc, 0.72, SvfMode::Lp12, fs);
+
+            // ====================================================================
+            // 16-Band Shaped Breath Noise + Velocity-Scaled Tongued Chiff
+            // ====================================================================
+            let base_nr = update_noise_weights(&self.model, dyn_level, &mut self.cached_noise_w);
+            let shaped_noise = self.noise_bank.process(white, &self.cached_noise_w);
+            let flutter_air = 1.0 + 0.65 * flutter * fl_pulse;
+            let chiff_vel = self.chiff_env * (0.35 + 0.65 * self.note_velocity);
+            let noise_gain =
+                base_nr * (0.8 + 2.6 * breath_amt) * flutter_air + 0.095 * chiff_vel;
+
+            (brass_tone + shaped_noise * noise_gain * 1.75) * amp_env + valve_click
+        };
+
         let muted = self
             .mute_stage
             .process(pre_mute, mute_mode, mute_ctrl, self.kind, fs);
@@ -839,6 +893,7 @@ impl SympBrassVoice {
             (clean, room_mix)
         } else {
             self.cuivre_sat.clear();
+            self.tone_svf.clear();
             self.mute_stage.clear();
             self.dc_blocker.clear();
             (0.0, room_mix)
@@ -1319,6 +1374,7 @@ pub struct SympSaxEngine {
     seed: u64,
     rng: DetRng,
     noise_bank: SympNoiseBank,
+    tone_svf: CytomicSvf,
     reed_sat: Adaa1Tanh,
     key_thud_svf: CytomicSvf,
     key_clack_svf: CytomicSvf,
@@ -1374,10 +1430,11 @@ impl SympSaxEngine {
             seed,
             rng: DetRng::new(seed),
             noise_bank: SympNoiseBank::new(fs),
+            tone_svf: CytomicSvf::new(),
             reed_sat: Adaa1Tanh::new(),
             key_thud_svf: CytomicSvf::new(),
             key_clack_svf: CytomicSvf::new(),
-            dc_blocker: SrDcBlocker::new(fs, 18.0),
+            dc_blocker: SrDcBlocker::new(fs, 15.0),
             space: Box::new(FdnSpace::new(fs)),
             log_fmin,
             inv_log_span,
@@ -1416,7 +1473,7 @@ impl SympSaxEngine {
         let fs = sample_rate.max(8000.0);
         self.sample_rate = fs;
         self.noise_bank.set_sample_rate(fs);
-        self.dc_blocker.set_sample_rate(fs, 18.0);
+        self.dc_blocker.set_sample_rate(fs, 15.0);
         *self.space = FdnSpace::new(fs);
         self.expr_sm.set_time_ms(5.0, fs);
         self.vib_depth_sm.set_time_ms(8.0, fs);
@@ -1436,6 +1493,7 @@ impl SympSaxEngine {
     pub fn reset(&mut self) {
         self.rng = DetRng::new(self.seed);
         self.noise_bank.clear();
+        self.tone_svf.clear();
         self.reed_sat.clear();
         self.key_thud_svf.clear();
         self.key_clack_svf.clear();
@@ -1526,7 +1584,7 @@ impl SympSaxEngine {
         if self.active_note == Some(note) {
             self.active_note = None;
             self.key_click_env = 0.45; // Subtle pad release noise
-            self.breath_env.set_time_ms(40.0, self.sample_rate);
+            self.breath_env.set_time_ms(48.0, self.sample_rate);
             self.breath_env.set_target(0.0);
         }
     }
@@ -1623,23 +1681,26 @@ impl SympSaxEngine {
         }
         let vib_wave = (self.vibrato_phase * TAU).sin();
         let vib_env = self.vibrato_onset * self.vibrato_onset;
-        let vib_semi = (vib_wave - 0.28) * vib_depth * 0.24 * vib_env;
+        let vib_semi = (vib_wave - 0.06) * vib_depth * 0.24 * vib_env;
 
-        // 26 Hz Flutter Tongue
-        self.flutter_phase += (26.0 + 1.5 * human_drift) / fs;
+        // Zero-mean Flutter Tongue (~29.3 Hz calibrated conical reed rate, no pitch/level droop)
+        self.flutter_phase += (29.3 + 1.6 * human_drift) / fs;
         if self.flutter_phase >= 1.0 {
             self.flutter_phase -= 1.0;
         }
-        let flutter_wave = (self.flutter_phase * TAU).sin();
-        let flutter_am = 1.0 - flutter * 0.48 * (0.5 + 0.5 * flutter_wave);
+        let fl_cos = (self.flutter_phase * TAU).cos();
+        let fl_pulse = (0.5 - 0.5 * fl_cos).powf(1.3);
+        let fl_centered = fl_pulse - 0.453;
+        let flutter_am = (1.0 - flutter * 0.56 * fl_centered).clamp(0.35, 1.35);
 
-        // 30 Hz Jazz Throat Growl
-        self.growl_phase += (30.0 + 2.8 * human_drift) / fs;
+        // Zero-mean two-harmonic Jazz Throat Growl (~34 Hz, no pitch droop)
+        self.growl_phase += (34.0 + 2.8 * human_drift) / fs;
         if self.growl_phase >= 1.0 {
             self.growl_phase -= 1.0;
         }
-        let growl_wave = (self.growl_phase * TAU).sin();
-        let growl_am = 1.0 - growl * 0.30 * (0.5 + 0.5 * growl_wave);
+        let gr_phi = self.growl_phase * TAU;
+        let gr_sig = 0.65 * gr_phi.sin() + 0.35 * (2.0 * gr_phi).sin();
+        let growl_am = (1.0 + growl * 0.24 * gr_sig).clamp(0.55, 1.45);
 
         // Octave overblow register switch (smooth S-curve transition across 0.4..0.6 -> +12 semi)
         let ob_t = ((overblow - 0.35) / 0.30).clamp(0.0, 1.0);
@@ -1661,95 +1722,104 @@ impl SympSaxEngine {
         let phi = self.phase * TAU;
 
         let gate = self.breath_env.next();
-        if gate < 1e-5 {
-            return (self.dc_blocker.process(key_click), room_mix);
-        }
-
-        let legato_scale = 1.0 - 0.16 * self.legato_dip_env;
-        let breath_am = 1.0 + 0.03 * human_drift + 0.05 * vib_wave * vib_depth * vib_env;
-        // Overblow pushes reed dynamics brighter
-        let dyn_level = (expr * (0.45 + 0.55 * self.note_velocity) * legato_scale
-            + 0.14 * ob_smooth)
-            .clamp(0.0, 1.0);
-        let amp_env = gate * (0.18 + 0.82 * dyn_level) * breath_am * flutter_am * growl_am;
-
-        // Formant shift: 0.0 = 1.0x Tenor, +1.0 = 1.38x brighter/Alto-ish, -1.0 = 0.72x darker/Bari-ish
         let formant_scale = 2.0_f32.powf(0.46 * formant_shift);
 
-        // Even/odd harmonic structure weighting
-        let even_gain = (1.0 + 0.58 * harm_struct).clamp(0.22, 1.65);
-        let odd_gain = (1.0 - 0.36 * harm_struct).clamp(0.35, 1.45);
+        let voice_sig = if gate < 1e-6 {
+            // Drain dynamic tone filter tail smoothly on release (no hard gate cutoff!)
+            let tail = self.tone_svf.process(0.0, 2200.0, 0.72, SvfMode::Lp12, fs);
+            tail + key_click
+        } else {
+            let legato_scale = 1.0 - 0.16 * self.legato_dip_env;
+            let breath_am = 1.0 + 0.03 * human_drift + 0.05 * vib_wave * vib_depth * vib_env;
+            // Overblow pushes reed dynamics brighter
+            let dyn_level = (expr * (0.45 + 0.55 * self.note_velocity) * legato_scale
+                + 0.14 * ob_smooth)
+                .clamp(0.0, 1.0);
+            let amp_env = gate * (0.18 + 0.82 * dyn_level) * breath_am * flutter_am * growl_am;
 
-        // ====================================================================
-        // 48-Harmonic Phase-Synchronous Bank on Real CC0 VCSL TENOR_SAX_MODEL
-        // ====================================================================
-        let c1 = phi.cos();
-        let s1 = phi.sin();
-        let two_c1 = 2.0 * c1;
-        let nyquist_limit = fs * 0.45;
+            // Even/odd harmonic structure weighting
+            let even_gain = (1.0 + 0.58 * harm_struct).clamp(0.22, 1.65);
+            let odd_gain = (1.0 - 0.36 * harm_struct).clamp(0.35, 1.45);
 
-        let mut s_prev2 = 0.0_f32;
-        let mut s_prev1 = s1;
-        let mut harm_sum = 0.0_f32;
+            // ====================================================================
+            // 48-Harmonic Phase-Synchronous Bank on Real CC0 VCSL TENOR_SAX_MODEL
+            // ====================================================================
+            let c1 = phi.cos();
+            let s1 = phi.sin();
+            let two_c1 = 2.0 * c1;
+            let nyquist_limit = fs * 0.45;
 
-        // Fundamental (slightly attenuated during partial overblow onset before full octave lock)
-        let f1_ob_att = 1.0 - 0.35 * (overblow * (1.0 - ob_smooth));
-        let a1 = eval_formant_envelope(
-            &TENOR_SAX_MODEL,
-            freq_hz * formant_scale,
-            dyn_level,
-            self.log_fmin,
-            self.inv_log_span,
-        );
-        harm_sum += a1 * f1_ob_att * s1;
+            let mut s_prev2 = 0.0_f32;
+            let mut s_prev1 = s1;
+            let mut harm_sum = 0.0_f32;
 
-        for k in 2..=MAX_HARMONICS {
-            let fk = freq_hz * k as f32;
-            if fk >= nyquist_limit {
-                break;
-            }
-            let s_k = two_c1 * s_prev1 - s_prev2;
-            s_prev2 = s_prev1;
-            s_prev1 = s_k;
-
-            let a_k = eval_formant_envelope(
+            // Fundamental (slightly attenuated during partial overblow onset before full octave lock)
+            let f1_ob_att = 1.0 - 0.35 * (overblow * (1.0 - ob_smooth));
+            let a1 = eval_formant_envelope(
                 &TENOR_SAX_MODEL,
-                fk * formant_scale,
+                freq_hz * formant_scale,
                 dyn_level,
                 self.log_fmin,
                 self.inv_log_span,
             );
-            let parity_w = if (k & 1) == 0 { even_gain } else { odd_gain };
-            let nyq_taper = ((nyquist_limit - fk) / 1500.0).clamp(0.0, 1.0);
-            harm_sum += a_k * parity_w * nyq_taper * s_k;
-        }
+            harm_sum += a1 * f1_ob_att * s1;
 
-        // Subtle cane-reed & growl saturation
-        let reed_drive = 1.0 + 0.42 * dyn_level + 0.72 * growl * (0.5 + 0.5 * growl_wave);
-        let sax_tone = self.reed_sat.process(harm_sum * 0.40 * reed_drive)
-            / (0.78 + 0.22 * reed_drive);
+            for k in 2..=MAX_HARMONICS {
+                let fk = freq_hz * k as f32;
+                if fk >= nyquist_limit {
+                    break;
+                }
+                let s_k = two_c1 * s_prev1 - s_prev2;
+                s_prev2 = s_prev1;
+                s_prev1 = s_k;
 
-        // ====================================================================
-        // 16-Band Shaped VCSL Residual Breath Noise + Tongued Chiff + Key Click
-        // ====================================================================
-        let base_nr = update_noise_weights(&TENOR_SAX_MODEL, dyn_level, &mut self.cached_noise_w);
-        let shaped_noise = self.noise_bank.process(white, &self.cached_noise_w);
-        let flutter_air = 1.0 + 0.55 * flutter * (0.5 - 0.5 * flutter_wave);
-        let noise_gain = base_nr
-            * (1.0 + 2.8 * breath_boost)
-            * (1.42 - 0.52 * dyn_level)
-            * flutter_air
-            + 0.08 * self.chiff_env
-            + 0.025 * ob_smooth;
+                let a_k = eval_formant_envelope(
+                    &TENOR_SAX_MODEL,
+                    fk * formant_scale,
+                    dyn_level,
+                    self.log_fmin,
+                    self.inv_log_span,
+                );
+                let parity_w = if (k & 1) == 0 { even_gain } else { odd_gain };
+                let nyq_taper = ((nyquist_limit - fk) / 1500.0).clamp(0.0, 1.0);
+                harm_sum += a_k * parity_w * nyq_taper * s_k;
+            }
 
-        let out = self.dc_blocker.process(
-            (sax_tone + shaped_noise * noise_gain * 1.85) * amp_env + key_click,
-        );
+            // Subtle cane-reed & growl saturation
+            let reed_drive = 1.0 + 0.42 * dyn_level + 0.72 * growl * gr_sig.abs();
+            let sax_sat = self.reed_sat.process(harm_sum * 0.40 * reed_drive)
+                / (0.78 + 0.22 * reed_drive);
+
+            // Dynamic expression-driven bell brightness filter (warm subtone at pp, bright brassy at ff)
+            let tone_fc = ((1200.0 + 7400.0 * dyn_level.powf(1.30))
+                * formant_scale.clamp(0.65, 1.45))
+                .clamp(800.0, fs * 0.42);
+            let sax_tone = self.tone_svf.process(sax_sat, tone_fc, 0.72, SvfMode::Lp12, fs);
+
+            // ====================================================================
+            // 16-Band Shaped VCSL Residual Breath Noise + Velocity-Scaled Chiff
+            // ====================================================================
+            let base_nr = update_noise_weights(&TENOR_SAX_MODEL, dyn_level, &mut self.cached_noise_w);
+            let shaped_noise = self.noise_bank.process(white, &self.cached_noise_w);
+            let flutter_air = 1.0 + 0.55 * flutter * fl_pulse;
+            let chiff_vel = self.chiff_env * (0.35 + 0.65 * self.note_velocity);
+            let noise_gain = base_nr
+                * (1.0 + 2.8 * breath_boost)
+                * (1.42 - 0.52 * dyn_level)
+                * flutter_air
+                + 0.08 * chiff_vel
+                + 0.025 * ob_smooth;
+
+            (sax_tone + shaped_noise * noise_gain * 1.85) * amp_env + key_click
+        };
+
+        let out = self.dc_blocker.process(voice_sig);
 
         if out.is_finite() {
             (out, room_mix)
         } else {
             self.reed_sat.clear();
+            self.tone_svf.clear();
             self.dc_blocker.clear();
             (0.0, room_mix)
         }

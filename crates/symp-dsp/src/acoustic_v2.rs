@@ -15,6 +15,8 @@
 //!   - Sample-rate invariant across 44.1 / 48 / 96 kHz, bit-deterministic, finite output (`|y| <= 1.0`).
 
 #[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f32::consts::{PI, TAU};
@@ -347,15 +349,15 @@ impl AcousticV2Preset {
             model: AcousticV2Model::ViolinV2,
             expression: 0.82,
             dynamics: 0.78,
-            vibrato_depth: 0.28,
-            vibrato_rate_hz: 5.6,
-            breath_rosin: 0.24,
-            attack_bite: 0.42,
-            growl_bow_force: 0.48,
+            vibrato_depth: 0.26,
+            vibrato_rate_hz: 5.5,
+            breath_rosin: 0.22,
+            attack_bite: 0.40,
+            growl_bow_force: 0.50,
             formant_shift: 0.0,
-            body_bell_reso: 0.56,
-            legato_glide: 0.18,
-            waveguide_mix: 0.22,
+            body_bell_reso: 0.62,
+            legato_glide: 0.20,
+            waveguide_mix: 0.28,
             room_mix: 0.18,
             master: 0.80,
         },
@@ -367,14 +369,14 @@ impl AcousticV2Preset {
             expression: 0.68,
             dynamics: 0.64,
             vibrato_depth: 0.22,
-            vibrato_rate_hz: 5.1,
-            breath_rosin: 0.18,
-            attack_bite: 0.28,
-            growl_bow_force: 0.36,
-            formant_shift: -0.06,
-            body_bell_reso: 0.64,
-            legato_glide: 0.26,
-            waveguide_mix: 0.18,
+            vibrato_rate_hz: 5.0,
+            breath_rosin: 0.17,
+            attack_bite: 0.26,
+            growl_bow_force: 0.38,
+            formant_shift: -0.07,
+            body_bell_reso: 0.68,
+            legato_glide: 0.28,
+            waveguide_mix: 0.24,
             room_mix: 0.22,
             master: 0.80,
         },
@@ -385,15 +387,15 @@ impl AcousticV2Preset {
             model: AcousticV2Model::ViolinV2,
             expression: 0.74,
             dynamics: 0.70,
-            vibrato_depth: 0.14,
-            vibrato_rate_hz: 5.8,
-            breath_rosin: 0.46,
-            attack_bite: 0.58,
-            growl_bow_force: 0.26,
-            formant_shift: 0.14,
-            body_bell_reso: 0.44,
+            vibrato_depth: 0.12,
+            vibrato_rate_hz: 5.7,
+            breath_rosin: 0.44,
+            attack_bite: 0.56,
+            growl_bow_force: 0.28,
+            formant_shift: 0.16,
+            body_bell_reso: 0.48,
             legato_glide: 0.14,
-            waveguide_mix: 0.34,
+            waveguide_mix: 0.40,
             room_mix: 0.24,
             master: 0.78,
         },
@@ -404,15 +406,15 @@ impl AcousticV2Preset {
             model: AcousticV2Model::CelloV2,
             expression: 0.82,
             dynamics: 0.78,
-            vibrato_depth: 0.26,
-            vibrato_rate_hz: 4.8,
-            breath_rosin: 0.26,
-            attack_bite: 0.44,
+            vibrato_depth: 0.24,
+            vibrato_rate_hz: 4.7,
+            breath_rosin: 0.24,
+            attack_bite: 0.42,
             growl_bow_force: 0.54,
             formant_shift: 0.0,
-            body_bell_reso: 0.62,
-            legato_glide: 0.24,
-            waveguide_mix: 0.22,
+            body_bell_reso: 0.68,
+            legato_glide: 0.26,
+            waveguide_mix: 0.28,
             room_mix: 0.20,
             master: 0.80,
         },
@@ -423,15 +425,15 @@ impl AcousticV2Preset {
             model: AcousticV2Model::CelloV2,
             expression: 0.66,
             dynamics: 0.65,
-            vibrato_depth: 0.20,
-            vibrato_rate_hz: 4.4,
-            breath_rosin: 0.20,
-            attack_bite: 0.30,
+            vibrato_depth: 0.19,
+            vibrato_rate_hz: 4.3,
+            breath_rosin: 0.19,
+            attack_bite: 0.28,
             growl_bow_force: 0.42,
-            formant_shift: -0.05,
-            body_bell_reso: 0.70,
-            legato_glide: 0.30,
-            waveguide_mix: 0.18,
+            formant_shift: -0.06,
+            body_bell_reso: 0.74,
+            legato_glide: 0.32,
+            waveguide_mix: 0.24,
             room_mix: 0.24,
             master: 0.80,
         },
@@ -659,17 +661,23 @@ impl SympatheticString {
     }
 
     #[inline]
-    fn process(&mut self, input: f32, freq_hz: f32, fs: f32) -> f32 {
-        let d = (fs / freq_hz.max(40.0)).clamp(4.0, (SYMP_DELAY_LEN - 4) as f32);
+    fn process(&mut self, input: f32, freq_hz: f32, damp: f32, fs: f32) -> f32 {
+        let f0 = freq_hz.clamp(40.0, fs * 0.25);
+        let lp_fc = (f0 * 18.0).clamp(600.0, fs * 0.38);
+        let pole = lp_pole(lp_fc, fs);
+        let phase_delay = pole / (1.0 - pole).max(0.05);
+        let d = (fs / f0 - phase_delay).clamp(3.0, (SYMP_DELAY_LEN - 4) as f32);
         let fl = d.floor();
         let i0 = self.idx.wrapping_sub(fl as usize) & SYMP_MASK;
         let i1 = self.idx.wrapping_sub(fl as usize + 1) & SYMP_MASK;
         let frac = d - fl;
         let delayed = self.buf[i0] + frac * (self.buf[i1] - self.buf[i0]);
 
-        let pole = lp_pole(2600.0, fs);
         self.lp = (1.0 - pole) * delayed + pole * self.lp;
-        let fb = (self.lp * 0.992 + input * 0.035).clamp(-1.0, 1.0);
+        // Free open-string decay: ~3 * sqrt(f0) dB/s; damped when bowed/fingered
+        let per_period_gain = 10.0_f32.powf(-3.0 * f0.sqrt() / f0 / 20.0);
+        let g = (per_period_gain * (1.0 - 0.45 * damp.clamp(0.0, 1.0))).clamp(0.5, 0.9992);
+        let fb = (self.lp * g + input * 0.032).clamp(-1.0, 1.0);
         self.buf[self.idx] = fb;
         self.idx = (self.idx + 1) & SYMP_MASK;
         self.lp
@@ -754,11 +762,14 @@ struct PhysicalWaveguide {
     delay_sub: ThiranDelayLine,
     dc_block: SrDcBlocker,
     loop_lp: f32,
+    corner_lp: f32,
     loop_sat: Adaa1Tanh,
     cuivre_sat: Adaa1Tanh,
     lip_svf: CytomicSvf,
     body_svf_a: CytomicSvf,
     body_svf_b: CytomicSvf,
+    body_svf_c: CytomicSvf,
+    body_svf_d: CytomicSvf,
     symp_strings: [SympatheticString; 4],
     out_dc: SrDcBlocker,
     env_follow: f32,
@@ -771,11 +782,14 @@ impl PhysicalWaveguide {
             delay_sub: ThiranDelayLine::new(),
             dc_block: SrDcBlocker::new(sample_rate, 15.0),
             loop_lp: 0.0,
+            corner_lp: 0.0,
             loop_sat: Adaa1Tanh::new(),
             cuivre_sat: Adaa1Tanh::new(),
             lip_svf: CytomicSvf::new(),
             body_svf_a: CytomicSvf::new(),
             body_svf_b: CytomicSvf::new(),
+            body_svf_c: CytomicSvf::new(),
+            body_svf_d: CytomicSvf::new(),
             symp_strings: [
                 SympatheticString::new(),
                 SympatheticString::new(),
@@ -797,11 +811,14 @@ impl PhysicalWaveguide {
         self.delay_sub.clear();
         self.dc_block.clear();
         self.loop_lp = 0.0;
+        self.corner_lp = 0.0;
         self.loop_sat.clear();
         self.cuivre_sat.clear();
         self.lip_svf.clear();
         self.body_svf_a.clear();
         self.body_svf_b.clear();
+        self.body_svf_c.clear();
+        self.body_svf_d.clear();
         for s in &mut self.symp_strings {
             s.clear();
         }
@@ -818,55 +835,85 @@ impl PhysicalWaveguide {
         drive_pressure: f32,
         force_or_growl: f32,
         body_reso: f32,
+        formant_shift: f32,
         cuivre_amt: f32,
         white_noise: f32,
     ) -> (f32, f32) {
-        let period = (fs / freq_hz.max(40.0)).clamp(6.0, (MAX_WG_DELAY - 16) as f32);
+        let f0 = freq_hz.max(40.0);
+        let period = (fs / f0).clamp(6.0, (MAX_WG_DELAY - 16) as f32);
 
         let raw = match model {
             AcousticV2Model::ViolinV2 | AcousticV2Model::CelloV2 => {
-                // McIntyre-Schumacher-Woodhouse / Smith bowed-string waveguide
-                let beta = (0.11 + 0.08 * (1.0 - force_or_growl)).clamp(0.06, 0.24);
-                let bridge_d = (period * beta).max(1.6);
-                let neck_d = (period * (1.0 - beta) - 0.5).max(1.6);
-
+                // Calibrated bowed-string waveguide with sul ponticello <-> sul tasto bow position
+                let beta = (0.11 + 0.06 * (0.5 - force_or_growl) - 0.16 * formant_shift)
+                    .clamp(0.045, 0.26);
                 let damp_fc = if model == AcousticV2Model::ViolinV2 {
-                    4200.0 + 3600.0 * drive_pressure
+                    (26.0 * f0 * (0.75 + 0.45 * drive_pressure)).clamp(2400.0, fs * 0.42)
                 } else {
-                    2600.0 + 2400.0 * drive_pressure
+                    (22.0 * f0 * (0.75 + 0.45 * drive_pressure)).clamp(1500.0, fs * 0.40)
                 };
                 let pole = lp_pole(damp_fc, fs);
+                let lp_delay = pole / (1.0 - pole).max(0.05);
+
+                let eff_period = (period - lp_delay - 0.25).max(4.0);
+                let bridge_d = (eff_period * beta).max(1.6);
+                let neck_d = (eff_period - bridge_d).max(1.6);
 
                 let br_raw = self.delay_sub.read_thiran(bridge_d);
                 self.loop_lp = (1.0 - pole) * br_raw + pole * self.loop_lp;
-                let bridge_refl = -0.965 * self.loop_lp;
-                let nut_refl = -0.985 * self.delay_main.read_thiran(neck_d);
+
+                // Physical per-period string decay: loss_r0 * sqrt(f0) dB/s
+                let loss_r0 = if model == AcousticV2Model::ViolinV2 { 3.4 } else { 3.0 };
+                let loss_db = loss_r0 * f0.sqrt() / f0;
+                let half_refl = 10.0_f32.powf(-0.5 * loss_db / 20.0).clamp(0.90, 0.9992);
+                let bridge_refl = -half_refl * self.loop_lp;
+                let nut_refl = -half_refl * self.delay_main.read_thiran(neck_d);
 
                 let v_str = bridge_refl + nut_refl;
-                let v_bow = 0.08 + 0.34 * drive_pressure + 0.015 * white_noise * drive_pressure;
-                let dv = v_bow - v_str;
+                let v_new = if drive_pressure > 1e-4 {
+                    let v_bow =
+                        (0.06 + 0.32 * drive_pressure) * (drive_pressure * 12.0).min(1.0)
+                            + 0.015 * white_noise * drive_pressure;
+                    let dv = v_bow - v_str;
 
-                // Stick-slip friction reflection coefficient
-                let slope = 4.6 - 3.2 * force_or_growl;
-                let x = (slope * dv + 0.001).abs() + 0.75;
-                let x2 = x * x;
-                let mu = (1.0 / (x2 * x2)).clamp(0.01, 0.98);
-                let v_new = self.loop_sat.process(self.dc_block.process(dv * mu));
+                    // Stick-slip friction reflection coefficient
+                    let slope = 4.6 - 3.2 * force_or_growl;
+                    let x = (slope * dv + 0.001).abs() + 0.75;
+                    let x2 = x * x;
+                    let mu = (1.0 / (x2 * x2)).clamp(0.01, 0.98) * (drive_pressure * 8.0).min(1.0);
+                    let raw_new = self.loop_sat.process(self.dc_block.process(dv * mu));
+
+                    // Bow-position & bow-pressure Helmholtz corner-rounding LP
+                    let kc = (13.0
+                        * 3.0_f32.powf(force_or_growl - 0.5)
+                        * (0.11 / beta).powf(1.1))
+                    .clamp(2.5, 0.30 * fs / f0);
+                    let cp = lp_pole((kc * f0).clamp(400.0, fs * 0.38), fs);
+                    self.corner_lp = (1.0 - cp) * raw_new + cp * self.corner_lp;
+                    self.corner_lp
+                } else {
+                    self.corner_lp *= sr_decay(0.004, fs);
+                    0.0
+                };
 
                 self.delay_main.push((bridge_refl + v_new).clamp(-1.5, 1.5));
                 self.delay_sub.push((nut_refl + v_new).clamp(-1.5, 1.5));
 
-                // Wooden body Helmholtz (A0) + main wood (B1+) formants
-                let (f_a0, f_b1) = if model == AcousticV2Model::ViolinV2 {
-                    (280.0, 540.0)
+                // Calibrated 4-formant wooden body: Helmholtz A0, B1-, B1+, and Bridge Hill
+                let f_scale = (1.0 + 0.35 * formant_shift).clamp(0.70, 1.45);
+                let (f_a0, f_b1m, f_b1p, f_bh) = if model == AcousticV2Model::ViolinV2 {
+                    (276.0 * f_scale, 464.0 * f_scale, 538.0 * f_scale, 2480.0 * f_scale)
                 } else {
-                    (105.0, 225.0)
+                    (100.0 * f_scale, 184.0 * f_scale, 265.0 * f_scale, 1180.0 * f_scale)
                 };
-                let b_out = self.delay_sub.last();
-                let res_a = self.body_svf_a.process(b_out, f_a0, 3.4, SvfMode::Bp12, fs);
-                let res_b = self.body_svf_b.process(b_out, f_b1, 2.8, SvfMode::Bp12, fs);
+                let beta_comp = (beta / 0.11).clamp(0.55, 1.85);
+                let b_out = self.delay_sub.last() * beta_comp;
+                let res_a0 = self.body_svf_a.process(b_out, f_a0, 8.0, SvfMode::Bp12, fs);
+                let res_b1m = self.body_svf_b.process(b_out, f_b1m, 7.5, SvfMode::Bp12, fs);
+                let res_b1p = self.body_svf_c.process(b_out, f_b1p, 7.5, SvfMode::Bp12, fs);
+                let res_bh = self.body_svf_d.process(b_out, f_bh, 2.3, SvfMode::Bp12, fs);
 
-                // Sympathetic open strings
+                // Sympathetic open strings (auto-damped when bowing near that open string)
                 let open_freqs: [f32; 4] = if model == AcousticV2Model::ViolinV2 {
                     [196.0, 293.66, 440.0, 659.25] // G3, D4, A4, E5
                 } else {
@@ -874,9 +921,16 @@ impl PhysicalWaveguide {
                 };
                 let mut symp_sum = 0.0_f32;
                 for i in 0..4 {
-                    symp_sum += self.symp_strings[i].process(b_out, open_freqs[i], fs);
+                    let ratio = (f0 / open_freqs[i]).max(open_freqs[i] / f0);
+                    let damp = if drive_pressure > 0.01 && ratio < 1.04 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    symp_sum += self.symp_strings[i].process(b_out, open_freqs[i], damp, fs);
                 }
-                b_out * 0.55 + (res_a * 0.65 + res_b * 0.55 + symp_sum * 0.22) * body_reso
+                let body_sum = res_a0 * 0.52 + res_b1m * 0.34 + res_b1p * 0.42 + res_bh * 0.30;
+                b_out * 0.45 + (body_sum + symp_sum * 0.24) * body_reso
             }
             AcousticV2Model::TrumpetV2 | AcousticV2Model::TromboneV2 => {
                 // Cook/Scavone lip-reed pressure-controlled brass waveguide
@@ -891,11 +945,13 @@ impl PhysicalWaveguide {
                 self.loop_lp = (1.0 - pole) * bore_raw + pole * self.loop_lp;
                 let p_bore = 0.86 * self.loop_lp;
 
-                let p_mouth = (0.35 + 0.65 * drive_pressure) * (1.0 + 0.03 * white_noise);
+                let breath_gate = (drive_pressure * 16.0).min(1.0);
+                let p_mouth =
+                    (0.35 + 0.65 * drive_pressure) * breath_gate * (1.0 + 0.03 * white_noise);
                 let dp = p_mouth - p_bore;
 
                 // Resonant lip valve tuned to f0 (slight tension offset from force_or_growl)
-                let lip_fc = freq_hz * (0.94 + 0.14 * force_or_growl);
+                let lip_fc = f0 * (0.94 + 0.14 * force_or_growl);
                 let lip_pos = self.lip_svf.process(dp, lip_fc, 6.5, SvfMode::Bp12, fs);
                 let area = (lip_pos * lip_pos * 2.2).clamp(0.0, 1.0);
                 let scattered = area * p_mouth + (1.0 - area) * p_bore;
@@ -929,7 +985,9 @@ impl PhysicalWaveguide {
 
                 let temp = -0.93 * self.loop_lp;
                 let p_bore = temp - self.delay_sub.read_thiran(d1);
-                let p_mouth = (0.45 + 0.55 * drive_pressure) * (1.0 + 0.04 * white_noise);
+                let breath_gate = (drive_pressure * 16.0).min(1.0);
+                let p_mouth =
+                    (0.45 + 0.55 * drive_pressure) * breath_gate * (1.0 + 0.04 * white_noise);
                 let dp = p_mouth - p_bore;
 
                 // Reed reflection table with embouchure stiffness
@@ -1032,6 +1090,7 @@ pub struct SympAcousticV2Engine {
     phase: f32,
     vibrato_phase: f32,
     vibrato_onset: f32,
+    vib_wander_phase: f32,
     growl_phase: f32,
     human_drift_lp: f32,
 
@@ -1095,6 +1154,7 @@ impl SympAcousticV2Engine {
             phase: 0.0,
             vibrato_phase: 0.0,
             vibrato_onset: 0.0,
+            vib_wander_phase: 0.0,
             growl_phase: 0.0,
             human_drift_lp: 0.0,
             attack_transient_env: 0.0,
@@ -1189,6 +1249,7 @@ impl SympAcousticV2Engine {
         self.phase = 0.0;
         self.vibrato_phase = 0.0;
         self.vibrato_onset = 0.0;
+        self.vib_wander_phase = 0.0;
         self.growl_phase = 0.0;
         self.human_drift_lp = 0.0;
         self.attack_transient_env = 0.0;
@@ -1251,7 +1312,13 @@ impl SympAcousticV2Engine {
             self.key_or_valve_env = 1.0;
             self.vibrato_onset *= 0.45;
         } else {
-            self.pitch_smoother.reset(self.target_midi);
+            // Smooth 5 ms pitch glide if previous note is still ringing in release tail (zero click)
+            if self.gate_env.current() > 0.005 || self.waveguide.env_follow > 1e-3 {
+                self.pitch_smoother.set_time_ms(5.0, self.sample_rate);
+                self.pitch_smoother.set_target(self.target_midi);
+            } else {
+                self.pitch_smoother.reset(self.target_midi);
+            }
             self.scoop_env = match self.model {
                 AcousticV2Model::TrumpetV2 | AcousticV2Model::TromboneV2 => 0.85,
                 AcousticV2Model::TenorSaxV2 => 0.90,
@@ -1376,7 +1443,8 @@ impl SympAcousticV2Engine {
         let white = self.rng.next_bipolar();
         let drift_pole = lp_pole(1.8, fs);
         self.human_drift_lp = (1.0 - drift_pole) * white + drift_pole * self.human_drift_lp;
-        let human_drift = (self.human_drift_lp * 14.0).clamp(-1.0, 1.0);
+        // Scale white-noise LP RMS by sqrt(fs / 48k) for 48k/96k sample-rate invariance
+        let human_drift = (self.human_drift_lp * 14.0 * (fs / 48_000.0).sqrt()).clamp(-1.0, 1.0);
 
         // Sample-rate-invariant transient envelope decays
         self.scoop_env *= sr_decay(0.038, fs);
@@ -1384,21 +1452,27 @@ impl SympAcousticV2Engine {
         self.legato_dip_env *= sr_decay(0.032, fs);
         self.key_or_valve_env *= sr_decay(0.005, fs);
 
-        // Coupled vibrato onset + CC11 bloom
+        // Coupled vibrato onset + CC11 bloom with natural pre-delay & subtle depth/rate wander
         if self.active_note.is_some() {
-            let onset_s = if self.model.is_string() { 0.28 } else { 0.34 };
+            let onset_s = if self.model.is_string() { 0.32 } else { 0.34 };
             self.vibrato_onset = (self.vibrato_onset + 1.0 / (onset_s * fs)).min(1.0);
         } else {
-            self.vibrato_onset = (self.vibrato_onset - 1.0 / (0.09 * fs)).max(0.0);
+            self.vibrato_onset = (self.vibrato_onset - 1.0 / (0.10 * fs)).max(0.0);
         }
+        self.vib_wander_phase += 0.53 / fs;
+        if self.vib_wander_phase >= 1.0 {
+            self.vib_wander_phase -= 1.0;
+        }
+        let vib_depth_wander = 1.0 + 0.14 * (self.vib_wander_phase * 0.7 * TAU).cos();
         self.vibrato_phase += (vib_rate + 0.18 * human_drift) / fs;
         if self.vibrato_phase >= 1.0 {
             self.vibrato_phase -= 1.0;
         }
         let vib_wave = (self.vibrato_phase * TAU).sin();
-        let vib_env = self.vibrato_onset * self.vibrato_onset;
+        let vib_u = ((self.vibrato_onset - 0.14) / 0.86).clamp(0.0, 1.0);
+        let vib_env = vib_u * vib_u * (3.0 - 2.0 * vib_u);
         // Vibrato blooms slightly with CC11 expression
-        let vib_bloom = 0.75 + 0.45 * expr;
+        let vib_bloom = (0.75 + 0.45 * expr) * vib_depth_wander;
         let vib_semi = match self.model {
             AcousticV2Model::TenorSaxV2 => (vib_wave - 0.22) * vib_depth * 0.20 * vib_env * vib_bloom,
             AcousticV2Model::ViolinV2 | AcousticV2Model::CelloV2 => {
@@ -1438,7 +1512,7 @@ impl SympAcousticV2Engine {
         }
 
         let gate = self.gate_env.next();
-        if gate < 1e-5 {
+        if gate < 1e-5 && self.waveguide.env_follow < 1e-5 {
             return 0.0;
         }
 
@@ -1463,6 +1537,7 @@ impl SympAcousticV2Engine {
             dyn_level * gate,
             growl_force,
             body_reso,
+            formant_shift,
             cuivre_amt,
             white,
         );
@@ -1569,7 +1644,8 @@ impl SympAcousticV2Engine {
 
         // Hybrid fusion: measured harmonic formant bank + physical waveguide + shaped residual noise
         let breath_am = 1.0 + 0.025 * human_drift + 0.04 * vib_wave * vib_depth * vib_env;
-        let amp_env = gate * (0.16 + 0.84 * dyn_level) * breath_am * growl_mod;
+        let dyn_gain = (0.16 + 0.84 * dyn_level) * breath_am * growl_mod;
+        let amp_env = gate * dyn_gain;
 
         // Subtle micro-modulation from physical waveguide envelope adds organic life
         let wg_life = 1.0 + 0.06 * (wg_env - 0.15).clamp(-0.15, 0.25);
@@ -1581,7 +1657,15 @@ impl SympAcousticV2Engine {
         };
         let noise_component = shaped_noise * noise_gain + trans_burst * trans_gain;
 
-        let out = (harm_component + wg_component + noise_component) * amp_env + mech_click;
+        // On bowed strings, let the physical waveguide + sympathetic open strings ring out
+        // freely after bow-lift instead of hard-gating the release tail.
+        let out = if self.model.is_string() {
+            (harm_component + noise_component) * amp_env
+                + wg_component * dyn_gain * gate.max(0.65)
+                + mech_click
+        } else {
+            (harm_component + wg_component + noise_component) * amp_env + mech_click
+        };
         if out.is_finite() {
             out
         } else {
@@ -1973,6 +2057,49 @@ mod tests {
                 (got - expected).abs() < 1e-5,
                 "Param {} mismatch: expected {expected}, got {got}",
                 spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn strings_release_ring_out_naturally_without_hard_gate() {
+        for &model in &[AcousticV2Model::ViolinV2, AcousticV2Model::CelloV2] {
+            let mut eng = SympAcousticV2Engine::new(48_000.0, model);
+            eng.set_param(12, 0.0); // dry room so we test direct string/sympathetic ring-out
+            let mut l = [0.0_f32; 64];
+            let mut r = [0.0_f32; 64];
+            let on = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn {
+                    note: if model == AcousticV2Model::ViolinV2 { 69 } else { 50 },
+                    velocity: 0.85,
+                },
+            }];
+            let off = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOff {
+                    note: if model == AcousticV2Model::ViolinV2 { 69 } else { 50 },
+                },
+            }];
+            let mut tail_energy = 0.0_f32;
+            for blk in 0..420 {
+                let evs: &[SympEvent] = match blk {
+                    0 => &on,
+                    200 => &off,
+                    _ => &[],
+                };
+                eng.process(evs, &mut l, &mut r);
+                if (290..380).contains(&blk) {
+                    for (&sl, &sr) in l.iter().zip(r.iter()) {
+                        assert!(sl.is_finite() && sr.is_finite());
+                        tail_energy += sl * sl + sr * sr;
+                    }
+                }
+            }
+            assert!(
+                tail_energy > 1e-6,
+                "Model {:?} expected natural dry string/sympathetic release tail, got {tail_energy}",
+                model
             );
         }
     }

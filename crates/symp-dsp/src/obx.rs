@@ -18,7 +18,8 @@
 //! - Exact sample-rate-invariant time constants (`exp(-1 / (tau * fs))`)
 //! - Bit-deterministic (`DetRng`), zero NaNs/Infs, bounded output (`peak <= 1.0`)
 
-use alloc::{boxed::Box};
+#[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
@@ -47,6 +48,9 @@ const VOICE_CUTOFF_PROFILE: [f32; OBX_MAX_VOICES] = [
 ];
 const VOICE_PAN_PROFILE: [f32; OBX_MAX_VOICES] = [
     -1.00, 1.00, -0.72, 0.72, -0.44, 0.44, -0.18, 0.18,
+];
+const VOICE_ENV_PROFILE: [f32; OBX_MAX_VOICES] = [
+    -0.032, 0.026, -0.018, 0.035, -0.024, 0.014, 0.029, -0.028,
 ];
 
 // ============================================================================
@@ -849,6 +853,53 @@ impl AdsrEnv {
     }
 }
 
+/// Slow deterministic per-voice analog thermal drift (smooth random walk in `[-1, 1]`).
+#[derive(Debug, Clone, Copy)]
+struct ObxThermalDrift {
+    value: f32,
+    target: f32,
+    phase: f32,
+    rate_hz: f32,
+    init_value: f32,
+    init_target: f32,
+    init_phase: f32,
+}
+
+impl ObxThermalDrift {
+    fn new(rng: &mut DetRng) -> Self {
+        let init_value = rng.next_bipolar() * 0.25;
+        let init_target = rng.next_bipolar() * 0.5;
+        let init_phase = (rng.next_bipolar() * 0.5 + 0.5) * 0.99;
+        Self {
+            value: init_value,
+            target: init_target,
+            phase: init_phase,
+            rate_hz: 0.12 + (rng.next_bipolar() * 0.5 + 0.5) * 0.18,
+            init_value,
+            init_target,
+            init_phase,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.value = self.init_value;
+        self.target = self.init_target;
+        self.phase = self.init_phase;
+    }
+
+    #[inline]
+    fn next(&mut self, sr: f32, rng: &mut DetRng) -> f32 {
+        self.phase += self.rate_hz / sr;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+            self.target = rng.next_bipolar();
+        }
+        let c = exp_coeff(0.90, sr);
+        self.value += c * (self.target - self.value);
+        self.value
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ObxVoice {
     active: bool,
@@ -861,10 +912,11 @@ struct ObxVoice {
     amp_env: AdsrEnv,
     filt_env: AdsrEnv,
     filter: ObxMorphFilter,
+    drift: ObxThermalDrift,
 }
 
 impl ObxVoice {
-    const fn new() -> Self {
+    fn new(rng: &mut DetRng) -> Self {
         Self {
             active: false,
             gate: false,
@@ -876,6 +928,7 @@ impl ObxVoice {
             amp_env: AdsrEnv::new(),
             filt_env: AdsrEnv::new(),
             filter: ObxMorphFilter::new(),
+            drift: ObxThermalDrift::new(rng),
         }
     }
 
@@ -888,16 +941,19 @@ impl ObxVoice {
         self.amp_env.reset();
         self.filt_env.reset();
         self.filter.clear();
+        self.drift.reset();
     }
 }
 
-/// Zero-allocation stereo BBD-style analog chorus.
+/// Zero-allocation stereo BBD-style analog chorus with warm reconstruction lowpass.
 #[derive(Clone)]
 struct ObxStereoChorus {
     buf_l: [f32; CHORUS_BUF_LEN],
     buf_r: [f32; CHORUS_BUF_LEN],
     idx: usize,
     lfo_phase: f32,
+    lp_l: f32,
+    lp_r: f32,
 }
 
 impl ObxStereoChorus {
@@ -907,6 +963,8 @@ impl ObxStereoChorus {
             buf_r: [0.0; CHORUS_BUF_LEN],
             idx: 0,
             lfo_phase: 0.0,
+            lp_l: 0.0,
+            lp_r: 0.0,
         }
     }
 
@@ -915,6 +973,8 @@ impl ObxStereoChorus {
         self.buf_r.fill(0.0);
         self.idx = 0;
         self.lfo_phase = 0.0;
+        self.lp_l = 0.0;
+        self.lp_r = 0.0;
     }
 
     #[inline]
@@ -944,8 +1004,15 @@ impl ObxStereoChorus {
         let d_l = (base_ms + depth_ms * s1) * 0.001 * sr;
         let d_r = (base_ms + depth_ms * s2) * 0.001 * sr;
 
-        let wet_l = Self::read_linear(&self.buf_l, self.idx, d_l);
-        let wet_r = Self::read_linear(&self.buf_r, self.idx, d_r);
+        let raw_l = Self::read_linear(&self.buf_l, self.idx, d_l);
+        let raw_r = Self::read_linear(&self.buf_r, self.idx, d_r);
+
+        // Authentic BBD reconstruction lowpass (~9.8 kHz, sample-rate invariant)
+        let lp_a = (-TAU * 9800.0 / sr.max(8000.0)).exp().clamp(0.05, 0.98);
+        self.lp_l = (1.0 - lp_a) * raw_l + lp_a * self.lp_l;
+        self.lp_r = (1.0 - lp_a) * raw_r + lp_a * self.lp_r;
+        let wet_l = self.lp_l;
+        let wet_r = self.lp_r;
 
         self.idx = (self.idx + 1) & CHORUS_BUF_MASK;
 
@@ -981,6 +1048,7 @@ pub struct SympObxEngine {
     mod_wheel: f32,
     lfo_phase: f32,
     rng: DetRng,
+    rng_init: DetRng,
 
     chorus: Box<ObxStereoChorus>,
     plate: Box<PlateReverb>,
@@ -991,6 +1059,9 @@ pub struct SympObxEngine {
 impl SympObxEngine {
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(8000.0);
+        let mut rng = DetRng::new(0x0B08_594D_5001_0001);
+        let voices = core::array::from_fn(|_| ObxVoice::new(&mut rng));
+        let rng_init = rng.clone();
         let mut engine = Self {
             sample_rate: sr,
             preset_index: 0,
@@ -1002,12 +1073,13 @@ impl SympObxEngine {
             sm_xmod: Smoother::new(0.0, 8.0, sr),
             sm_osc_mix: Smoother::new(0.5, 8.0, sr),
             sm_master: Smoother::new(0.78, 8.0, sr),
-            voices: [ObxVoice::new(); OBX_MAX_VOICES],
+            voices,
             voice_counter: 0,
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
             lfo_phase: 0.0,
-            rng: DetRng::new(0x0B08_594D_5001_0001),
+            rng,
+            rng_init,
             chorus: Box::new(ObxStereoChorus::new()),
             plate: Box::new(PlateReverb::new(sr)),
             dc_l: SrDcBlocker::new(sr, 15.0),
@@ -1256,7 +1328,14 @@ impl SympInstrument for SympObxEngine {
         self.pitch_bend_semi = 0.0;
         self.mod_wheel = 0.0;
         self.lfo_phase = 0.0;
-        self.rng = DetRng::new(0x0B08_594D_5001_0001);
+        self.rng = self.rng_init.clone();
+        self.sm_osc_mix.reset(self.params[2]);
+        self.sm_pw.reset(self.params[5]);
+        self.sm_xmod.reset(self.params[6]);
+        self.sm_morph.reset(self.params[10]);
+        self.sm_cutoff.reset(self.params[13]);
+        self.sm_reso.reset(self.params[14]);
+        self.sm_master.reset(self.params[30]);
         self.chorus.clear();
         self.plate.clear();
         self.dc_l.clear();
@@ -1268,38 +1347,37 @@ impl SympInstrument for SympObxEngine {
         let sr = self.sample_rate;
         let mut ev_idx = 0usize;
 
-        let osc1_wave = ObxWave::from_u32(self.params[0] as u32);
-        let osc2_wave = ObxWave::from_u32(self.params[1] as u32);
-        let osc2_semi = self.params[3];
-        let detune_cents = self.params[4];
-        let hard_sync = self.params[7] >= 0.5;
-        let voice_spread = self.params[8];
-        let pan_spread = self.params[9];
-        let filter_bp = self.params[11] >= 0.5;
-        let filter_4pole = self.params[12] >= 0.5;
-        let filt_env_amt = self.params[15];
-        let drive = self.params[16];
-        let amp_a = self.params[17];
-        let amp_d = self.params[18];
-        let amp_s = self.params[19];
-        let amp_r = self.params[20];
-        let filt_a = self.params[21];
-        let filt_d = self.params[22];
-        let filt_s = self.params[23];
-        let filt_r = self.params[24];
-        let lfo_rate = self.params[25];
-        let lfo_depth = self.params[26];
-        let lfo_target = ObxLfoTarget::from_u32(self.params[27] as u32);
-        let chorus_mix = self.params[28];
-        let reverb_mix = self.params[29];
-
-        let osc2_ratio_base = 2.0_f32.powf((osc2_semi + detune_cents * 0.01) / 12.0);
-
         for i in 0..n {
             while ev_idx < events.len() && (events[ev_idx].sample_offset as usize) <= i {
                 self.handle_event(events[ev_idx].kind);
                 ev_idx += 1;
             }
+
+            let osc1_wave = ObxWave::from_u32(self.params[0] as u32);
+            let osc2_wave = ObxWave::from_u32(self.params[1] as u32);
+            let osc2_semi = self.params[3];
+            let detune_cents = self.params[4];
+            let hard_sync = self.params[7] >= 0.5;
+            let voice_spread = self.params[8];
+            let pan_spread = self.params[9];
+            let filter_bp = self.params[11] >= 0.5;
+            let filter_4pole = self.params[12] >= 0.5;
+            let filt_env_amt = self.params[15];
+            let drive = self.params[16];
+            let amp_a = self.params[17];
+            let amp_d = self.params[18];
+            let amp_s = self.params[19];
+            let amp_r = self.params[20];
+            let filt_a = self.params[21];
+            let filt_d = self.params[22];
+            let filt_s = self.params[23];
+            let filt_r = self.params[24];
+            let lfo_rate = self.params[25];
+            let lfo_depth = self.params[26];
+            let lfo_target = ObxLfoTarget::from_u32(self.params[27] as u32);
+            let chorus_mix = self.params[28];
+            let reverb_mix = self.params[29];
+            let osc2_ratio_base = 2.0_f32.powf((osc2_semi + detune_cents * 0.01) / 12.0);
 
             let osc_mix = self.sm_osc_mix.next();
             let base_pw = self.sm_pw.next();
@@ -1325,6 +1403,7 @@ impl SympInstrument for SympObxEngine {
             };
 
             let pw = (base_pw + lfo_pw_mod).clamp(0.05, 0.95);
+            let tol = 0.20 + 0.80 * voice_spread;
             let mut sum_l = 0.0_f32;
             let mut sum_r = 0.0_f32;
 
@@ -1334,16 +1413,22 @@ impl SympInstrument for SympObxEngine {
                     continue;
                 }
 
-                let amp = v.amp_env.next(amp_a, amp_d, amp_s, amp_r, sr);
-                let fenv = v.filt_env.next(filt_a, filt_d, filt_s, filt_r, sr);
+                let env_scale = 1.0 + VOICE_ENV_PROFILE[v_idx] * tol;
+                let amp = v
+                    .amp_env
+                    .next(amp_a * env_scale, amp_d * env_scale, amp_s, amp_r * env_scale, sr);
+                let fenv = v
+                    .filt_env
+                    .next(filt_a * env_scale, filt_d * env_scale, filt_s, filt_r * env_scale, sr);
 
                 if v.amp_env.is_idle() {
                     v.active = false;
                     continue;
                 }
 
-                // Per-voice vintage detune spread (±18 cents max) + pitch bend + LFO vibrato
-                let spread_cents = VOICE_DETUNE_PROFILE[v_idx] * voice_spread * 18.0;
+                // Per-voice vintage detune spread (±18 cents max) + organic thermal drift
+                let drift = v.drift.next(sr, &mut self.rng) * tol;
+                let spread_cents = VOICE_DETUNE_PROFILE[v_idx] * voice_spread * 18.0 + drift * 3.5;
                 let note_f = v.note as f32
                     + self.pitch_bend_semi
                     + lfo_pitch_semi
@@ -1353,7 +1438,12 @@ impl SympInstrument for SympObxEngine {
                 let dt2 = (f2 / sr).clamp(1e-6, 0.46);
 
                 // Render Osc 2 first so it can drive audio-rate X-Mod into Osc 1
-                let osc2_sig = render_wave(osc2_wave, v.phase2, dt2, pw);
+                let mut osc2_sig = render_wave(osc2_wave, v.phase2, dt2, pw);
+                if hard_sync {
+                    // Smooth Hann window across master cycle suppresses hard-sync edge aliasing
+                    let sync_win = 0.5 * (1.0 - (v.phase1 * TAU).cos());
+                    osc2_sig *= sync_win;
+                }
 
                 // Audio-rate X-Mod (Osc 2 -> Osc 1 frequency)
                 let f1 = (f1_base * (1.0 + x_mod * 1.35 * osc2_sig)).clamp(10.0, sr * 0.46);
@@ -1386,9 +1476,9 @@ impl SympInstrument for SympObxEngine {
 
                 let osc_sum = osc1_sig * (1.0 - osc_mix) + osc2_sig * osc_mix;
 
-                // Keyboard tracking + per-voice analog cutoff variance + Filter Env + LFO
+                // Keyboard tracking + per-voice analog cutoff variance + organic drift + Filter Env + LFO
                 let kbd_oct = ((v.note as f32 - 60.0) / 12.0) * 0.35;
-                let voice_fc_scale = 1.0 + VOICE_CUTOFF_PROFILE[v_idx] * voice_spread;
+                let voice_fc_scale = 1.0 + VOICE_CUTOFF_PROFILE[v_idx] * tol + drift * 0.025;
                 let mod_oct = fenv * filt_env_amt * 5.5 + lfo_filt_oct + kbd_oct;
                 let cutoff = (base_cutoff * voice_fc_scale * 2.0_f32.powf(mod_oct))
                     .clamp(20.0, sr * 0.44);
@@ -1445,8 +1535,6 @@ impl SympInstrument for SympObxEngine {
 
 #[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
-    use std::{boxed::Box};
     use super::*;
 
     #[test]
@@ -1593,5 +1681,56 @@ mod tests {
         assert!(rms48 > 0.01 && rms96 > 0.01);
         let ratio = (rms48 / rms96).max(rms96 / rms48);
         assert!(ratio < 1.5, "Sample rate RMS diverged: rms48={rms48}, rms96={rms96}");
+    }
+
+    #[test]
+    fn obx_reset_determinism_and_prime_block_invariance() {
+        let sr = 48_000.0_f32;
+        let total = 1024usize;
+        let evs = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.88 } },
+            SympEvent { sample_offset: 137, kind: SympEventKind::NoteOn { note: 67, velocity: 0.82 } },
+            SympEvent { sample_offset: 401, kind: SympEventKind::ControlChange { cc: 74, value: 0.65 } },
+            SympEvent { sample_offset: 709, kind: SympEventKind::NoteOff { note: 60 } },
+        ];
+
+        // 1) Bit-determinism across reset()
+        let mut eng = Box::new(SympObxEngine::new(sr));
+        eng.load_preset(10); // Sync Lead (exercises windowed hard sync + thermal drift)
+        let (mut l1, mut r1) = (vec![0.0; total], vec![0.0; total]);
+        let (mut l2, mut r2) = (vec![0.0; total], vec![0.0; total]);
+        eng.process(&evs, &mut l1, &mut r1);
+        eng.reset();
+        eng.load_preset(10);
+        eng.process(&evs, &mut l2, &mut r2);
+        assert_eq!(l1, l2, "OB-X L not bit-deterministic across reset()");
+        assert_eq!(r1, r2, "OB-X R not bit-deterministic across reset()");
+
+        // 2) Prime block-size invariance
+        let mut a = Box::new(SympObxEngine::new(sr));
+        let mut b = Box::new(SympObxEngine::new(sr));
+        a.load_preset(1);
+        b.load_preset(1);
+        let (mut al, mut ar) = (vec![0.0; total], vec![0.0; total]);
+        let (mut bl, mut br) = (vec![0.0; total], vec![0.0; total]);
+        a.process(&evs, &mut al, &mut ar);
+        let primes = [1usize, 3, 7, 13, 37, 113, 257];
+        let mut pos = 0;
+        let mut pi = 0;
+        while pos < total {
+            let len = primes[pi % primes.len()].min(total - pos);
+            pi += 1;
+            let sub: Vec<SympEvent> = evs
+                .iter()
+                .filter(|e| (e.sample_offset as usize) >= pos && (e.sample_offset as usize) < pos + len)
+                .map(|e| SympEvent { sample_offset: e.sample_offset - pos as u32, kind: e.kind })
+                .collect();
+            b.process(&sub, &mut bl[pos..pos + len], &mut br[pos..pos + len]);
+            pos += len;
+        }
+        for i in 0..total {
+            assert!((al[i] - bl[i]).abs() <= 1e-6);
+            assert!((ar[i] - br[i]).abs() <= 1e-6);
+        }
     }
 }

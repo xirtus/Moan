@@ -7,6 +7,7 @@
 //! - Sample-rate-invariant envelopes, filters, and delay lines
 //! - Clean peak <= 1.0 via `Adaa1Tanh` + `soft_limit`, 0 NaNs/Infs
 
+#[allow(unused_imports)]
 use alloc::{boxed::Box, vec, vec::Vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
@@ -914,12 +915,30 @@ impl SympFm6Engine {
 /// Circular membrane Bessel J_mn modal frequency ratios (J01, J11, J21, J02).
 const BESSEL_RATIOS: [f32; 4] = [1.0, 1.593, 2.135, 2.295];
 
-/// 6 inharmonic metallic square-wave frequencies for Hi-Hat cluster (Hz).
-const HAT_METAL_HZ: [f32; 6] = [263.0, 400.0, 421.0, 474.0, 587.0, 845.0];
+/// 24 inharmonic B20 bronze modal partials for Hi-Hat: `(freq_hz, rel_gain, rel_decay)`.
+/// Includes close beating pairs for authentic metallic shimmer without broadband hiss.
+const HAT_MODES_N: usize = 24;
+const HAT_BRONZE_MODES: [(f32, f32, f32); HAT_MODES_N] = [
+    (1391.0, 0.24, 1.15), (1498.0, 0.22, 1.10), (2113.0, 0.36, 1.05), (2269.0, 0.34, 1.02),
+    (2310.0, 0.32, 1.00), (2844.0, 0.44, 0.96), (3357.0, 0.48, 0.94), (3548.0, 0.46, 0.92),
+    (3950.0, 0.60, 0.90), (4184.0, 0.68, 0.88), (4220.0, 0.64, 0.86), (4757.0, 0.74, 0.84),
+    (5172.0, 0.78, 0.82), (5714.0, 0.84, 0.78), (5875.0, 0.88, 0.76), (5957.0, 0.86, 0.75),
+    (6287.0, 0.90, 0.72), (6707.0, 0.95, 0.70), (6890.0, 0.92, 0.68), (7544.0, 0.96, 0.65),
+    (8361.0, 1.00, 0.60), (8943.0, 0.92, 0.56), (10240.0, 0.82, 0.50), (11860.0, 0.68, 0.44),
+];
 
-/// 10 inharmonic B20 bronze plate frequencies for Crash Cymbal (Hz).
-const CRASH_MODES_HZ: [f32; 10] = [
-    342.0, 518.0, 743.0, 1029.0, 1487.0, 2113.0, 2971.0, 4127.0, 5563.0, 7321.0,
+/// 32 inharmonic B20 bronze plate partials for Crash Cymbal: `(freq_hz, rel_gain, rel_decay)`.
+/// Dense beating doublet clusters create realistic bronze wash & stereo shimmer without hiss.
+const CRASH_MODES_N: usize = 32;
+const CRASH_BRONZE_MODES: [(f32, f32, f32); CRASH_MODES_N] = [
+    (342.0, 0.32, 1.25),  (443.0, 0.38, 1.20),  (518.0, 0.42, 1.15),  (687.0, 0.46, 1.12),
+    (743.0, 0.48, 1.10),  (912.0, 0.52, 1.06),  (1029.0, 0.56, 1.04), (1247.0, 0.60, 1.00),
+    (1487.0, 0.64, 0.98), (1733.0, 0.68, 0.96), (2113.0, 0.72, 0.94), (2419.0, 0.76, 0.90),
+    (2461.0, 0.74, 0.89), (2711.0, 0.78, 0.86), (2971.0, 0.82, 0.84), (3169.0, 0.86, 0.82),
+    (3416.0, 0.88, 0.80), (3845.0, 0.90, 0.78), (4053.0, 0.92, 0.76), (4127.0, 0.90, 0.74),
+    (4451.0, 0.94, 0.72), (4683.0, 0.92, 0.70), (5102.0, 0.96, 0.68), (5563.0, 0.94, 0.65),
+    (6223.0, 0.92, 0.62), (6841.0, 0.88, 0.58), (7321.0, 0.86, 0.56), (7747.0, 0.84, 0.54),
+    (7876.0, 0.80, 0.52), (8558.0, 0.76, 0.48), (9640.0, 0.68, 0.44), (11280.0, 0.56, 0.38),
 ];
 
 /// Complete acoustic kit tuning & mix preset for `SympDrumsEngine`.
@@ -1023,7 +1042,8 @@ fn decay_coeff(tau_s: f32, sample_rate: f32) -> f32 {
 }
 
 /// Channel 1: Physical-Modeling Kick (MIDI 36).
-/// 2-mode circular membrane + velocity-nonlinear tension pitch glide + felt beater click + sub body + ADAA1 drive.
+/// 2-mode circular membrane + 2-stage velocity-nonlinear tension pitch glide
+/// + crisp 1.4 ms felt/wood beater click + sub body + ADAA1 drive.
 #[derive(Clone)]
 struct KickVoice {
     active: bool,
@@ -1033,7 +1053,8 @@ struct KickVoice {
     sub_phase: f32,
     body_env: f32,
     mode1_env: f32,
-    tension_env: f32,
+    tension_fast: f32,
+    tension_slow: f32,
     click_env: f32,
     click_svf: CytomicSvf,
     drive: Adaa1Tanh,
@@ -1050,7 +1071,8 @@ impl KickVoice {
             sub_phase: 0.0,
             body_env: 0.0,
             mode1_env: 0.0,
-            tension_env: 0.0,
+            tension_fast: 0.0,
+            tension_slow: 0.0,
             click_env: 0.0,
             click_svf: CytomicSvf::new(),
             drive: Adaa1Tanh::new(),
@@ -1066,7 +1088,8 @@ impl KickVoice {
         self.active = false;
         self.body_env = 0.0;
         self.mode1_env = 0.0;
-        self.tension_env = 0.0;
+        self.tension_fast = 0.0;
+        self.tension_slow = 0.0;
         self.click_env = 0.0;
         self.click_svf.clear();
         self.drive.clear();
@@ -1082,7 +1105,8 @@ impl KickVoice {
         self.sub_phase = 0.0;
         self.body_env = 1.0;
         self.mode1_env = 1.0;
-        self.tension_env = 1.0;
+        self.tension_fast = 1.0;
+        self.tension_slow = 1.0;
         self.click_env = 1.0;
     }
 
@@ -1091,10 +1115,13 @@ impl KickVoice {
         if !self.active {
             return 0.0;
         }
-        // Velocity-nonlinear tension pitch glide: harder hits deflect head tension higher
-        let tension_factor = 1.0 + p.kick_pitch_sweep * (0.45 + 0.90 * self.vel * self.vel) * self.tension_env;
-        let f0 = (p.kick_f0_hz * tension_factor).clamp(28.0, 420.0);
-        let f1 = (f0 * BESSEL_RATIOS[1]).clamp(40.0, 900.0);
+        // 2-stage velocity-nonlinear tension pitch glide: fast beater deflection (8 ms)
+        // + acoustic shell/head settling (26 ms)
+        let tension_env = 0.65 * self.tension_fast + 0.35 * self.tension_slow;
+        let tension_factor =
+            1.0 + p.kick_pitch_sweep * (0.45 + 0.90 * self.vel * self.vel) * tension_env;
+        let f0 = (p.kick_f0_hz * tension_factor).clamp(28.0, 440.0);
+        let f1 = (f0 * BESSEL_RATIOS[1]).clamp(40.0, 960.0);
 
         self.phase0 += f0 / sr;
         if self.phase0 >= 1.0 {
@@ -1110,21 +1137,26 @@ impl KickVoice {
         }
 
         let m0 = (self.phase0 * TAU).sin() * self.body_env;
-        let m1 = (self.phase1 * TAU).sin() * self.mode1_env * 0.28;
+        let m1 = (self.phase1 * TAU).sin() * self.mode1_env * (0.22 + 0.14 * self.vel);
         let sub = (self.sub_phase * TAU).sin() * self.body_env * 0.42;
 
-        // Felt beater click transient
-        let n = rng.next_bipolar();
-        let click_raw = (n * 0.75 + 0.45) * self.click_env;
-        let click = self.click_svf.process(click_raw, 3100.0, 1.4, SvfMode::Bp12, sr) * p.kick_click * 0.65;
+        // Crisp 1.4 ms beater slap transient (noise energy SR-compensated for 48k/96k)
+        let sr_comp = (sr / 48_000.0).sqrt();
+        let n = rng.next_bipolar() * sr_comp;
+        let click_raw = (n * 0.72 + 0.58) * self.click_env;
+        let click_hz = (2400.0 + 1600.0 * self.vel).clamp(1800.0, sr * 0.38);
+        let click = self.click_svf.process(click_raw, click_hz, 1.35, SvfMode::Bp12, sr)
+            * p.kick_click
+            * 0.85;
 
         let raw = (m0 + m1 + sub + click) * self.vel;
         let driven = self.drive.process(raw * p.kick_drive) / p.kick_drive.max(1.0).sqrt();
 
         self.body_env *= decay_coeff(p.kick_decay_s, sr);
-        self.mode1_env *= decay_coeff(p.kick_decay_s * 0.30, sr);
-        self.tension_env *= decay_coeff(0.017, sr);
-        self.click_env *= decay_coeff(0.0028, sr);
+        self.mode1_env *= decay_coeff(p.kick_decay_s * 0.28, sr);
+        self.tension_fast *= decay_coeff(0.008, sr);
+        self.tension_slow *= decay_coeff(0.026, sr);
+        self.click_env *= decay_coeff(0.0014, sr);
 
         if self.body_env < 1e-4 && self.click_env < 1e-4 {
             self.active = false;
@@ -1205,11 +1237,13 @@ impl SnareVoice {
         let pitch_mult = 1.0 + (0.18 + 0.16 * self.vel) * self.pitch_env;
         let f0 = p.snare_f0_hz * pitch_mult;
 
+        // Velocity-coupled head damping: softer hits leave wires resting closer to resonant head
+        let wire_damp = (-0.28 * (1.0 - self.vel)).exp();
         let mode_decays = [
-            p.snare_body_decay_s,
-            p.snare_body_decay_s * 0.62,
-            p.snare_body_decay_s * 0.42,
-            p.snare_body_decay_s * 0.30,
+            p.snare_body_decay_s * wire_damp,
+            p.snare_body_decay_s * 0.62 * wire_damp,
+            p.snare_body_decay_s * 0.42 * wire_damp,
+            p.snare_body_decay_s * 0.30 * wire_damp,
         ];
         let mode_gains = [0.62, 0.30, 0.18, 0.14];
 
@@ -1229,7 +1263,9 @@ impl SnareVoice {
         self.head_energy = self.head_energy * e_follow + membrane.abs() * (1.0 - e_follow);
 
         // Nonlinear stochastic snare-wire rattle/buzz driven by head velocity + wire tail
-        let n1 = rng.next_bipolar();
+        // (SR-compensated noise bandwidth for 48k/96k invariance)
+        let sr_comp = (sr / 48_000.0).sqrt();
+        let n1 = rng.next_bipolar() * sr_comp;
         let n2 = rng.next_bipolar();
         let rattle_drive = (self.head_energy * 3.8 + self.wire_env * 0.75).tanh();
         // Nonlinear contact bounce: wires chatter harder above contact threshold
@@ -1238,13 +1274,13 @@ impl SnareVoice {
         let wire_res = self.wire_bp.process(chatter, 5200.0, 1.8, SvfMode::Bp12, sr);
         let wires = (wire_hp * 0.65 + wire_res * 0.55) * p.snare_wire_amount;
 
-        // Crisp maple/brass shell stick crack
-        let crack_in = rng.next_bipolar() * self.crack_env;
-        let crack = self.crack_bp.process(crack_in, 2450.0, 1.6, SvfMode::Bp12, sr) * 0.55;
+        // Crisp 1.3 ms maple/brass shell stick-impact transient
+        let crack_in = (rng.next_bipolar() * sr_comp * 0.78 + 0.42) * self.crack_env;
+        let crack = self.crack_bp.process(crack_in, 2850.0, 1.5, SvfMode::Bp12, sr) * 0.78;
 
         self.pitch_env *= decay_coeff(0.011, sr);
         self.wire_env *= decay_coeff(p.snare_wire_decay_s, sr);
-        self.crack_env *= decay_coeff(0.0032, sr);
+        self.crack_env *= decay_coeff(0.0013, sr);
 
         if self.mode_envs[0] < 1e-4 && self.wire_env < 1e-4 {
             self.active = false;
@@ -1315,7 +1351,8 @@ impl ClapVoice {
             self.tail_env *= decay_coeff(p.clap_tail_s, sr);
         }
 
-        let n = rng.next_bipolar() * env.min(1.35);
+        let sr_comp = (sr / 48_000.0).sqrt();
+        let n = rng.next_bipolar() * sr_comp * env.min(1.35);
         let body = self.bp.process(n, p.clap_tone_hz, 2.2, SvfMode::Bp12, sr);
         let air = self.air_hp.process(n, 3200.0, 0.8, SvfMode::Hp12, sr) * 0.28;
 
@@ -1328,20 +1365,27 @@ impl ClapVoice {
     }
 }
 
-/// Channels 4 & 5: Metallic Hi-Hat (Closed 42 / Open 46) with smooth choke group.
-/// 6 inharmonic metallic square oscillators + high-passed Von Kármán shimmer noise.
+/// Channels 4 & 5: B20 Bronze Modal Hi-Hat (Closed 42 / Open 46) with smooth choke group.
+/// 24 inharmonic bronze modal partials (coupled-form complex phasors with beating pairs)
+/// + crisp 1.2 ms stick-tip impact texture (zero sustained broadband hiss).
 #[derive(Clone)]
 struct HiHatVoice {
     active: bool,
     vel: f32,
     is_open: bool,
-    phases: [f32; 6],
-    env: f32,
+    re: [f32; HAT_MODES_N],
+    im: [f32; HAT_MODES_N],
+    c: [f32; HAT_MODES_N],
+    s: [f32; HAT_MODES_N],
+    gains: [f32; HAT_MODES_N],
+    stick_env: f32,
     choke_gain: f32,
     choking: bool,
-    hp: CytomicSvf,
-    bp: CytomicSvf,
-    noise_hp: CytomicSvf,
+    stick_bp: CytomicSvf,
+    out_hp: CytomicSvf,
+    cached_tune: f32,
+    cached_decay: f32,
+    cached_sr: f32,
 }
 
 impl HiHatVoice {
@@ -1350,32 +1394,81 @@ impl HiHatVoice {
             active: false,
             vel: 0.0,
             is_open,
-            phases: [0.0, 0.17, 0.31, 0.49, 0.67, 0.83],
-            env: 0.0,
+            re: [0.0; HAT_MODES_N],
+            im: [0.0; HAT_MODES_N],
+            c: [0.0; HAT_MODES_N],
+            s: [0.0; HAT_MODES_N],
+            gains: [0.0; HAT_MODES_N],
+            stick_env: 0.0,
             choke_gain: 1.0,
             choking: false,
-            hp: CytomicSvf::new(),
-            bp: CytomicSvf::new(),
-            noise_hp: CytomicSvf::new(),
+            stick_bp: CytomicSvf::new(),
+            out_hp: CytomicSvf::new(),
+            cached_tune: -1.0,
+            cached_decay: -1.0,
+            cached_sr: -1.0,
         }
     }
 
     fn reset(&mut self) {
         self.active = false;
-        self.env = 0.0;
+        self.re = [0.0; HAT_MODES_N];
+        self.im = [0.0; HAT_MODES_N];
+        self.stick_env = 0.0;
         self.choke_gain = 1.0;
         self.choking = false;
-        self.hp.clear();
-        self.bp.clear();
-        self.noise_hp.clear();
+        self.stick_bp.clear();
+        self.out_hp.clear();
+    }
+
+    fn update_modes(&mut self, tune: f32, decay_s: f32, sr: f32) {
+        if (tune - self.cached_tune).abs() < 1e-4
+            && (decay_s - self.cached_decay).abs() < 1e-4
+            && (sr - self.cached_sr).abs() < 1.0
+        {
+            return;
+        }
+        self.cached_tune = tune;
+        self.cached_decay = decay_s;
+        self.cached_sr = sr;
+
+        let nyq = sr * 0.45;
+        for i in 0..HAT_MODES_N {
+            let (base_hz, rel_gain, rel_dec) = HAT_BRONZE_MODES[i];
+            let f = base_hz * tune;
+            if f >= nyq {
+                self.c[i] = 0.0;
+                self.s[i] = 0.0;
+                self.gains[i] = 0.0;
+            } else {
+                let tau = (decay_s * rel_dec).max(0.006);
+                let r = (-1.0 / (tau * sr)).exp();
+                let (sn, cs) = (TAU * f / sr).sin_cos();
+                self.c[i] = r * cs;
+                self.s[i] = r * sn;
+                self.gains[i] = rel_gain;
+            }
+        }
     }
 
     fn trigger(&mut self, velocity: f32) {
         self.active = true;
         self.vel = velocity.clamp(0.05, 1.0);
-        self.env = 1.0;
+        self.stick_env = 1.0;
         self.choke_gain = 1.0;
         self.choking = false;
+        // Strike all 24 bronze partials coherently with deterministic inharmonic initial phases
+        // (velocity brightens upper bronze partials naturally)
+        let bright = 0.55 + 0.45 * self.vel;
+        for i in 0..HAT_MODES_N {
+            let phase = (i as f32 * 1.618_034).fract() * TAU;
+            let (sn, cs) = phase.sin_cos();
+            let hi_weight = 0.65 + 0.35 * (i as f32 / (HAT_MODES_N - 1) as f32) * bright;
+            let impulse = self.vel * hi_weight;
+            // Add momentum to ringing bronze plate rather than hard-resetting
+            self.re[i] = (self.re[i] * 0.25 + cs * impulse).clamp(-2.5, 2.5);
+            self.im[i] = (self.im[i] * 0.25 + sn * impulse).clamp(-2.5, 2.5);
+        }
     }
 
     fn choke(&mut self) {
@@ -1390,52 +1483,61 @@ impl HiHatVoice {
             return 0.0;
         }
 
-        let mut metal = 0.0_f32;
-        for i in 0..6 {
-            let f = (HAT_METAL_HZ[i] * p.hat_tune).clamp(150.0, sr * 0.44);
-            self.phases[i] += f / sr;
-            if self.phases[i] >= 1.0 {
-                self.phases[i] -= 1.0;
-            }
-            metal += if self.phases[i] < 0.5 { 1.0 } else { -1.0 };
-        }
-        metal *= 1.0 / 6.0;
-
-        // High-passed Von Kármán shimmer noise modulated subtly by metallic cluster
-        let raw_noise = rng.next_bipolar();
-        let shimmer_noise = self.noise_hp.process(raw_noise, 7800.0, 0.9, SvfMode::Hp12, sr);
-        let metal_hp = self.hp.process(metal, 6800.0, 1.1, SvfMode::Hp12, sr);
-        let metal_bp = self.bp.process(metal, 9600.0, 1.8, SvfMode::Bp12, sr);
-
-        let sig = (metal_hp * 0.55 + metal_bp * 0.45 + shimmer_noise * (0.42 + 0.18 * metal.abs()))
-            * self.env
-            * self.choke_gain
-            * self.vel;
-
         let decay_s = if self.is_open {
             p.open_hat_decay_s
         } else {
             p.closed_hat_decay_s
         };
-        self.env *= decay_coeff(decay_s, sr);
+        self.update_modes(p.hat_tune, decay_s, sr);
+
+        let mut modal_sum = 0.0_f32;
+        let mut energy = 0.0_f32;
+        for i in 0..HAT_MODES_N {
+            let re = self.re[i];
+            let im = self.im[i];
+            let nr = self.c[i] * re - self.s[i] * im;
+            let ni = self.s[i] * re + self.c[i] * im;
+            self.re[i] = nr;
+            self.im[i] = ni;
+            modal_sum += ni * self.gains[i];
+            energy += nr * nr + ni * ni;
+        }
+        // Subtle bronze intermodulation shimmer on hard open hits
+        let m = (modal_sum * 0.14).clamp(-1.2, 1.2);
+        let bronze = m + 0.22 * m * m * m;
+        let bronze_clean = self.out_hp.process(bronze, 2400.0, 0.75, SvfMode::Hp12, sr);
+
+        // Crisp 1.2 ms stick-tip wood-on-bronze impact texture (strictly transient)
+        let stick = if self.stick_env > 1e-4 {
+            let sr_comp = (sr / 48_000.0).sqrt();
+            let raw = (rng.next_bipolar() * sr_comp * 0.75 + 0.35) * self.stick_env * self.vel;
+            self.stick_env *= decay_coeff(0.0012, sr);
+            self.stick_bp.process(raw, 6400.0, 1.6, SvfMode::Bp12, sr) * 0.52
+        } else {
+            0.0
+        };
+
+        let sig = (bronze_clean * 0.82 + stick) * self.choke_gain;
 
         if self.choking {
             // Smooth 4 ms choke ramp prevents any discontinuity click
             self.choke_gain *= decay_coeff(0.004, sr);
             if self.choke_gain < 1e-4 {
                 self.active = false;
+                self.re = [0.0; HAT_MODES_N];
+                self.im = [0.0; HAT_MODES_N];
             }
         }
-        if self.env < 1e-4 {
+        if energy < 1e-8 && self.stick_env < 1e-4 {
             self.active = false;
         }
 
-        sig * 0.65
+        sig * 0.72
     }
 }
 
 /// Channels 6 & 7: Physical-Modeling Toms (Lo Tom 45 / Hi Tom 48).
-/// 4 Bessel membrane modes + nonlinear tension pitch swoop + maple shell resonance.
+/// 4 Bessel membrane modes + 2-stage nonlinear tension pitch drop + crisp 1.5 ms stick transient + maple shell resonance.
 #[derive(Clone)]
 struct TomVoice {
     active: bool,
@@ -1443,8 +1545,10 @@ struct TomVoice {
     is_hi: bool,
     phases: [f32; 4],
     mode_envs: [f32; 4],
-    swoop_env: f32,
+    swoop_fast: f32,
+    swoop_slow: f32,
     attack_env: f32,
+    stick_bp: CytomicSvf,
     shell_bp: CytomicSvf,
     dc: SrDcBlocker,
 }
@@ -1457,8 +1561,10 @@ impl TomVoice {
             is_hi,
             phases: [0.0; 4],
             mode_envs: [0.0; 4],
-            swoop_env: 0.0,
+            swoop_fast: 0.0,
+            swoop_slow: 0.0,
             attack_env: 0.0,
+            stick_bp: CytomicSvf::new(),
             shell_bp: CytomicSvf::new(),
             dc: SrDcBlocker::new(sr, 20.0),
         }
@@ -1471,8 +1577,10 @@ impl TomVoice {
     fn reset(&mut self) {
         self.active = false;
         self.mode_envs = [0.0; 4];
-        self.swoop_env = 0.0;
+        self.swoop_fast = 0.0;
+        self.swoop_slow = 0.0;
         self.attack_env = 0.0;
+        self.stick_bp.clear();
         self.shell_bp.clear();
         self.dc.clear();
     }
@@ -1481,8 +1589,11 @@ impl TomVoice {
         self.active = true;
         self.vel = velocity.clamp(0.05, 1.0);
         self.phases = [0.0; 4];
-        self.mode_envs = [1.0, 0.55, 0.34, 0.22];
-        self.swoop_env = 1.0;
+        // Velocity brightens upper Bessel membrane modes
+        let b = 0.55 + 0.45 * self.vel;
+        self.mode_envs = [1.0, 0.55 * b, 0.36 * b, 0.24 * b];
+        self.swoop_fast = 1.0;
+        self.swoop_slow = 1.0;
         self.attack_env = 1.0;
     }
 
@@ -1492,7 +1603,9 @@ impl TomVoice {
             return 0.0;
         }
         let base_f0 = if self.is_hi { p.hi_tom_hz } else { p.lo_tom_hz };
-        let swoop = 1.0 + (0.34 + 0.52 * self.vel * self.vel) * self.swoop_env;
+        // Realistic 2-stage tom pitch-drop: fast stick deflection (11 ms) + acoustic head settle (40 ms)
+        let swoop_env = 0.60 * self.swoop_fast + 0.40 * self.swoop_slow;
+        let swoop = 1.0 + (0.32 + 0.50 * self.vel * self.vel) * swoop_env;
         let f0 = base_f0 * swoop;
 
         let decays = [
@@ -1514,20 +1627,24 @@ impl TomVoice {
             self.mode_envs[m] *= decay_coeff(decays[m], sr);
         }
 
-        // Stick impact + maple shell resonant body
-        let stick = rng.next_bipolar() * self.attack_env * 0.25;
+        // Crisp 1.5 ms stick-tip impact + maple shell resonant body
+        let sr_comp = (sr / 48_000.0).sqrt();
+        let stick_raw = (rng.next_bipolar() * sr_comp * 0.72 + 0.40) * self.attack_env;
+        let stick_hz = if self.is_hi { 2650.0 } else { 1950.0 };
+        let stick = self.stick_bp.process(stick_raw, stick_hz, 1.5, SvfMode::Bp12, sr) * 0.48;
         let shell = self.shell_bp.process(
-            membrane + stick,
+            membrane + stick * 0.5,
             (base_f0 * 2.35).clamp(120.0, 1200.0),
             4.2,
             SvfMode::Bp12,
             sr,
         );
 
-        self.swoop_env *= decay_coeff(0.028, sr);
-        self.attack_env *= decay_coeff(0.003, sr);
+        self.swoop_fast *= decay_coeff(0.011, sr);
+        self.swoop_slow *= decay_coeff(0.040, sr);
+        self.attack_env *= decay_coeff(0.0015, sr);
 
-        if self.mode_envs[0] < 1e-4 {
+        if self.mode_envs[0] < 1e-4 && self.attack_env < 1e-4 {
             self.active = false;
         }
 
@@ -1535,17 +1652,27 @@ impl TomVoice {
     }
 }
 
-/// Channel 8: Physical-Modeling Crash Cymbal (MIDI 49).
-/// Dense inharmonic metallic modal shimmer + cubic nonlinear shimmer bloom + long stereo tail.
+/// Channel 8: Physical-Modeling B20 Bronze Crash Cymbal (MIDI 49).
+/// 32 inharmonic bronze plate partials (coupled-form complex phasors with close beating pairs)
+/// + cubic nonlinear shimmer bloom + crisp 1.5 ms stick-tip impact (zero sustained hiss).
 #[derive(Clone)]
 struct CrashVoice {
     active: bool,
     vel: f32,
-    phases: [f32; 10],
-    env: f32,
+    re: [f32; CRASH_MODES_N],
+    im: [f32; CRASH_MODES_N],
+    c: [f32; CRASH_MODES_N],
+    s: [f32; CRASH_MODES_N],
+    gains: [f32; CRASH_MODES_N],
     bloom_env: f32,
+    bloom_target: f32,
+    stick_env: f32,
+    stick_bp: CytomicSvf,
     hp_l: CytomicSvf,
     hp_r: CytomicSvf,
+    cached_tune: f32,
+    cached_decay: f32,
+    cached_sr: f32,
 }
 
 impl CrashVoice {
@@ -1553,27 +1680,82 @@ impl CrashVoice {
         Self {
             active: false,
             vel: 0.0,
-            phases: [0.0, 0.11, 0.23, 0.37, 0.49, 0.61, 0.73, 0.81, 0.91, 0.97],
-            env: 0.0,
+            re: [0.0; CRASH_MODES_N],
+            im: [0.0; CRASH_MODES_N],
+            c: [0.0; CRASH_MODES_N],
+            s: [0.0; CRASH_MODES_N],
+            gains: [0.0; CRASH_MODES_N],
             bloom_env: 0.0,
+            bloom_target: 0.0,
+            stick_env: 0.0,
+            stick_bp: CytomicSvf::new(),
             hp_l: CytomicSvf::new(),
             hp_r: CytomicSvf::new(),
+            cached_tune: -1.0,
+            cached_decay: -1.0,
+            cached_sr: -1.0,
         }
     }
 
     fn reset(&mut self) {
         self.active = false;
-        self.env = 0.0;
+        self.re = [0.0; CRASH_MODES_N];
+        self.im = [0.0; CRASH_MODES_N];
         self.bloom_env = 0.0;
+        self.bloom_target = 0.0;
+        self.stick_env = 0.0;
+        self.stick_bp.clear();
         self.hp_l.clear();
         self.hp_r.clear();
+    }
+
+    fn update_modes(&mut self, tune: f32, decay_s: f32, sr: f32) {
+        if (tune - self.cached_tune).abs() < 1e-4
+            && (decay_s - self.cached_decay).abs() < 1e-4
+            && (sr - self.cached_sr).abs() < 1.0
+        {
+            return;
+        }
+        self.cached_tune = tune;
+        self.cached_decay = decay_s;
+        self.cached_sr = sr;
+
+        let nyq = sr * 0.45;
+        for i in 0..CRASH_MODES_N {
+            let (base_hz, rel_gain, rel_dec) = CRASH_BRONZE_MODES[i];
+            let f = base_hz * tune;
+            if f >= nyq {
+                self.c[i] = 0.0;
+                self.s[i] = 0.0;
+                self.gains[i] = 0.0;
+            } else {
+                // Frequency-dependent bronze damping: upper partials decay faster than lower plate modes
+                let tau = (decay_s * rel_dec).max(0.05);
+                let r = (-1.0 / (tau * sr)).exp();
+                let (sn, cs) = (TAU * f / sr).sin_cos();
+                self.c[i] = r * cs;
+                self.s[i] = r * sn;
+                self.gains[i] = rel_gain;
+            }
+        }
     }
 
     fn trigger(&mut self, velocity: f32) {
         self.active = true;
         self.vel = velocity.clamp(0.05, 1.0);
-        self.env = 1.0;
         self.bloom_env = 0.0;
+        self.bloom_target = 1.0;
+        self.stick_env = 1.0;
+        let bright = 0.50 + 0.50 * self.vel;
+        for i in 0..CRASH_MODES_N {
+            let phase = (i as f32 * 0.754_877_7).fract() * TAU;
+            let (sn, cs) = phase.sin_cos();
+            let hi_weight = 0.60 + 0.40 * (i as f32 / (CRASH_MODES_N - 1) as f32) * bright;
+            let impulse = self.vel * hi_weight;
+            // Accumulate into still-ringing bronze plate for realistic crash swells
+            self.re[i] = (self.re[i] * 0.45 + cs * impulse).clamp(-2.5, 2.5);
+            self.im[i] = (self.im[i] * 0.45 + sn * impulse).clamp(-2.5, 2.5);
+        }
     }
 
     #[inline]
@@ -1582,45 +1764,59 @@ impl CrashVoice {
             return (0.0, 0.0);
         }
 
+        self.update_modes(p.hat_tune, p.crash_decay_s, sr);
+
         // Smooth shimmer bloom (rises over ~18 ms as cymbal plate modes couple nonlinearly)
         let bloom_a = 1.0 - decay_coeff(0.018, sr);
-        self.bloom_env += (self.env - self.bloom_env) * bloom_a;
+        self.bloom_env += (self.bloom_target - self.bloom_env) * bloom_a;
+        self.bloom_target *= decay_coeff(p.crash_decay_s * 0.65, sr);
 
         let mut modal_l = 0.0_f32;
         let mut modal_r = 0.0_f32;
-        for i in 0..10 {
-            let f = (CRASH_MODES_HZ[i] * p.hat_tune).clamp(200.0, sr * 0.44);
-            self.phases[i] += f / sr;
-            if self.phases[i] >= 1.0 {
-                self.phases[i] -= 1.0;
-            }
-            let s = (self.phases[i] * TAU).sin();
+        let mut energy = 0.0_f32;
+        for i in 0..CRASH_MODES_N {
+            let re = self.re[i];
+            let im = self.im[i];
+            let nr = self.c[i] * re - self.s[i] * im;
+            let ni = self.s[i] * re + self.c[i] * im;
+            self.re[i] = nr;
+            self.im[i] = ni;
+            energy += nr * nr + ni * ni;
+
+            let v = ni * self.gains[i];
+            let sign = if (i & 2) == 0 { 1.0 } else { -1.0 };
             if (i & 1) == 0 {
-                modal_l += s;
-                modal_r += s * 0.72;
+                modal_l += v;
+                modal_r += v * 0.68 * sign;
             } else {
-                modal_r += s;
-                modal_l += s * 0.72;
+                modal_r += v;
+                modal_l += v * 0.68 * sign;
             }
         }
-        modal_l *= 0.14;
-        modal_r *= 0.14;
+        modal_l *= 0.11;
+        modal_r *= 0.11;
 
-        // Cubic nonlinear shimmer bloom: x + k * x^3 transfers energy to sparkling upper partials
+        // Cubic nonlinear shimmer bloom: x + k * x^3 transfers energy to sparkling upper bronze partials
         let k = p.crash_shimmer.clamp(0.0, 1.0) * 1.65 * self.bloom_env;
         let cl = modal_l.clamp(-1.0, 1.0);
         let cr = modal_r.clamp(-1.0, 1.0);
         let nl_l = cl + k * cl * cl * cl;
         let nl_r = cr + k * cr * cr * cr;
 
-        let air_l = rng.next_bipolar() * 0.34;
-        let air_r = rng.next_bipolar() * 0.34;
+        // Crisp 1.5 ms stick-tip impact click (strictly transient — zero sustained white noise hiss)
+        let stick = if self.stick_env > 1e-4 {
+            let sr_comp = (sr / 48_000.0).sqrt();
+            let raw = (rng.next_bipolar() * sr_comp * 0.72 + 0.35) * self.stick_env * self.vel;
+            self.stick_env *= decay_coeff(0.0015, sr);
+            self.stick_bp.process(raw, 4800.0, 1.5, SvfMode::Bp12, sr) * 0.45
+        } else {
+            0.0
+        };
 
-        let out_l = self.hp_l.process(nl_l + air_l, 2600.0, 0.8, SvfMode::Hp12, sr) * self.env * self.vel * 0.56;
-        let out_r = self.hp_r.process(nl_r + air_r, 2750.0, 0.8, SvfMode::Hp12, sr) * self.env * self.vel * 0.56;
+        let out_l = self.hp_l.process(nl_l, 1800.0, 0.75, SvfMode::Hp12, sr) * 0.68 + stick * 0.9;
+        let out_r = self.hp_r.process(nl_r, 1950.0, 0.75, SvfMode::Hp12, sr) * 0.68 + stick * 1.1;
 
-        self.env *= decay_coeff(p.crash_decay_s, sr);
-        if self.env < 1e-4 {
+        if energy < 1e-8 && self.stick_env < 1e-4 {
             self.active = false;
         }
         (out_l, out_r)
@@ -1692,7 +1888,7 @@ impl SympDrumsEngine {
         self.snare.set_sample_rate(self.sample_rate);
         self.lo_tom.set_sample_rate(self.sample_rate);
         self.hi_tom.set_sample_rate(self.sample_rate);
-        self.room_fdn = Box::new(FdnSpace::new(self.sample_rate));
+        self.room_fdn.set_sample_rate(self.sample_rate);
         self.dc_l.set_sample_rate(self.sample_rate, 16.0);
         self.dc_r.set_sample_rate(self.sample_rate, 16.0);
     }
@@ -2259,5 +2455,50 @@ mod tests {
             assert!(energy > 1.0);
             assert!(peak <= 1.0, "Peak exceeded 1.0: {peak}");
         }
+    }
+
+    #[test]
+    fn drums_block_size_invariance_and_96khz_clean() {
+        let total = 4096usize;
+        let evs = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 36, velocity: 0.95 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 42, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 49, velocity: 0.90 } },
+        ];
+
+        let render = |block: usize| -> (Vec<f32>, Vec<f32>) {
+            let mut eng = SympDrumsEngine::new(48_000.0, DrumKitPreset::studio_maple());
+            let mut ol = vec![0.0_f32; total];
+            let mut or = vec![0.0_f32; total];
+            let mut pos = 0;
+            while pos < total {
+                let end = (pos + block).min(total);
+                let slice_evs: &[SympEvent] = if pos == 0 { &evs } else { &[] };
+                eng.process(slice_evs, &mut ol[pos..end], &mut or[pos..end]);
+                pos = end;
+            }
+            (ol, or)
+        };
+
+        let (l32, r32) = render(32);
+        let (l4096, r4096) = render(4096);
+        assert_eq!(l32, l4096, "SympDrumsEngine left channel diverged between 32 and 4096 blocks");
+        assert_eq!(r32, r4096, "SympDrumsEngine right channel diverged between 32 and 4096 blocks");
+
+        // Verify 96 kHz sample-rate switching and clean bounded output
+        let mut eng96 = SympDrumsEngine::new(48_000.0, DrumKitPreset::tight_funk());
+        eng96.set_sample_rate(96_000.0);
+        let mut l96 = vec![0.0_f32; 4096];
+        let mut r96 = vec![0.0_f32; 4096];
+        eng96.process(&evs, &mut l96, &mut r96);
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0_f32;
+        for (&l, &r) in l96.iter().zip(r96.iter()) {
+            assert!(l.is_finite() && r.is_finite());
+            peak = peak.max(l.abs()).max(r.abs());
+            energy += l * l + r * r;
+        }
+        assert!(peak <= 1.0, "96 kHz drums peak exceeded 1.0: {peak}");
+        assert!(energy > 1.0, "96 kHz drums produced insufficient energy: {energy}");
     }
 }

@@ -554,6 +554,20 @@ pub const CATALOG: &[SympPluginEntry] = &[
         kind: SympKind::Instrument,
     },
     SympPluginEntry {
+        id: "org.symp.sms_v5",
+        name: "SYMP Acoustic V5 (Hybrid SMS)",
+        category: "Acoustic",
+        tagline: "Multi-pitch x multi-dynamic 48-harmonic Hybrid Sample-Modeling from CC0 anechoic recordings",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
+        id: "org.symp.bowed_v6",
+        name: "SYMP Bowed Strings V6 (Helmholtz + Body IR)",
+        category: "Strings",
+        tagline: "Bow-driven Helmholtz stick-slip exciter coupled into real 1024-tap deconvolved wood body IRs",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
         id: "org.symp.fx.touchpad",
         name: "SYMP TouchPad",
         category: "Multi Effects",
@@ -651,6 +665,8 @@ pub fn instantiate_instrument(id: &str, sample_rate: f32) -> Option<Box<dyn Symp
         "org.symp.gutter_chaos" => Box::new(SympGutterChaosEngine::new(sr)),
         "org.symp.ddsp_neural" => Box::new(SympDdspEngine::new(sr, DdspPreset::SoloViolinNeural)),
         "org.symp.fdtd_plate" => Box::new(SympFdtdPlateEngine::default_engine(sr)),
+        "org.symp.sms_v5" => Box::new(SympSmsV5Engine::default_engine(sr)),
+        "org.symp.bowed_v6" => Box::new(SympBowedV6Engine::default_engine(sr)),
         _ => return None,
     };
     Some(inst)
@@ -851,7 +867,7 @@ mod tests {
             }
             count += 1;
         }
-        assert_eq!(count, 63);
+        assert_eq!(count, 65);
     }
 
     #[test]

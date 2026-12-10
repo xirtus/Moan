@@ -9,6 +9,8 @@
 //! - Exact closed-form Bernoulli outward-striking lip valve + Levine-Schwinger RLC bell radiation.
 
 #[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f64::consts::{PI, TAU};
@@ -73,8 +75,10 @@ pub struct BrassVoice {
     tongue_env: f64,
     breath_env: Smoother,
     note_velocity: f64,
+    dc_r: f64,
     dc_x1: f64,
     dc_y1: f64,
+    breath_lp: f64,
     hand_lp: f64,
 }
 
@@ -130,6 +134,8 @@ impl BrassVoice {
         }
 
         let a_bell = (s_bar[n_grid - 1] / PI).sqrt();
+        // Low 14 Hz sample-rate-invariant DC blocker so low-register horn/brass fundamentals stay full
+        let dc_r = (-TAU * 14.0 / sr.max(8000.0)).exp().clamp(0.95, 0.9999);
         let mut voice = Self {
             sample_rate: sr,
             kk,
@@ -162,8 +168,10 @@ impl BrassVoice {
             tongue_env: 0.0,
             breath_env: Smoother::new(0.0, 36.0, sample_rate),
             note_velocity: 0.8,
+            dc_r,
             dc_x1: 0.0,
             dc_y1: 0.0,
+            breath_lp: 0.0,
             hand_lp: 0.0,
         };
         let init_h = voice.target_h_for_freq(261.63);
@@ -185,6 +193,7 @@ impl BrassVoice {
         self.vibrato_onset = 0.0;
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
+        self.breath_lp = 0.0;
         self.hand_lp = 0.0;
     }
 
@@ -252,7 +261,7 @@ impl BrassVoice {
         if self.active_note == Some(note) {
             self.active_note = None;
             self.breath_env
-                .set_time_ms(48.0, self.sample_rate as f32);
+                .set_time_ms(56.0, self.sample_rate as f32);
             self.breath_env.set_target(0.0);
         }
     }
@@ -270,10 +279,11 @@ impl BrassVoice {
         let vib_rate = (4.0 + 2.4 * params.next(ParamId::VibratoRate)) as f64;
 
         let white = self.rng.next_bipolar() as f64;
-        self.human_drift_lp += (1.5 / self.sample_rate) * (white - self.human_drift_lp);
+        let drift_a = 1.0 - (-TAU * 1.5 / self.sample_rate).exp();
+        self.human_drift_lp += drift_a * (white - self.human_drift_lp);
         let human_drift = (self.human_drift_lp * 12.0).clamp(-1.0, 1.0);
 
-        self.tongue_env *= 1.0 - (1.0 / (0.018 * self.sample_rate));
+        self.tongue_env *= (-1.0 / (0.018 * self.sample_rate)).exp();
 
         if self.active_note.is_some() {
             self.vibrato_onset = (self.vibrato_onset + 1.0 / (0.45 * self.sample_rate)).min(1.0);
@@ -293,7 +303,8 @@ impl BrassVoice {
 
         // Smooth valve-slide update on spatial step `h` (~16 ms time constant) — zero pops!
         self.h_target = self.target_h_for_freq(freq_hz);
-        self.h_current += (1.0 / (0.016 * self.sample_rate)) * (self.h_target - self.h_current);
+        let h_a = 1.0 - (-1.0 / (0.016 * self.sample_rate)).exp();
+        self.h_current += h_a * (self.h_target - self.h_current);
         let h = self.h_current.max(self.h_min);
         let kk = self.kk;
         let n = self.n_grid;
@@ -350,12 +361,20 @@ impl BrassVoice {
         let k2 = 0.5 * kk * kk * a1 / sr_lip;
 
         let gate = self.breath_env.next() as f64;
-        let breath_noise = 1.0 + white * noise_amt * (0.025 + 0.07 * self.tongue_env);
+        // Band-limited breath turbulence (SR-invariant) for realistic air-jet texture
+        let breath_fc: f64 = match self.profile {
+            BrassProfile::FrenchHorn => 4200.0,
+            BrassProfile::Trumpet => 5600.0,
+        };
+        let breath_a = 1.0 - (-TAU * breath_fc.min(self.sample_rate * 0.42) / self.sample_rate).exp();
+        self.breath_lp += breath_a * (white - self.breath_lp);
+        let tongue_vel = self.tongue_env * (0.40 + 0.60 * self.note_velocity);
+        let breath_noise = 1.0 + self.breath_lp * noise_amt * (0.032 + 0.085 * tongue_vel);
         let pm = gate
             * pm_max
             * (0.28 + 0.72 * expr)
             * (0.50 + 0.50 * self.note_velocity)
-            * (1.0 + 0.14 * self.tongue_env)
+            * (1.0 + 0.14 * tongue_vel)
             * (1.0 + 0.025 * human_drift)
             * breath_noise;
 
@@ -378,7 +397,8 @@ impl BrassVoice {
         // 2. 1D Staggered-Grid Webster Horn Pressure Update (Smooth Saturation)
         // ====================================================================
         let p_coeff_base = self.rho * self.c * self.c * kk / h;
-        let nl_scale = (0.25 + 0.85 * expr * (0.4 + 0.6 * embouchure)) / (self.rho * self.c * self.c);
+        let nl_scale =
+            (0.20 + 0.92 * expr.powf(1.35) * (0.4 + 0.6 * embouchure)) / (self.rho * self.c * self.c);
 
         // Only engage soft saturation above ±12,000 Pa (zero artificial damping on normal waves!)
         let soft_p = |x: f64| -> f64 {
@@ -430,17 +450,19 @@ impl BrassVoice {
             BrassProfile::FrenchHorn => self.pr * 0.0065,
             BrassProfile::Trumpet => self.pr * 0.0045,
         };
-        let dc_clean = raw_rad - self.dc_x1 + 0.996 * self.dc_y1;
+        let dc_clean = raw_rad - self.dc_x1 + self.dc_r * self.dc_y1;
         self.dc_x1 = raw_rad;
         self.dc_y1 = dc_clean;
 
-        let out = match self.profile {
-            BrassProfile::FrenchHorn => {
-                self.hand_lp += 0.20 * (dc_clean - self.hand_lp);
-                self.hand_lp
-            }
-            BrassProfile::Trumpet => dc_clean,
+        // Dynamic, sample-rate-invariant bell/hand brightness filter scaling with expression & embouchure
+        let dyn_bright = (expr * (0.65 + 0.35 * embouchure)).clamp(0.0, 1.0);
+        let tone_fc: f64 = match self.profile {
+            BrassProfile::FrenchHorn => 1350.0 + 2850.0 * dyn_bright.powf(1.25),
+            BrassProfile::Trumpet => 2400.0 + 7600.0 * dyn_bright.powf(1.15),
         };
+        let tone_a = 1.0 - (-TAU * tone_fc.min(self.sample_rate * 0.42) / self.sample_rate).exp();
+        self.hand_lp += tone_a * (dc_clean - self.hand_lp);
+        let out = self.hand_lp;
 
         if out.is_finite() {
             out as f32

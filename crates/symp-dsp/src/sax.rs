@@ -8,6 +8,8 @@
 //! - Zero external dependencies, zero heap allocations in `process()`, bit-deterministic.
 
 #[allow(unused_imports)]
+use alloc::{boxed::Box, vec, vec::Vec};
+#[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f32::consts::TAU;
@@ -16,10 +18,22 @@ use symp_model::{
     midi_note_to_hz, CurveMap, ParamId, ParamValues, SympEvent, SympEventKind,
 };
 
+use crate::primitives::{CytomicSvf, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
 use crate::smoother::{ParamBank, Smoother};
 use crate::space::{soft_limit, FdnSpace};
-use crate::waveguide::{DcBlocker, FracDelayLine, LossFilter};
+use crate::waveguide::{FracDelayLine, LossFilter};
+
+#[inline]
+fn sr_decay(tau_s: f32, fs: f32) -> f32 {
+    (-1.0 / (tau_s.max(1e-5) * fs.max(8000.0))).exp()
+}
+
+#[inline]
+fn lp_pole(fc_hz: f32, fs: f32) -> f32 {
+    let f = fc_hz.clamp(2.0, fs * 0.45);
+    (-TAU * f / fs.max(8000.0)).exp().clamp(0.0, 0.99995)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaxProfile {
@@ -65,29 +79,6 @@ impl SaxFormant {
         }
     }
 
-    fn lowpass(sample_rate: f32, freq_hz: f32, q: f32) -> Self {
-        let w0 = TAU * freq_hz.clamp(40.0, sample_rate * 0.44) / sample_rate;
-        let alpha = w0.sin() / (2.0 * q.max(0.5));
-        let cos_w0 = w0.cos();
-        let b0 = (1.0 - cos_w0) * 0.5;
-        let b1 = 1.0 - cos_w0;
-        let b2 = (1.0 - cos_w0) * 0.5;
-        let a0 = 1.0 + alpha;
-        let a1 = -2.0 * cos_w0;
-        let a2 = 1.0 - alpha;
-        Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
-    }
-
     fn clear(&mut self) {
         self.x1 = 0.0;
         self.x2 = 0.0;
@@ -112,6 +103,7 @@ impl SaxFormant {
 #[derive(Clone)]
 pub struct SaxVoice {
     sample_rate: f32,
+    profile: SaxProfile,
     rng: DetRng,
 
     // Full-period conical bore waveguide (`T0 = fs / f0`) + tonehole reflection filter
@@ -120,7 +112,7 @@ pub struct SaxVoice {
     conical_hp_x1: f32,
     conical_hp_y1: f32,
     reed_lp: f32,
-    dc_blocker: DcBlocker,
+    dc_blocker: SrDcBlocker,
 
     // Breath turbulence & key-click transient filters
     breath_lp: f32,
@@ -129,11 +121,11 @@ pub struct SaxVoice {
     key_click_env: f32,
     key_click_lp: f32,
 
-    // Brassy conical saxophone body & tonehole radiation formants
+    // Brassy conical saxophone body & dynamic tonehole/bell radiation formants
     formant_chest: SaxFormant,
     formant_honk: SaxFormant,
     formant_brass: SaxFormant,
-    bell_rolloff: SaxFormant,
+    bell_rolloff: CytomicSvf,
 
     // Pitch / jaw vibrato / growl / breath state
     active_note: Option<u8>,
@@ -152,30 +144,31 @@ pub struct SaxVoice {
 
 impl SaxVoice {
     pub fn new(sample_rate: f32, profile: SaxProfile, seed: u64) -> Self {
-        let (f_chest, f_honk, f_brass, f_roll) = match profile {
+        let (f_chest, f_honk, f_brass, dc_fc) = match profile {
             SaxProfile::TenorSax => (
                 SaxFormant::peaking(sample_rate, 310.0, 1.3, 4.5),  // Warm brass body
                 SaxFormant::peaking(sample_rate, 920.0, 1.6, 5.5),  // Signature Tenor Sax vocal formant
                 SaxFormant::peaking(sample_rate, 1950.0, 1.8, 3.8), // Brassy cane-reed bite
-                SaxFormant::lowpass(sample_rate, 3400.0, 0.72),     // Warm brass bell roll-off
+                16.0,
             ),
             SaxProfile::AltoSax => (
                 SaxFormant::peaking(sample_rate, 420.0, 1.4, 3.8),
                 SaxFormant::peaking(sample_rate, 1220.0, 1.7, 5.5),
                 SaxFormant::peaking(sample_rate, 2500.0, 1.8, 4.2),
-                SaxFormant::lowpass(sample_rate, 4200.0, 0.72),
+                20.0,
             ),
         };
 
         Self {
             sample_rate,
+            profile,
             rng: DetRng::new(seed),
             delay_bore: FracDelayLine::new(),
             tonehole_lp: LossFilter::new(),
             conical_hp_x1: 0.0,
             conical_hp_y1: 0.0,
             reed_lp: 0.0,
-            dc_blocker: DcBlocker::new(),
+            dc_blocker: SrDcBlocker::new(sample_rate, dc_fc),
             breath_lp: 0.0,
             breath_hp_x1: 0.0,
             breath_hp_y1: 0.0,
@@ -184,7 +177,7 @@ impl SaxVoice {
             formant_chest: f_chest,
             formant_honk: f_honk,
             formant_brass: f_brass,
-            bell_rolloff: f_roll,
+            bell_rolloff: CytomicSvf::new(),
             active_note: None,
             target_midi: 58.0,
             pitch_smoother: Smoother::new(58.0, 18.0, sample_rate),
@@ -248,7 +241,7 @@ impl SaxVoice {
     pub fn note_off(&mut self, note: u8) {
         if self.active_note == Some(note) {
             self.active_note = None;
-            self.breath_env.set_time_ms(28.0, self.sample_rate);
+            self.breath_env.set_time_ms(42.0, self.sample_rate);
             self.breath_env.set_target(0.0);
         }
     }
@@ -267,33 +260,37 @@ impl SaxVoice {
         let growl_amt = params.next(ParamId::Dispersion);   // Throat growl (28 Hz)
         let damping = params.next(ParamId::StringDamping);
 
+        let fs = self.sample_rate;
         let white = self.rng.next_bipolar();
-        self.human_drift_lp += (1.6 / self.sample_rate) * (white - self.human_drift_lp);
+        let drift_pole = lp_pole(1.6, fs);
+        self.human_drift_lp = drift_pole * self.human_drift_lp + (1.0 - drift_pole) * white;
         let human_drift = (self.human_drift_lp * 14.0).clamp(-1.0, 1.0);
 
-        self.scoop_env *= 1.0 - (1.0 / (0.036 * self.sample_rate));
-        self.key_click_env *= 1.0 - (1.0 / (0.004 * self.sample_rate));
+        self.scoop_env *= sr_decay(0.036, fs);
+        self.key_click_env *= sr_decay(0.004, fs);
 
-        // Authentic Sax Jaw Vibrato
+        // Authentic Sax Jaw Vibrato (nearly zero-mean so vibrato doesn't pull pitch flat)
         if self.active_note.is_some() {
-            self.vibrato_onset = (self.vibrato_onset + 1.0 / (0.36 * self.sample_rate)).min(1.0);
+            self.vibrato_onset = (self.vibrato_onset + 1.0 / (0.36 * fs)).min(1.0);
         } else {
-            self.vibrato_onset = (self.vibrato_onset - 1.0 / (0.08 * self.sample_rate)).max(0.0);
+            self.vibrato_onset = (self.vibrato_onset - 1.0 / (0.08 * fs)).max(0.0);
         }
-        self.vibrato_phase += (vib_rate + 0.20 * human_drift) / self.sample_rate;
+        self.vibrato_phase += (vib_rate + 0.20 * human_drift) / fs;
         if self.vibrato_phase >= 1.0 {
             self.vibrato_phase -= 1.0;
         }
         let vib_wave = (self.vibrato_phase * TAU).sin();
         let vib_env = self.vibrato_onset * self.vibrato_onset;
-        let vib_semi = (vib_wave - 0.25) * vib_depth * 0.22 * vib_env;
+        let vib_semi = (vib_wave - 0.06) * vib_depth * 0.22 * vib_env;
 
-        // 28 Hz jazz throat growl
-        self.growl_phase += (28.0 + 3.0 * human_drift) / self.sample_rate;
+        // Zero-mean two-harmonic jazz throat growl (~32 Hz) — zero pitch droop!
+        self.growl_phase += (32.0 + 3.0 * human_drift) / fs;
         if self.growl_phase >= 1.0 {
             self.growl_phase -= 1.0;
         }
-        let growl_mod = 1.0 - growl_amt * 0.34 * (0.5 + 0.5 * (self.growl_phase * TAU).sin());
+        let gr_phi = self.growl_phase * TAU;
+        let gr_sig = 0.65 * gr_phi.sin() + 0.35 * (2.0 * gr_phi).sin();
+        let growl_mod = (1.0 + growl_amt * 0.24 * gr_sig).clamp(0.55, 1.45);
 
         let scoop_semi = -0.22 * self.scoop_env;
         let midi_pitch =
@@ -302,29 +299,38 @@ impl SaxVoice {
 
         // ====================================================================
         // TRUE CONICAL BORE WAVEGUIDE (Full Period T0 = fs / f0!)
-        // Unlike a cylindrical clarinet (T0/2 inverting -> odd harmonics only),
-        // a conical bore reflects in-phase around the full period T0 -> ALL
-        // harmonics (1f, 2f, 3f, 4f, 5f, 6f...) with brassy sawtooth richness!
+        // Sample-rate-invariant tonehole LP & low-cutoff conical HP prevent
+        // low-register choking and conical-bore motorboating across 48k/96k.
         // ====================================================================
-        let brightness = (0.84 + 0.10 * expr - 0.30 * damping).clamp(0.35, 0.94);
+        let tonehole_fc = (2200.0 + 6800.0 * expr * (1.0 - 0.55 * damping)).clamp(900.0, fs * 0.40);
+        let brightness = (1.0 - lp_pole(tonehole_fc, fs)).clamp(0.18, 0.96);
         let filter_delay = LossFilter::phase_delay_samples(brightness) + 1.15;
-        let d_bore = (self.sample_rate / freq_hz - filter_delay).clamp(6.0, 1950.0);
+        let d_bore = (fs / freq_hz - filter_delay).clamp(6.0, 2040.0);
 
         let raw_bore = self.delay_bore.read(d_bore);
 
         let gate = self.breath_env.next();
-        let refl_gain = if gate > 0.01 { 0.955 } else { 0.85 };
+        // Smooth reflection-gain decay during release (no hard step discontinuity at gate == 0.01)
+        let rel_t = (gate / 0.12).clamp(0.0, 1.0);
+        let refl_gain = 0.88 + 0.076 * rel_t;
         // Tonehole lattice low-pass reflection (lows reflect back, highs radiate out!)
         let bore_lp_refl = self.tonehole_lp.process(raw_bore, brightness, refl_gain);
 
-        // Conical spherical-wave high-pass coupling (cutoff ~60 Hz so fundamental stays locked without accidental octave overblow!)
-        let conical_return = bore_lp_refl - self.conical_hp_x1 + 0.992 * self.conical_hp_y1;
+        // Low-cutoff SR-invariant conical spherical-wave HP (~18 Hz Tenor / ~22 Hz Alto)
+        let conical_hp_fc = match self.profile {
+            SaxProfile::TenorSax => 18.0,
+            SaxProfile::AltoSax => 22.0,
+        };
+        let conical_r = lp_pole(conical_hp_fc, fs);
+        let conical_return = bore_lp_refl - self.conical_hp_x1 + conical_r * self.conical_hp_y1;
         self.conical_hp_x1 = bore_lp_refl;
         self.conical_hp_y1 = conical_return;
 
-        // Band-passed breath turbulence (~1.2 kHz - 5.5 kHz)
-        self.breath_lp += 0.38 * (white - self.breath_lp);
-        let breath_hp = self.breath_lp - self.breath_hp_x1 + 0.82 * self.breath_hp_y1;
+        // Sample-rate-invariant band-passed breath turbulence (~1.2 kHz - 4.8 kHz)
+        let br_lp_a = 1.0 - lp_pole(4800.0, fs);
+        self.breath_lp += br_lp_a * (white - self.breath_lp);
+        let br_hp_r = lp_pole(1200.0, fs);
+        let breath_hp = self.breath_lp - self.breath_hp_x1 + br_hp_r * self.breath_hp_y1;
         self.breath_hp_x1 = self.breath_lp;
         self.breath_hp_y1 = breath_hp;
 
@@ -333,43 +339,66 @@ impl SaxVoice {
             * (0.50 + 0.50 * self.note_velocity)
             * (1.0 + 0.03 * human_drift + 0.05 * vib_wave * vib_depth * vib_env)
             * growl_mod;
-        let p_mouth = breath_dyn * 0.96 + breath_hp * breath_amt * (0.045 + 0.05 * gate);
+        let p_mouth = breath_dyn * 0.96 + breath_hp * breath_amt * (0.042 + 0.048 * gate);
 
         // ====================================================================
         // Asymmetric Cane-Reed Beating Junction ("Bite" & Brassy Sawtooth Edge)
-        // Reed slams asymmetrically against the hard mouthpiece facing -> strong
-        // even + odd harmonics and brassy brightness bloom with CC11!
+        // Smooth Kelvin-Voigt lay knee + regularized Bernoulli slope prevent
+        // conical-bore Barkhausen chatter while preserving rich reed beating.
         // ====================================================================
         self.denormal_flip = -self.denormal_flip;
         let p_bore = conical_return + self.denormal_flip;
         let delta_p = p_mouth - p_bore;
 
-        // Reed opening h_reed: hits negative-resistance beating slope cleanly while staying >= 0.05
+        // Smooth reed lay contact (no hard clamp corner at 0.05)
         let p_close = 0.96 - 0.30 * bite;
-        let opening = (1.0 - delta_p / p_close.max(0.32)).clamp(0.05, 1.45);
-        // Bernoulli-like asymmetric reed flow + sharp beating knee
-        let reed_flow = opening * delta_p.signum() * delta_p.abs().sqrt() * (1.28 + 0.50 * expr);
+        let h_raw = 1.0 - delta_p / p_close.max(0.32);
+        let lay_eps = 0.08_f32;
+        let opening = (0.5 * (h_raw + (h_raw * h_raw + lay_eps * lay_eps).sqrt())).min(1.45);
+        // Regularized Bernoulli flow (bounded derivative near delta_p = 0)
+        let dp_sqrt = (delta_p.abs() + 1e-4).sqrt() - 0.01;
+        let reed_flow = opening * delta_p.signum() * dp_sqrt * (1.28 + 0.50 * expr);
 
         // Brassy nonlinear wave steepening inside the conical brass body
-        let drive = 0.85 + 1.5 * expr * (0.4 + 0.6 * bite);
+        let drive = 0.85 + 1.5 * expr * (0.4 + 0.6 * bite) + 0.35 * growl_amt * gr_sig.abs();
         let injected = ((p_bore * 0.84 + reed_flow * 0.60) * drive).tanh() / drive;
 
-        // Reed-tip compliance LP (~4.0 kHz) keeps brassy sax presence without 3 kHz fizz
-        self.reed_lp += 0.44 * (injected - self.reed_lp);
+        // Dynamic SR-invariant reed-tip compliance LP scaling with expression & bite
+        let reed_fc = match self.profile {
+            SaxProfile::TenorSax => 1800.0 + 3800.0 * expr.powf(1.2) * (0.7 + 0.3 * bite),
+            SaxProfile::AltoSax => 2200.0 + 4400.0 * expr.powf(1.2) * (0.7 + 0.3 * bite),
+        };
+        let reed_a = 1.0 - lp_pole(reed_fc, fs);
+        self.reed_lp += reed_a * (injected - self.reed_lp);
         let p_out = self.reed_lp.clamp(-2.5, 2.5);
         self.delay_bore.push(p_out);
 
         // Open-tonehole high-pass radiation + warm bore core + sub-tone air + key-click
         let tonehole_hp = raw_bore - 0.78 * bore_lp_refl;
         let subtone_air = breath_hp * breath_amt * gate * (0.032 * (1.15 - 0.5 * expr));
-        self.key_click_lp += 0.16 * (white * self.key_click_env - self.key_click_lp);
+        let click_a = 1.0 - lp_pole(1200.0, fs);
+        self.key_click_lp += click_a * (white * self.key_click_env - self.key_click_lp);
         let key_click = self.key_click_lp * 0.024;
 
-        let raw_out = self.dc_blocker.process(tonehole_hp * 0.65 + p_out * 0.55 + subtone_air + key_click);
+        let raw_out =
+            self.dc_blocker.process(tonehole_hp * 0.65 + p_out * 0.55 + subtone_air + key_click);
         let shaped = self.formant_chest.process(raw_out);
         let shaped = self.formant_honk.process(shaped);
         let shaped = self.formant_brass.process(shaped);
-        let out = self.bell_rolloff.process(shaped) * 0.65;
+
+        // Dynamic bell roll-off SVF scaling smoothly with expression, bite & damping
+        let bell_fc = match self.profile {
+            SaxProfile::TenorSax => {
+                (1350.0 + 3850.0 * expr.powf(1.35) * (0.75 + 0.25 * bite)) * (1.0 - 0.35 * damping)
+            }
+            SaxProfile::AltoSax => {
+                (1750.0 + 4650.0 * expr.powf(1.35) * (0.75 + 0.25 * bite)) * (1.0 - 0.35 * damping)
+            }
+        };
+        let out = self
+            .bell_rolloff
+            .process(shaped, bell_fc.clamp(750.0, fs * 0.42), 0.72, SvfMode::Lp12, fs)
+            * 0.65;
 
         if out.is_finite() {
             out

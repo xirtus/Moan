@@ -625,6 +625,20 @@ pub fn folders(format: Format) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::env::var_os(env)
         .map(|v| std::env::split_paths(&v).collect())
         .unwrap_or_default();
+    // Bundled CLAP plug-ins shipped alongside Moan (e.g. PMS.clap, VRIL.clap)
+    if format == Format::Clap {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                out.push(exe_dir.join("clap"));
+                out.push(exe_dir.join("CLAP"));
+                if cfg!(target_os = "macos") {
+                    if let Some(contents) = exe_dir.parent() {
+                        out.push(contents.join("Resources").join("CLAP"));
+                    }
+                }
+            }
+        }
+    }
     if cfg!(target_os = "macos") {
         out.push(PathBuf::from(format!("/Library/Audio/Plug-Ins/{dir}")));
         out.extend(under_home(&format!("Library/Audio/Plug-Ins/{dir}")));

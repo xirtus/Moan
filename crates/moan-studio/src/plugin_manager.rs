@@ -362,6 +362,12 @@ pub fn show(ctx: &egui::Context, p: &Project, s: &mut UiState) {
         .default_width(740.0)
         .default_height(480.0)
         .show(ctx, |ui| {
+            // 1-Click Pure-Rust Ecosystem Installer (PMS + VRIL CLAPs)
+            if crate::ecosystem::draw_ecosystem_bar(ui) {
+                hosted_plugins::scan(true);
+                plugins::rescan(false);
+            }
+            ui.add_space(6.0);
             // Top bar: live status badge pill + search bar with vector icon.
             ui.horizontal(|ui| {
                 let scanning = matches!(status, Scan::Running(..))

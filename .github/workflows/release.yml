@@ -94,9 +94,26 @@ jobs:
             TAG="${{ github.event.inputs.tag }}"
           fi
           OUT_DIR="dist/${{ matrix.artifact }}-${TAG}"
-          mkdir -p "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}/clap"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${OUT_DIR}/"
           cp README.md LICENSE SYMP_THIRD_PARTY_NOTICES.md "${OUT_DIR}/" 2>/dev/null || true
+          # Bundle latest PMS.clap & VRIL.clap alongside Moan so they work out-of-the-box
+          OS_KEY=$( [ "${RUNNER_OS}" = "macOS" ] && echo "macos" || echo "linux" )
+          for REPO_CLAP in "xirtus/pms:PMS.clap" "xirtus/Vril:VRIL.clap"; do
+            REPO="${REPO_CLAP%%:*}"
+            CLAP="${REPO_CLAP##*:}"
+            URL=$(curl -sL "https://api.github.com/repos/${REPO}/releases/latest" \
+              | grep -i "browser_download_url" | grep -i "${OS_KEY}" | grep -iE "\.(zip|tar\.gz)\"" | head -n 1 | cut -d '"' -f 4 || true)
+            if [ -n "${URL}" ]; then
+              TMPD=$(mktemp -d)
+              curl -sL "${URL}" -o "${TMPD}/pkg" && (
+                unzip -q "${TMPD}/pkg" -d "${TMPD}/out" 2>/dev/null || tar -xzf "${TMPD}/pkg" -C "${TMPD}/out" 2>/dev/null || true
+              )
+              FOUND=$(find "${TMPD}/out" -name "${CLAP}" | head -n 1 || true)
+              if [ -n "${FOUND}" ]; then cp -R "${FOUND}" "${OUT_DIR}/clap/"; fi
+              rm -rf "${TMPD}"
+            fi
+          done
           tar -czf "dist/${{ matrix.artifact }}-${TAG}.tar.gz" -C dist "${{ matrix.artifact }}-${TAG}"
           shasum -a 256 "dist/${{ matrix.artifact }}-${TAG}.tar.gz" > "dist/${{ matrix.artifact }}-${TAG}.tar.gz.sha256"
 

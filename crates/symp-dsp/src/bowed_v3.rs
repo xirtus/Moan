@@ -766,6 +766,8 @@ struct DispersiveString {
     bridge_lp: f32,
     symp: [SympatheticString; 4],
     denormal_flip: f32,
+    /// Smoothed string energy for Kirchhoff-Carrier geometric tension modulation.
+    energy_env: f32,
 }
 
 impl DispersiveString {
@@ -787,6 +789,7 @@ impl DispersiveString {
                 SympatheticString::new(),
             ],
             denormal_flip: 1e-20,
+            energy_env: 0.0,
         }
     }
 
@@ -807,6 +810,7 @@ impl DispersiveString {
         for s in &mut self.symp {
             s.clear();
         }
+        self.energy_env = 0.0;
     }
 
     /// Process one sample of the coupled bow-string waveguide.
@@ -829,6 +833,8 @@ impl DispersiveString {
         bridge_cutoff_scale: f32,
         hair_compliance_hz: f32,
         active_bow: bool,
+        bridge_admittance_fb: f32,
+        room_pressure_in: f32,
         fs: f32,
         rng: &mut DetRng,
     ) -> f32 {
@@ -855,7 +861,10 @@ impl DispersiveString {
             + lp_phase_delay(a_nut, omega)
             + 2.0 * ap1_phase_delay(disp_a, omega);
 
-        let total_delay = (fs / freq_hz - filter_delay).clamp(6.0, (MAX_STRING_DELAY - 12) as f32);
+        // Kirchhoff-Carrier geometric tension modulation: hard attacks/plucks raise tension slightly
+        let tension_factor = 1.0 - (self.energy_env * 0.0020).clamp(0.0, 0.0024);
+        let total_delay =
+            ((fs / freq_hz) * tension_factor - filter_delay).clamp(6.0, (MAX_STRING_DELAY - 12) as f32);
         let beta_c = beta.clamp(0.05, 0.34);
         let d_bridge = (total_delay * beta_c).max(2.0);
         let d_nut = (total_delay * (1.0 - beta_c)).max(2.0);
@@ -877,9 +886,9 @@ impl DispersiveString {
             (base_refl - 0.005 * damping).clamp(0.975, 0.998)
         };
 
-        // Bridge reflection (inverting + HF loss)
+        // Bridge reflection (inverting + HF loss + passive two-way A0/B1- bridge admittance feedback)
         self.lp_bridge = (1.0 - a_br) * raw_br + a_br * self.lp_bridge;
-        let v_from_bridge = -self.lp_bridge * refl_gain;
+        let v_from_bridge = -(self.lp_bridge - (bridge_admittance_fb * 0.045).clamp(-0.18, 0.18)) * refl_gain;
 
         // Nut reflection (stiffness dispersion + inverting + HF loss)
         let v_disp = self.disp_2.process(self.disp_1.process(raw_nut, disp_a), disp_a);
@@ -921,11 +930,14 @@ impl DispersiveString {
         let br_pole = lp_pole(br_fc, fs);
         self.bridge_lp = (1.0 - br_pole) * bridge_raw + br_pole * self.bridge_lp;
 
-        // 4 sympathetic open-string comb resonators
+        self.energy_env = self.energy_env * 0.9985 + self.bridge_lp.abs() * 0.0015;
+
+        // 4 sympathetic open-string comb resonators (driven by bridge + external room pressure)
         let open_hz = inst.open_strings_hz();
+        let symp_drive = self.bridge_lp + room_pressure_in * 0.35;
         let mut symp_sum = 0.0_f32;
         for i in 0..4 {
-            symp_sum += self.symp[i].process(self.bridge_lp, open_hz[i], fs);
+            symp_sum += self.symp[i].process(symp_drive, open_hz[i], fs);
         }
 
         self.bridge_lp + symp_sum * 0.14
@@ -950,6 +962,12 @@ struct ModalBody16 {
     x1: f32,
     x2: f32,
     rad_lp: f32,
+    /// Per-mode 1st-order spherical harmonic radiation weights `[W, X, Y, Z]`.
+    rad_w: [[f32; 4]; BODY_LANES],
+    rad_x: [[f32; 4]; BODY_LANES],
+    rad_y: [[f32; 4]; BODY_LANES],
+    rad_z: [[f32; 4]; BODY_LANES],
+    last_rad4: [f32; 4],
 }
 
 impl ModalBody16 {
@@ -966,6 +984,11 @@ impl ModalBody16 {
             x1: 0.0,
             x2: 0.0,
             rad_lp: 0.0,
+            rad_w: [[1.0; 4]; BODY_LANES],
+            rad_x: [[0.0; 4]; BODY_LANES],
+            rad_y: [[0.0; 4]; BODY_LANES],
+            rad_z: [[0.0; 4]; BODY_LANES],
+            last_rad4: [0.0; 4],
         };
         body.update_coeffs(inst, 0.5, true);
         body
@@ -983,6 +1006,7 @@ impl ModalBody16 {
         self.x1 = 0.0;
         self.x2 = 0.0;
         self.rad_lp = 0.0;
+        self.last_rad4 = [0.0; 4];
     }
 
     /// Update 16 modal resonator coefficients if instrument or body size changed.
@@ -1012,6 +1036,25 @@ impl ModalBody16 {
                 self.b0[lane][k] = (1.0 - r) * gain * 0.24;
                 self.c1[lane][k] = 2.0 * r * w0.cos();
                 self.c2[lane][k] = -(r * r);
+
+                // Frequency-dependent 3D multipole directivity (A0 omni -> B1 dipole -> top-plate beam)
+                let body_scale = match inst {
+                    BowedInstrument::Violin => 1.0,
+                    BowedInstrument::Viola => 0.84,
+                    BowedInstrument::Cello => 0.38,
+                    BowedInstrument::Contrabass => 0.24,
+                };
+                let f_norm = f / body_scale;
+                let ratio = f_norm / 460.0;
+                let omni = 1.0 / (1.0 + ratio * ratio);
+                let beam = 1.0 - omni;
+                let idx = lane * 4 + k;
+                let sign_y = if idx % 2 == 0 { 1.0 } else { -1.0 };
+                let sign_z = if (idx / 2) % 2 == 0 { 1.0 } else { -0.65 };
+                self.rad_w[lane][k] = 0.40 + 0.60 * omni;
+                self.rad_x[lane][k] = 0.25 + 0.70 * beam;
+                self.rad_y[lane][k] = (0.15 + 0.55 * beam) * sign_y;
+                self.rad_z[lane][k] = (0.15 + 0.50 * beam) * sign_z;
             }
         }
     }
@@ -1023,6 +1066,10 @@ impl ModalBody16 {
         self.x1 = x;
 
         let mut acc = [0.0_f32; 4];
+        let mut rw = 0.0_f32;
+        let mut rx = 0.0_f32;
+        let mut ry = 0.0_f32;
+        let mut rz = 0.0_f32;
         for lane in 0..BODY_LANES {
             let b0 = self.b0[lane];
             let c1 = self.c1[lane];
@@ -1034,10 +1081,15 @@ impl ModalBody16 {
             for k in 0..4 {
                 y[k] = b0[k] * dx + c1[k] * y1[k] + c2[k] * y2[k];
                 acc[k] += y[k];
+                rw += y[k] * self.rad_w[lane][k];
+                rx += y[k] * self.rad_x[lane][k];
+                ry += y[k] * self.rad_y[lane][k];
+                rz += y[k] * self.rad_z[lane][k];
             }
             self.y2[lane] = y1;
             self.y1[lane] = y;
         }
+        self.last_rad4 = [rw, rx, ry, rz];
 
         let sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
         // Gentle wooden plate air-radiation roll-off
@@ -1050,6 +1102,18 @@ impl ModalBody16 {
         let pole = lp_pole(rad_fc, self.sample_rate);
         self.rad_lp = (1.0 - pole) * sum + pole * self.rad_lp;
         self.rad_lp
+    }
+
+    /// Low-order body modes (A0 + B1-) fed back passively to the bridge for two-way coupling.
+    #[inline]
+    fn bridge_admittance_feedback(&self) -> f32 {
+        self.y1[0][0] + self.y1[0][1]
+    }
+
+    /// Last 4-channel 1st-order spherical harmonic `[W, X, Y, Z]` acoustic radiation frame.
+    #[inline]
+    fn last_radiator4(&self) -> [f32; 4] {
+        self.last_rad4
     }
 }
 
@@ -1538,6 +1602,8 @@ pub struct SympBowedV3Engine {
     osc_phase: f32,
     sub_phase: f32,
     fund_lp: f32,
+    /// External room-pressure bus (from VRIL `AcousticStage` / Moan) for sympathetic string bleed.
+    room_pressure_in: f32,
 }
 
 impl SympBowedV3Engine {
@@ -1606,6 +1672,7 @@ impl SympBowedV3Engine {
             osc_phase: 0.0,
             sub_phase: 0.0,
             fund_lp: 0.0,
+            room_pressure_in: 0.0,
         };
         let default_preset = match instrument {
             BowedInstrument::Violin => 0,
@@ -1631,6 +1698,20 @@ impl SympBowedV3Engine {
     #[inline]
     pub fn articulation(&self) -> BowedArticulation {
         self.articulation
+    }
+
+    /// Inject external acoustic room pressure (e.g. from VRIL `AcousticStage` or Moan stage bus)
+    /// so SYMP's 4 open sympathetic strings physically respond to the shared room.
+    #[inline]
+    pub fn inject_room_pressure(&mut self, pressure: f32) {
+        self.room_pressure_in = pressure;
+    }
+
+    /// Latest 4-channel 1st-order spherical harmonic `[W, X, Y, Z]` body radiation frame
+    /// (directly compatible with VRIL `Radiator4`).
+    #[inline]
+    pub fn last_radiator4(&self) -> [f32; 4] {
+        self.body.last_radiator4()
     }
 
     #[inline]
@@ -2110,6 +2191,8 @@ impl SympBowedV3Engine {
             bridge_cutoff_scale,
             hair_compliance_hz,
             active_bow,
+            self.body.bridge_admittance_feedback(),
+            self.room_pressure_in,
             fs,
             &mut self.rng,
         );

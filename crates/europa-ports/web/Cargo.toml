@@ -1,0 +1,22 @@
+[package]
+name = "europa-web"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "EuropaRack web studio engine: europa-ports compiled to WebAssembly with a small C ABI"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+europa-ports = { path = "..", features = ["import"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+
+# Standalone: not part of any parent workspace.
+[workspace]

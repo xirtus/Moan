@@ -1,0 +1,13 @@
+[package]
+name = "symp-freyja-web"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP Freyja as a zero-import WebAssembly module for the Freyja studio page"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+symp-freyja = { path = ".." }

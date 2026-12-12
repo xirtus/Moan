@@ -1,0 +1,22 @@
+[package]
+name = "europa-ports"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "EuropaRack module library: faithful pure-Rust ports of open-source (GPL/MIT/BSD) Rack-format modules, plus a Rack-compatible engine and .vcv patch importer"
+
+[features]
+default = ["std"]
+std = ["dep:serde_json"]
+# .vcv / .vcvs patch importer (JSON + zstd'd tar)
+import = ["std", "dep:ruzstd", "dep:tar"]
+
+[dependencies]
+libm = "0.2"
+serde_json = { version = "1", optional = true }
+ruzstd = { version = "0.8", optional = true }
+tar = { version = "0.4", optional = true, default-features = false }
+
+[[example]]
+name = "vcvload"
+required-features = ["import"]

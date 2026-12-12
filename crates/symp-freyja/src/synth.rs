@@ -540,6 +540,12 @@ impl Freyja {
                 self.each_voice(|vc| vc.distortion.iter_mut().for_each(|d| d.algo = a));
             }
             "dist_on" => self.dist_on = b,
+            // Play mode as stored in patches (misc "legato": 0 legato, 1 poly, 2 retrigger).
+            "legato" => self.set_play_mode(match v as i32 + 1 {
+                1 => PlayMode::Legato,
+                3 => PlayMode::Retrig,
+                _ => PlayMode::Poly,
+            }),
             "glide" => {
                 let g = libm::powf(v, 44_800.0 / self.sr);
                 self.each_voice(|vc| vc.osc.iter_mut().for_each(|o| o.bases_mut().into_iter().for_each(|b| b.glide = g)));

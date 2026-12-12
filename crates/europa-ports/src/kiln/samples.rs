@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: CC0-1.0
+//! Drum sample banks of WSTD-Drums / DrumKit (CC0-1.0): raw 32-bit float, 44.1 kHz, mono.
+//! Generated list; the audio lives in `data/kiln`.
+
+use super::DrumSample;
+
+pub static KICK: [DrumSample; 2] = [
+    DrumSample { pitch: 55.0, bytes: include_bytes!("../../data/kiln/kick/01.raw") },
+    DrumSample { pitch: 60.0, bytes: include_bytes!("../../data/kiln/kick/02.raw") },
+];
+pub static BD9: [DrumSample; 16] = [
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/01.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/02.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/03.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/04.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/05.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/06.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/07.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/08.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/09.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/10.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/11.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/12.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/13.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/14.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/15.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/bd9/16.raw") },
+];
+pub static SNARE: [DrumSample; 16] = [
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/01.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/02.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/03.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/04.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/05.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/06.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/07.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/08.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/09.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/10.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/11.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/12.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/13.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/14.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/15.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/snare/16.raw") },
+];
+pub static CLOSEDHH: [DrumSample; 15] = [
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/01.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/02.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/03.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/04.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/05.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/06.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/07.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/08.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/09.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/10.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/11.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/12.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/13.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/14.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/closedhh/15.raw") },
+];
+pub static OPENHH: [DrumSample; 14] = [
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/01.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/02.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/03.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/04.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/05.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/06.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/07.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/08.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/09.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/10.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/11.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/12.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/13.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/openhh/14.raw") },
+];
+pub static CR78: [DrumSample; 7] = [
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/cr78/01.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/cr78/02.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/cr78/03.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/cr78/04.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/cr78/05.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/cr78/06.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/cr78/07.raw") },
+];
+pub static DMX: [DrumSample; 12] = [
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/01.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/02.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/03.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/04.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/05.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/06.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/07.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/08.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/09.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/10.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/11.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/dmx/12.raw") },
+];
+pub static TOMI: [DrumSample; 14] = [
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/01.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/02.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/03.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/04.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/05.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/06.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/07.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/08.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/09.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/10.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/11.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/12.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/13.raw") },
+    DrumSample { pitch: 0.0, bytes: include_bytes!("../../data/kiln/tomi/14.raw") },
+];

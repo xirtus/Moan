@@ -1233,6 +1233,10 @@ enum CtxAction {
     VocalSyncAlignAbove(usize, usize),
     ExtractPolyphonicMidi(usize, usize),
     PaulstretchAmbient(usize, usize),
+    AudioSnapQuantize(usize, usize),
+    RepairDeclickDeclip(usize, usize),
+    RepairRemove60HzHum(usize, usize),
+    RepairDereverb(usize, usize),
     ToggleTakeFolder(usize, usize),
     FlattenTakeFolder(usize, usize),
     Normalize(usize, usize),
@@ -1372,6 +1376,34 @@ fn region_items(
             "Paulstretch Ambient (8x)",
             "",
             CtxAction::PaulstretchAmbient(ti, ri),
+            picked,
+        );
+        pick(
+            ui,
+            "AudioSnap: Quantize Region",
+            "",
+            CtxAction::AudioSnapQuantize(ti, ri),
+            picked,
+        );
+        pick(
+            ui,
+            "Repair: De-Click & De-Clip",
+            "",
+            CtxAction::RepairDeclickDeclip(ti, ri),
+            picked,
+        );
+        pick(
+            ui,
+            "Repair: Remove 60 Hz Hum",
+            "",
+            CtxAction::RepairRemove60HzHum(ti, ri),
+            picked,
+        );
+        pick(
+            ui,
+            "Repair: De-Reverb (Tighten Room)",
+            "",
+            CtxAction::RepairDereverb(ti, ri),
             picked,
         );
         ui.menu_button(tr("Smart Tempo"), |ui| {
@@ -1639,6 +1671,32 @@ fn apply_ctx(action: CtxAction, p: &mut Project, s: &mut UiState, lanes_w: f32) 
                 t,
                 r,
                 crate::audio_dna_ui::DEFAULT_PAULSTRETCH_FACTOR,
+            ) {
+                Ok(msg) | Err(msg) => s.status = Some(msg),
+            }
+        }
+        CtxAction::AudioSnapQuantize(t, r) => {
+            match crate::audio_dna_ui::audiosnap_quantize_region(p, t, r) {
+                Ok(msg) | Err(msg) => s.status = Some(msg),
+            }
+        }
+        CtxAction::RepairDeclickDeclip(t, r) => {
+            match crate::audio_dna_ui::repair_declick_declip_region(p, t, r) {
+                Ok(msg) | Err(msg) => s.status = Some(msg),
+            }
+        }
+        CtxAction::RepairRemove60HzHum(t, r) => {
+            match crate::audio_dna_ui::repair_remove_60hz_hum_region(p, t, r) {
+                Ok(msg) | Err(msg) => s.status = Some(msg),
+            }
+        }
+        CtxAction::RepairDereverb(t, r) => {
+            match crate::audio_dna_ui::repair_dereverb_region(
+                p,
+                t,
+                r,
+                crate::audio_dna_ui::DEFAULT_DEREVERB_AMOUNT,
+                crate::audio_dna_ui::DEFAULT_DEREVERB_DECAY_MS,
             ) {
                 Ok(msg) | Err(msg) => s.status = Some(msg),
             }

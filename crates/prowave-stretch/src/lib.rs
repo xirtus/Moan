@@ -29,12 +29,14 @@
 
 pub mod audiosnap;
 pub mod declick;
+pub mod dereverb;
 pub mod elastic;
 pub mod paulstretch;
 pub mod poly_midi;
 pub mod spectral_repair;
 pub use audiosnap::{detect_group_transients, quantize_group_phase_locked};
 pub use declick::{repair_clicks, repair_clips};
+pub use dereverb::suppress_reverb_tail;
 pub use elastic::{
     stretch_transient_locked, ElasticWarp, MAX_PITCH_SEMITONES, MAX_TIME_RATIO,
     MIN_PITCH_SEMITONES, MIN_TIME_RATIO,

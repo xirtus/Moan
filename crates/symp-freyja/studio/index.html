@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SYMP Freyja</title>
+<meta name="claude:search" content="A playable software synthesizer in the browser: three oscillators, two filters, envelopes, an LFO, patch-cable modulation and effects on a walnut and graphite panel with glowing rainbow waveforms. Play it with the on-screen keyboard, the computer keys or a MIDI keyboard and browse 260 factory patches. A virtual analog and wavetable polysynth studio.">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later. Engine: faithful Rust port of Odin 2 (c) TheWaveWarden, GPL-3.0-or-later; factory patches from the Odin 2 soundbank (same licence). -->
+<style>
+@font-face{font-family:Geist;src:url(Geist-latin.woff2) format('woff2');font-weight:100 900;font-display:swap}
+html,body{margin:0;height:100%;background:#05070a;overflow:hidden;font-family:Geist,system-ui,sans-serif;color:#d8dde6;user-select:none;-webkit-user-select:none}
+#stage{position:absolute;left:50%;top:50%;width:1440px;height:1040px;transform-origin:50% 50%}
+#panel{position:absolute;inset:0;display:block}
+canvas.lens{position:absolute;pointer-events:none}
+svg text{pointer-events:none}
+.knob,.fader,.btn,.wheel,.cable{outline:none}
+.knob:focus-visible .cap,.btn:focus-visible rect{stroke:#f5b8ff;stroke-width:2}
+.lb{font:600 10.5px Geist,sans-serif;letter-spacing:.16em;fill:#7c8aa3;text-anchor:middle}
+.lbs{font:600 9.5px Geist,sans-serif;letter-spacing:.12em;fill:#6b7890;text-anchor:middle}
+.vl{font:500 11px Geist,sans-serif;fill:#c7d0de;text-anchor:middle}
+.ttl{font:700 12px Geist,sans-serif;letter-spacing:.2em;fill:#c7d0de}
+.typ{font:600 10.5px Geist,sans-serif;letter-spacing:.14em;fill:#8fa0bb}
+.brand{font:700 24px Geist,sans-serif;letter-spacing:9px;fill:#d4d7dc}
+.tagl{font:500 9.5px Geist,sans-serif;letter-spacing:2.4px;fill:#9a9ea3}
+.symp{font:800 12px Geist,sans-serif;letter-spacing:5px;fill:#d4d7dc}
+.vfd{font:500 19px Geist,sans-serif;letter-spacing:2px;fill:#f5b8ff;filter:url(#vfdglow)}
+.vfd.n{font-weight:400;letter-spacing:3.5px}
+.vfda{font:500 9px Geist,sans-serif;letter-spacing:2px;fill:#ffb44a;text-anchor:end;filter:url(#vfdglow)}
+.seg{font:600 10.5px Geist,sans-serif;letter-spacing:1.4px;fill:#9aa0ad;text-anchor:middle}
+.seg.on{fill:#eef1f6}
+.jl{font:600 8.5px Geist,sans-serif;letter-spacing:.1em;fill:#7c8aa3;text-anchor:middle}
+.btn{cursor:pointer}
+.cable{cursor:ns-resize}
+#tip{position:fixed;pointer-events:none;z-index:9;font:600 12px Geist;letter-spacing:.06em;color:#f5b8ff;background:rgba(5,7,10,.88);border:1px solid #2a3140;border-radius:4px;padding:5px 8px;display:none;white-space:nowrap}
+#menu{position:fixed;z-index:8;display:none;column-gap:4px;min-width:150px;max-height:70vh;overflow:auto;background:linear-gradient(#1c2230,#0d1118);border:1px solid #000;border-radius:6px;box-shadow:0 20px 50px #000,inset 0 1px 0 #3a4356;padding:5px}
+#menu button{all:unset;cursor:pointer;font:600 13px Geist;letter-spacing:.1em;color:#c7d0de;padding:9px 12px;border-radius:4px}
+#menu button:hover,#menu button:focus-visible{background:#262e3d;color:#fff}
+#menu button.on{color:#f5b8ff}
+#menu .mh{font:700 10px Geist;letter-spacing:.2em;color:#ffb44a;padding:10px 12px 4px}
+#lib{position:fixed;inset:0;background:rgba(3,4,6,.72);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;z-index:5}
+#lib[hidden]{display:none}
+.libbox{width:min(1120px,94vw);height:min(740px,88vh);display:flex;flex-direction:column;gap:10px;padding:16px 18px;border-radius:10px;
+ background:repeating-linear-gradient(0deg,rgba(255,255,255,.02) 0 1px,transparent 1px 3px),linear-gradient(#1b212c,#0c1017);
+ border:1px solid #000;box-shadow:0 30px 80px #000,inset 0 1px 0 #39424f}
+.libtop{display:flex;gap:8px;align-items:center}
+.libtop .t{font:800 18px Geist;letter-spacing:.3em;color:#e6eefb;margin-right:10px}
+#libSearch{flex:1;background:#03060c;border:1px solid #000;border-radius:5px;padding:11px 14px;color:#f5b8ff;font:600 15px Geist;letter-spacing:.06em;box-shadow:inset 0 2px 6px #000;outline:none}
+.mb{background:linear-gradient(#323a48,#171c25);border:1px solid #000;border-radius:5px;color:#e8eaee;font:700 11px Geist;letter-spacing:.18em;padding:11px 15px;cursor:pointer}
+.mb:hover{background:linear-gradient(#3e4859,#202734)}
+#libCats{display:flex;flex-wrap:wrap;gap:5px}
+.chip{background:#0b0f16;border:1px solid #000;border-radius:4px;color:#8a95a8;font:700 11px Geist;letter-spacing:.08em;padding:7px 10px;cursor:pointer}
+.chip.on{color:#05070a;background:linear-gradient(90deg,#f43f5e,#fb923c,#facc15,#34d399,#22d3ee,#60a5fa,#a78bfa,#e879f9)}
+#libGrid{flex:1;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:5px;align-content:start;padding-right:4px}
+.cell{display:flex;align-items:center;gap:9px;background:#0a0d13;border:1px solid #000;border-radius:4px;color:#cfd6e2;font:600 13.5px Geist;letter-spacing:.03em;padding:11px 10px 17px;cursor:pointer;text-align:left;position:relative}
+.cell i{width:7px;height:7px;border-radius:50%;flex:none;box-shadow:0 0 7px currentColor}
+.cell em{position:absolute;right:8px;bottom:4px;font:500 9.5px Geist;color:#5b6577;font-style:normal;letter-spacing:.06em}
+.cell:hover{background:#141a24}
+.cell.on{background:#05070a;color:#f5b8ff;box-shadow:inset 0 0 0 1px #d58bff,0 0 12px rgba(213,139,255,.35)}
+#libMsg{font:600 12px Geist;color:#ffb44a;letter-spacing:.08em;min-width:90px;text-align:right}
+#drop{position:fixed;inset:0;z-index:7;display:none;align-items:center;justify-content:center;background:rgba(5,7,10,.7);font:700 22px Geist;letter-spacing:.3em;color:#f5b8ff;border:3px dashed #d58bff}
+</style>
+</head>
+<body>
+<div id="stage">
+<svg id="panel" width="1440" height="1040" viewBox="0 0 1440 1040" xmlns="http://www.w3.org/2000/svg" role="application" aria-label="SYMP Freyja synthesizer">
+<defs>
+<radialGradient id="kcap" cx="38%" cy="30%" r="80%"><stop offset="0" stop-color="#5b6577"/><stop offset=".45" stop-color="#262d3a"/><stop offset="1" stop-color="#0b0e14"/></radialGradient>
+<radialGradient id="kskirt" cx="50%" cy="50%" r="50%"><stop offset=".78" stop-color="#05070a"/><stop offset=".9" stop-color="#2b3240"/><stop offset="1" stop-color="#0a0d12"/></radialGradient>
+<linearGradient id="kshine" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<linearGradient id="brushed" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b212c"/><stop offset=".5" stop-color="#121720"/><stop offset="1" stop-color="#0c1017"/></linearGradient>
+<linearGradient id="walnut" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#2a160c"/><stop offset=".3" stop-color="#5a3219"/><stop offset=".55" stop-color="#3b200f"/><stop offset=".8" stop-color="#6b3c1e"/><stop offset="1" stop-color="#28140a"/></linearGradient>
+<pattern id="wgrain" width="60" height="140" patternUnits="userSpaceOnUse"><path d="M8 0 C14 45 3 90 10 140 M24 0 C30 55 19 80 26 140 M41 0 C36 35 47 100 40 140 M53 0 C58 40 50 95 55 140" stroke="#000" stroke-opacity=".2" fill="none"/></pattern>
+<linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0d1524"/><stop offset="1" stop-color="#03060c"/></linearGradient>
+<linearGradient id="glassHi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".10"/><stop offset=".35" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<linearGradient id="fadercap" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6b7486"/><stop offset=".48" stop-color="#2a303c"/><stop offset=".52" stop-color="#11151c"/><stop offset="1" stop-color="#3a4150"/></linearGradient>
+<linearGradient id="panelA" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a202b"/><stop offset="1" stop-color="#0f131a"/></linearGradient>
+<radialGradient id="jack" cx="45%" cy="40%" r="60%"><stop offset="0" stop-color="#c9ced8"/><stop offset=".55" stop-color="#6b7280"/><stop offset="1" stop-color="#2a2f38"/></radialGradient>
+<filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="glowS" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="glowBig" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="7"/></filter>
+<filter id="fdrop" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000" flood-opacity=".75"/></filter>
+<filter id="cdrop" x="-10%" y="-10%" width="120%" height="140%"><feDropShadow dx="0" dy="4" stdDeviation="2.5" flood-color="#000" flood-opacity=".7"/></filter>
+<pattern id="brush" width="400" height="3" patternUnits="userSpaceOnUse"><line x1="0" y1="1" x2="400" y2="1" stroke="#fff" stroke-opacity=".018"/></pattern>
+<pattern id="grain" width="6" height="6" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".5" fill="#fff" fill-opacity=".03"/><circle cx="4" cy="4" r=".5" fill="#000" fill-opacity=".2"/></pattern>
+<linearGradient id="vfdglass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b0812"/><stop offset=".5" stop-color="#06050a"/><stop offset="1" stop-color="#0d0a15"/></linearGradient>
+<linearGradient id="vglare" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".09"/><stop offset=".35" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<pattern id="mesh" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0,0H4M0,0V4" stroke="#000" stroke-opacity=".55" stroke-width=".8"/></pattern>
+<filter id="vfdglow" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<linearGradient id="keyface" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a3d40"/><stop offset="1" stop-color="#222427"/></linearGradient>
+<linearGradient id="white" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#cfd2d8"/><stop offset=".85" stop-color="#eef0f2"/><stop offset="1" stop-color="#b5b8bf"/></linearGradient>
+<linearGradient id="black" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2f38"/><stop offset=".85" stop-color="#0b0e14"/><stop offset="1" stop-color="#3a414c"/></linearGradient>
+<linearGradient id="wheel" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a0b0d"/><stop offset=".5" stop-color="#4a4f5c"/><stop offset="1" stop-color="#0a0b0d"/></linearGradient>
+<filter id="soft"><feGaussianBlur stdDeviation="3"/></filter>
+</defs>
+</svg>
+</div>
+<div id="lib" hidden>
+ <div class="libbox" role="dialog" aria-label="Patch library">
+  <div class="libtop"><span class="t">PATCHES</span><input id="libSearch" placeholder="Search 260 patches" autocomplete="off" spellcheck="false">
+   <button class="mb" id="libLoad" title="Load an Odin 2 .odin patch file">LOAD .ODIN</button>
+   <span id="libMsg"></span><button class="mb" id="libClose" aria-label="Close">✕</button></div>
+  <div id="libCats"></div>
+  <div id="libGrid"></div>
+  <input type="file" id="odinFile" accept=".odin" hidden>
+ </div>
+</div>
+<div id="menu" role="menu"></div>
+<div id="tip"></div>
+<div id="drop">DROP .ODIN PATCH</div>
+<script src="freyja.js"></script>
+<script src="pages.js"></script>
+</body>
+</html>

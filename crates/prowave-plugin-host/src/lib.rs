@@ -196,8 +196,25 @@ pub(crate) trait Backend {
     fn is_instrument(&self) -> bool {
         false
     }
+    /// Whether this plug-in exposes an optional external sidechain audio input bus.
+    fn has_sidechain(&self) -> bool {
+        false
+    }
     /// One block in place, after applying `changes` (parameter index, position).
     fn process(&self, left: &mut [f32], right: &mut [f32], changes: &[(u32, f32)]);
+    /// One block in place with an optional stereo sidechain input bus.
+    /// Backends without a sidechain bus fall back to [`Backend::process`].
+    fn process_with_sidechain(
+        &self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc_left: &[f32],
+        sc_right: &[f32],
+        changes: &[(u32, f32)],
+    ) {
+        let _ = (sc_left, sc_right);
+        self.process(left, right, changes);
+    }
     /// One block in place with both parameter `changes` and `midi` note/CC/pitch-bend events.
     fn process_with_midi(
         &self,
@@ -383,6 +400,11 @@ impl LocalInstance {
         self.0.backend.is_instrument()
     }
 
+    /// Whether this loaded plug-in exposes an optional external sidechain audio bus.
+    pub fn has_sidechain(&self) -> bool {
+        self.0.backend.has_sidechain()
+    }
+
     /// The parameters whose position is not what the main thread last knew (the plug-in's own
     /// window moved them, a state was loaded, automation played), with the new position.
     /// Parameters for which `skip` is true are left for a later call.
@@ -479,6 +501,42 @@ impl LocalProcessor {
         }
     }
 
+    /// One block in place with an external stereo sidechain bus (`sc_left`, `sc_right`).
+    /// Plug-ins without a sidechain bus fall back to normal stereo processing.
+    /// No allocation, no lock.
+    pub fn process_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc_left: &[f32],
+        sc_right: &[f32],
+    ) {
+        let shared = Arc::as_ptr(&self.0);
+        let audio = self.audio();
+        let mut n = audio.pending;
+        while n < MAX_CHANGES {
+            match audio.moves.pop() {
+                Ok(change) => {
+                    audio.changes[n] = change;
+                    n += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        audio.pending = 0;
+
+        let frames = left.len().min(right.len());
+        // SAFETY: `shared` points into the `Arc` this handle holds.
+        let backend = unsafe { &(*shared).backend };
+        backend.process_with_sidechain(
+            &mut left[..frames],
+            &mut right[..frames],
+            sc_left,
+            sc_right,
+            &audio.changes[..n],
+        );
+    }
+
     /// Queues a MIDI / note event on the audio thread for delivery in the next block.
     pub fn queue_midi(&mut self, event: MidiEvent) {
         let audio = self.audio();
@@ -491,6 +549,11 @@ impl LocalProcessor {
     /// Whether this processor is an instrument (accepts note/MIDI events).
     pub fn is_instrument(&self) -> bool {
         self.0.backend.is_instrument()
+    }
+
+    /// Whether this processor exposes an optional external sidechain audio bus.
+    pub fn has_sidechain(&self) -> bool {
+        self.0.backend.has_sidechain()
     }
 
     /// Automation, on the audio thread: parameter `index` goes to position `norm` at the next
@@ -621,6 +684,15 @@ impl Instance {
         }
     }
 
+    /// Whether this loaded plug-in exposes an optional external sidechain audio bus.
+    pub fn has_sidechain(&self) -> bool {
+        match &self.0 {
+            Kind::Local(x) => x.has_sidechain(),
+            #[cfg(unix)]
+            Kind::Remote(_) => false,
+        }
+    }
+
     /// The handle the audio thread plays.
     pub fn processor(&self) -> Processor {
         Processor(match &self.0 {
@@ -715,6 +787,35 @@ impl Processor {
                 let _ = midi;
                 p.process(left, right);
             }
+        }
+    }
+
+    /// One block in place with an optional external stereo sidechain bus.
+    /// Plug-ins without sidechain support fall back to [`Processor::process`].
+    /// No allocation, no lock.
+    pub fn process_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc_left: &[f32],
+        sc_right: &[f32],
+    ) {
+        match &mut self.0 {
+            ProcessorKind::Local(p) => p.process_with_sidechain(left, right, sc_left, sc_right),
+            #[cfg(unix)]
+            ProcessorKind::Remote(p) => {
+                let _ = (sc_left, sc_right);
+                p.process(left, right);
+            }
+        }
+    }
+
+    /// Whether this processor exposes an optional external sidechain audio bus.
+    pub fn has_sidechain(&self) -> bool {
+        match &self.0 {
+            ProcessorKind::Local(p) => p.has_sidechain(),
+            #[cfg(unix)]
+            ProcessorKind::Remote(_) => false,
         }
     }
 
@@ -979,4 +1080,112 @@ pub(crate) unsafe fn c_text(ptr: *const std::os::raw::c_char) -> String {
 pub(crate) fn buffer_text(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SidechainDuckBackend {
+        sidechain_enabled: bool,
+    }
+
+    impl Backend for SidechainDuckBackend {
+        fn params(&self) -> Vec<ParamInfo> {
+            Vec::new()
+        }
+        fn main_param(&self, _index: usize) -> f32 {
+            0.0
+        }
+        fn main_text(&self, _index: usize, _norm: f32) -> String {
+            String::new()
+        }
+        fn main_latency(&self) -> usize {
+            0
+        }
+        fn main_save(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn main_load(&self, _state: &[u8]) -> bool {
+            false
+        }
+        fn has_sidechain(&self) -> bool {
+            self.sidechain_enabled
+        }
+        fn process(&self, left: &mut [f32], right: &mut [f32], _changes: &[(u32, f32)]) {
+            for s in left.iter_mut().chain(right.iter_mut()) {
+                *s *= 0.5;
+            }
+        }
+        fn process_with_sidechain(
+            &self,
+            left: &mut [f32],
+            right: &mut [f32],
+            sc_left: &[f32],
+            sc_right: &[f32],
+            changes: &[(u32, f32)],
+        ) {
+            if !self.sidechain_enabled {
+                self.process(left, right, changes);
+                return;
+            }
+            for i in 0..left.len().min(right.len()) {
+                let key = sc_left
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .abs()
+                    .max(sc_right.get(i).copied().unwrap_or(0.0).abs());
+                let gain = 1.0 / (1.0 + key * 4.0);
+                left[i] *= gain;
+                right[i] *= gain;
+            }
+        }
+        fn reset(&self) {}
+    }
+
+    #[test]
+    fn processor_sidechain_routing_and_fallback() {
+        let info = PluginInfo {
+            format: Format::Clap,
+            id: "org.test.sidechain".into(),
+            name: "Sidechain Test".into(),
+            vendor: "Test".into(),
+            path: PathBuf::new(),
+        };
+
+        // 1. Plugin WITH sidechain bus: `has_sidechain() == true`, loud key ducks main audio.
+        let inst_sc = Instance(Kind::Local(LocalInstance::new(
+            Box::new(SidechainDuckBackend {
+                sidechain_enabled: true,
+            }),
+            info.clone(),
+        )));
+        assert!(inst_sc.has_sidechain());
+        let mut proc_sc = inst_sc.processor();
+        assert!(proc_sc.has_sidechain());
+        let mut l = [0.8_f32; 64];
+        let mut r = [-0.8_f32; 64];
+        let sc_l = [1.0_f32; 64];
+        let sc_r = [1.0_f32; 64];
+        proc_sc.process_with_sidechain(&mut l, &mut r, &sc_l, &sc_r);
+        assert!((l[0] - 0.16).abs() < 1e-5);
+        assert!((r[0] + 0.16).abs() < 1e-5);
+
+        // 2. Plugin WITHOUT sidechain bus: `has_sidechain() == false`, falls back to `process`.
+        let inst_no_sc = Instance(Kind::Local(LocalInstance::new(
+            Box::new(SidechainDuckBackend {
+                sidechain_enabled: false,
+            }),
+            info,
+        )));
+        assert!(!inst_no_sc.has_sidechain());
+        let mut proc_no_sc = inst_no_sc.processor();
+        assert!(!proc_no_sc.has_sidechain());
+        let mut l2 = [0.8_f32; 64];
+        let mut r2 = [-0.8_f32; 64];
+        proc_no_sc.process_with_sidechain(&mut l2, &mut r2, &sc_l, &sc_r);
+        assert!((l2[0] - 0.4).abs() < 1e-5);
+        assert!((r2[0] + 0.4).abs() < 1e-5);
+    }
 }

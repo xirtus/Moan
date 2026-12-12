@@ -476,6 +476,8 @@ struct Audio {
     use_clap_notes: bool,
     /// Input: the block's sound (the plug-in may not write here). Output: what it made.
     input: [Vec<f32>; 2],
+    /// Optional stereo sidechain input bus (input bus 1 when `has_sidechain` is true).
+    sidechain: [Vec<f32>; 2],
     output: [Vec<f32>; 2],
     /// Silence for the inputs nobody feeds, and a place for the outputs nobody hears.
     silence: Vec<f32>,
@@ -513,6 +515,7 @@ pub(crate) struct ClapBackend {
     latency_ext: *const LatencyExt,
     state_ext: *const StateExt,
     is_instrument: bool,
+    has_sidechain: bool,
     params: Vec<Param>,
     /// Sorted `(param_id, param_index)` pairs for audio-thread `out_events` feedback lookup.
     param_id_map: Vec<(u32, u32)>,
@@ -793,6 +796,11 @@ fn validate_port_config(
     Ok(is_instrument)
 }
 
+/// Returns `true` when CLAP `audio-ports` input bus 1 is a valid mono or stereo sidechain bus.
+fn has_sidechain_bus(audio_ins: &[u32]) -> bool {
+    audio_ins.get(1).is_some_and(|&c| (1..=2).contains(&c))
+}
+
 /// Whether the plug-in's main note input port should receive native `CLAP_EVENT_NOTE_ON/OFF`
 /// events (`true`) or raw `CLAP_EVENT_MIDI` note messages (`false`).
 fn prefers_clap_note_dialect(note_ins: &[NotePortInfo]) -> bool {
@@ -1032,6 +1040,7 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
         }
     };
     let use_clap_notes = prefers_clap_note_dialect(&note_ins);
+    let has_sidechain = has_sidechain_bus(&ins);
 
     let mut params = Vec::new();
     let mut names = Vec::new();
@@ -1090,6 +1099,7 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
         block,
         use_clap_notes,
         input: [vec![0.0; block], vec![0.0; block]],
+        sidechain: [vec![0.0; block], vec![0.0; block]],
         output: [vec![0.0; block], vec![0.0; block]],
         silence: vec![0.0; block],
         spare: vec![0.0; block],
@@ -1102,12 +1112,15 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
         feedback_tx,
     };
     // The first port of each direction carries the strip's sound; a mono port gets the left
-    // channel. Every other channel is fed silence or written to the spare buffer.
+    // channel. Input bus 1 carries the optional stereo sidechain when present; every other
+    // channel is fed silence or written to the spare buffer.
     for (index, channels) in ins.iter().enumerate() {
         let list = (0..*channels)
             .map(|c| match (index, c) {
                 (0, 0) => audio.input[0].as_mut_ptr(),
                 (0, 1) => audio.input[1].as_mut_ptr(),
+                (1, 0) if has_sidechain => audio.sidechain[0].as_mut_ptr(),
+                (1, 1) if has_sidechain => audio.sidechain[1].as_mut_ptr(),
                 _ => audio.silence.as_mut_ptr(),
             })
             .collect();
@@ -1143,6 +1156,7 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
         latency_ext,
         state_ext,
         is_instrument,
+        has_sidechain,
         params,
         param_id_map,
         names,
@@ -1262,6 +1276,10 @@ impl Backend for ClapBackend {
         self.is_instrument
     }
 
+    fn has_sidechain(&self) -> bool {
+        self.has_sidechain
+    }
+
     fn main_has_editor(&self) -> bool {
         // SAFETY: a non-null extension is static data of the plug-in.
         let supported = unsafe { self.gui_ext.as_ref() }.and_then(|e| e.is_api_supported);
@@ -1345,13 +1363,44 @@ impl Backend for ClapBackend {
     }
 
     fn process(&self, left: &mut [f32], right: &mut [f32], changes: &[(u32, f32)]) {
-        self.process_with_midi(left, right, changes, &[]);
+        self.process_internal(left, right, None, changes, &[]);
+    }
+
+    fn process_with_sidechain(
+        &self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc_left: &[f32],
+        sc_right: &[f32],
+        changes: &[(u32, f32)],
+    ) {
+        self.process_internal(left, right, Some((sc_left, sc_right)), changes, &[]);
     }
 
     fn process_with_midi(
         &self,
         left: &mut [f32],
         right: &mut [f32],
+        changes: &[(u32, f32)],
+        midi: &[MidiEvent],
+    ) {
+        self.process_internal(left, right, None, changes, midi);
+    }
+
+    fn reset(&self) {
+        if let Some(reset) = self.plugin().reset {
+            // SAFETY: `reset` on the audio thread, on an activated plug-in.
+            unsafe { reset(self.plugin) };
+        }
+    }
+}
+
+impl ClapBackend {
+    fn process_internal(
+        &self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sidechain: Option<(&[f32], &[f32])>,
         changes: &[(u32, f32)],
         midi: &[MidiEvent],
     ) {
@@ -1417,6 +1466,20 @@ impl Backend for ClapBackend {
             audio.input[0][..frames].copy_from_slice(&left[..frames]);
             audio.input[1][..frames].copy_from_slice(&right[..frames]);
         }
+        if self.has_sidechain {
+            if let Some((sc_l, sc_r)) = sidechain {
+                let sc_n = frames.min(sc_l.len()).min(sc_r.len());
+                audio.sidechain[0][..sc_n].copy_from_slice(&sc_l[..sc_n]);
+                audio.sidechain[1][..sc_n].copy_from_slice(&sc_r[..sc_n]);
+                if sc_n < frames {
+                    audio.sidechain[0][sc_n..frames].fill(0.0);
+                    audio.sidechain[1][sc_n..frames].fill(0.0);
+                }
+            } else {
+                audio.sidechain[0][..frames].fill(0.0);
+                audio.sidechain[1][..frames].fill(0.0);
+            }
+        }
         audio.output[0][..frames].fill(0.0);
         audio.output[1][..frames].fill(0.0);
 
@@ -1467,13 +1530,6 @@ impl Backend for ClapBackend {
             .is_some_and(|p| p.channels.len() == 1);
         left[..frames].copy_from_slice(&audio.output[0][..frames]);
         right[..frames].copy_from_slice(&audio.output[usize::from(!mono)][..frames]);
-    }
-
-    fn reset(&self) {
-        if let Some(reset) = self.plugin().reset {
-            // SAFETY: `reset` on the audio thread, on an activated plug-in.
-            unsafe { reset(self.plugin) };
-        }
     }
 }
 
@@ -1640,6 +1696,18 @@ mod tests {
         // 0-in / 2-out with no note ports and no instrument feature -> rejected
         let res = validate_port_config(&[], &[2], &[], false);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn clap_sidechain_bus_detection() {
+        use super::has_sidechain_bus;
+        assert!(!has_sidechain_bus(&[]));
+        assert!(!has_sidechain_bus(&[2]));
+        assert!(has_sidechain_bus(&[2, 2]));
+        assert!(has_sidechain_bus(&[2, 1]));
+        assert!(has_sidechain_bus(&[1, 2, 2]));
+        assert!(!has_sidechain_bus(&[2, 0]));
+        assert!(!has_sidechain_bus(&[2, 6]));
     }
 
     #[test]

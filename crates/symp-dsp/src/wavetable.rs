@@ -501,8 +501,8 @@ impl WavePreset {
     }
 }
 
-/// Pure-Rust in-place radix-2 IFFT (used only during init to build band-limited mipmaps).
-fn ifft_radix2(re: &mut [f32; WT_SIZE], im: &mut [f32; WT_SIZE]) {
+/// Pure-Rust in-place radix-2 FFT / IFFT (used only during init to build band-limited mipmaps).
+fn fft_radix2_dir(re: &mut [f32; WT_SIZE], im: &mut [f32; WT_SIZE], inverse: bool) {
     let n = WT_SIZE;
     let mut j = 0usize;
     for i in 1..n {
@@ -518,10 +518,11 @@ fn ifft_radix2(re: &mut [f32; WT_SIZE], im: &mut [f32; WT_SIZE]) {
         }
     }
 
+    let sign = if inverse { 1.0_f32 } else { -1.0_f32 };
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
-        let ang = TAU / len as f32; // +TAU for inverse FFT
+        let ang = sign * TAU / len as f32;
         let wlen_r = ang.cos();
         let wlen_i = ang.sin();
         let mut i = 0;
@@ -545,6 +546,29 @@ fn ifft_radix2(re: &mut [f32; WT_SIZE], im: &mut [f32; WT_SIZE]) {
         }
         len <<= 1;
     }
+}
+
+fn fft_radix2(re: &mut [f32; WT_SIZE], im: &mut [f32; WT_SIZE]) {
+    fft_radix2_dir(re, im, false);
+}
+
+fn ifft_radix2(re: &mut [f32; WT_SIZE], im: &mut [f32; WT_SIZE]) {
+    fft_radix2_dir(re, im, true);
+}
+
+#[inline]
+fn sample_raw_cyclic(frame: &[f32], phase: f32) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let n = frame.len();
+    let p = (phase - phase.floor()) * n as f32;
+    let i0 = (p.floor() as usize) % n;
+    let i1 = (i0 + 1) % n;
+    let frac = p - p.floor();
+    let a = if frame[i0].is_finite() { frame[i0] } else { 0.0 };
+    let b = if frame[i1].is_finite() { frame[i1] } else { 0.0 };
+    a + frac * (b - a)
 }
 
 /// 9-level FFT band-limited mip-mapped wavetable (16 morphable frames x 2048 samples).
@@ -627,6 +651,93 @@ impl Wavetable {
                     let mag = base_spec[f][h] * roll;
                     im[h] = -mag;
                     im[WT_SIZE - h] = mag;
+                }
+                ifft_radix2(&mut re, &mut im);
+                if mip == 0 {
+                    let peak = re.iter().fold(1e-6_f32, |m, &v| m.max(v.abs()));
+                    norm_scale = 0.95 / peak;
+                }
+                let base = ((mip * WT_FRAMES) + f) * WT_SIZE;
+                for i in 0..WT_SIZE {
+                    data[base + i] = re[i] * norm_scale;
+                }
+            }
+        }
+
+        Self { data }
+    }
+
+    /// Resynthesize a 10-mip-level band-limited wavetable from arbitrary user waveform frames.
+    ///
+    /// Each input frame is cyclically resampled to `WT_SIZE = 2048`, DC-removed, analyzed via
+    /// pure-Rust radix-2 FFT to extract its complex harmonic spectrum (`h = 1..=512`), and
+    /// reconstructed across all `WT_MIPS = 10` anti-aliased mip levels with a 6% cosine Gibbs
+    /// rolloff window.
+    pub fn from_raw_frames(frames: &[&[f32]]) -> Self {
+        if frames.is_empty() || frames.iter().all(|f| f.is_empty()) {
+            return Self::build(WaveTableKind::Prime);
+        }
+
+        let mut data = vec![0.0_f32; WT_MIPS * WT_FRAMES * WT_SIZE];
+        let mut spec_re = [0.0_f32; WT_SIZE];
+        let mut spec_im = [0.0_f32; WT_SIZE];
+        let mut re = [0.0_f32; WT_SIZE];
+        let mut im = [0.0_f32; WT_SIZE];
+
+        let src_count = frames.len();
+        for f in 0..WT_FRAMES {
+            // Map output frame `f` across user frames (with smooth morphing if src_count != WT_FRAMES).
+            let pos = if src_count == 1 {
+                0.0_f32
+            } else {
+                (f as f32 / (WT_FRAMES - 1) as f32) * (src_count - 1) as f32
+            };
+            let idx0 = (pos.floor() as usize).min(src_count - 1);
+            let idx1 = (idx0 + 1).min(src_count - 1);
+            let frac = pos - idx0 as f32;
+
+            let s0 = frames[idx0];
+            let s1 = frames[idx1];
+
+            // Cyclically resample to `WT_SIZE` and remove DC mean.
+            let mut mean = 0.0_f32;
+            for i in 0..WT_SIZE {
+                let phase = i as f32 / WT_SIZE as f32;
+                let v0 = sample_raw_cyclic(s0, phase);
+                let v1 = sample_raw_cyclic(s1, phase);
+                let v = v0 + frac * (v1 - v0);
+                spec_re[i] = v;
+                mean += v;
+            }
+            mean /= WT_SIZE as f32;
+            for i in 0..WT_SIZE {
+                spec_re[i] -= mean;
+                spec_im[i] = 0.0;
+            }
+
+            // Extract complex harmonic spectrum via forward radix-2 FFT.
+            fft_radix2(&mut spec_re, &mut spec_im);
+
+            // Build all 10 band-limited mip levels with 6% cosine Gibbs rolloff.
+            let mut norm_scale = 1.0_f32;
+            for mip in 0..WT_MIPS {
+                let max_h = (512usize >> mip).max(1);
+                re.fill(0.0);
+                im.fill(0.0);
+                for h in 1..=max_h {
+                    let roll_start = 0.94 * max_h as f32;
+                    let roll = if max_h > 2 && (h as f32) > roll_start {
+                        let t = (h as f32 - roll_start) / (0.06 * max_h as f32).max(1.0);
+                        0.5 * (1.0 + (core::f32::consts::PI * t.clamp(0.0, 1.0)).cos())
+                    } else {
+                        1.0
+                    };
+                    let hr = spec_re[h] * roll;
+                    let hi = spec_im[h] * roll;
+                    re[h] = hr;
+                    im[h] = hi;
+                    re[WT_SIZE - h] = hr;
+                    im[WT_SIZE - h] = -hi;
                 }
                 ifft_radix2(&mut re, &mut im);
                 if mip == 0 {
@@ -1112,6 +1223,11 @@ impl SympWaveEngine {
             .iter()
             .filter(|v| v.active && !v.sleep_gate.is_asleep())
             .count()
+    }
+
+    /// Load a custom resynthesized [`Wavetable`] into oscillator table slot `slot`.
+    pub fn set_custom_table(&mut self, slot: WaveTableKind, table: Wavetable) {
+        self.tables[slot as usize] = table;
     }
 
     pub fn load_wave_preset(&mut self, preset: WavePreset) {
@@ -2093,5 +2209,63 @@ mod tests {
                 "SimdCytomicSvf4 diverged from scalar CytomicSvf on {mode:?}: max_err={max_err}"
             );
         }
+    }
+
+    #[test]
+    fn wavetable_from_raw_frames_resynthesizes_and_anti_aliases() {
+        // Non-power-of-2 custom single-cycle waveform: fundamental + 3rd + 5th harmonics.
+        let n_raw = 333usize;
+        let raw_a: Vec<f32> = (0..n_raw)
+            .map(|i| {
+                let ph = TAU * i as f32 / n_raw as f32;
+                ph.sin() + 0.5 * (3.0 * ph).sin() + 0.25 * (5.0 * ph).sin()
+            })
+            .collect();
+        let raw_b: Vec<f32> = (0..n_raw)
+            .map(|i| {
+                let ph = TAU * i as f32 / n_raw as f32;
+                ph.sin()
+            })
+            .collect();
+
+        let wt = Wavetable::from_raw_frames(&[&raw_a, &raw_b]);
+
+        // 1. Low-frequency playback (dt = 0.005 -> all 5 harmonics below Nyquist):
+        //    must closely match `raw_a` (correlation > 0.99).
+        let (mut dot, mut ea, mut eb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for i in 0..512 {
+            let phase = i as f32 / 512.0;
+            let expected = (TAU * phase).sin()
+                + 0.5 * (3.0 * TAU * phase).sin()
+                + 0.25 * (5.0 * TAU * phase).sin();
+            let actual = wt.read(phase, 0.0, 0.005);
+            assert!(actual.is_finite());
+            dot += expected as f64 * actual as f64;
+            ea += (expected as f64).powi(2);
+            eb += (actual as f64).powi(2);
+        }
+        let corr_low = dot / (ea.sqrt() * eb.sqrt()).max(1e-12);
+        assert!(
+            corr_low > 0.99,
+            "expected low-dt resynthesis correlation > 0.99, got {corr_low}"
+        );
+
+        // 2. High-frequency playback (dt = 0.22 -> 3rd harmonic = 0.66 > 0.5 Nyquist):
+        //    mip band-limiting must strip 3rd & 5th harmonics, yielding pure fundamental sine.
+        let (mut dot_hi, mut ea_hi, mut eb_hi) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for i in 0..512 {
+            let phase = i as f32 / 512.0;
+            let pure_fund = (TAU * phase).sin();
+            let actual = wt.read(phase, 0.0, 0.22);
+            assert!(actual.is_finite());
+            dot_hi += pure_fund as f64 * actual as f64;
+            ea_hi += (pure_fund as f64).powi(2);
+            eb_hi += (actual as f64).powi(2);
+        }
+        let corr_hi = dot_hi / (ea_hi.sqrt() * eb_hi.sqrt()).max(1e-12);
+        assert!(
+            corr_hi > 0.99,
+            "expected alias-free pure fundamental at high dt (corr > 0.99), got {corr_hi}"
+        );
     }
 }

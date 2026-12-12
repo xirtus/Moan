@@ -555,6 +555,12 @@ pub enum Command {
     },
     /// Replaces all automation lanes (build each with [`AutoLane::sanitized`]).
     SetAutomation(Vec<AutoLane>),
+    /// Turns Control Room mono summing (`0.5 * (L + R)`) and/or `-18 dB` monitor dim on or off
+    /// at the master monitor output stage (no allocation).
+    SetControlRoom {
+        mono: bool,
+        dim: bool,
+    },
     /// Turns MIDI Time Code output on or off (Logic: Synchronization > MTC). While on, the
     /// engine sends the SMPTE time of the playhead as [`MtcMessage`]s: quarter frames while
     /// playing, a full frame when the position jumps. `offset_frames` is the SMPTE time of the
@@ -996,6 +1002,8 @@ pub struct EngineCore {
     metronome: bool,
     cycle: Option<(f64, f64)>,
     master: GainRamp,
+    control_room_mono: bool,
+    control_room_dim: bool,
     voices: [Voice; MAX_VOICES],
     click_remaining: u32,
     click_phase: f32,
@@ -1161,6 +1169,8 @@ impl EngineCore {
             metronome: false,
             cycle: None,
             master: GainRamp::new(0.8),
+            control_room_mono: false,
+            control_room_dim: false,
             voices: [Voice::default(); MAX_VOICES],
             click_remaining: 0,
             click_phase: 0.0,
@@ -1880,6 +1890,9 @@ impl EngineCore {
                         self.master.set(linear.clamp(0.0, 2.0), samples);
                     }
                 }
+                Command::SetControlRoom { mono, dim } => {
+                    self.set_control_room(mono, dim);
+                }
                 Command::SetCapture(sink) => {
                     if let Some(old) = std::mem::replace(&mut self.capture, sink) {
                         let _ = self.trash.push(Garbage::Capture(Box::new(old)));
@@ -2592,6 +2605,19 @@ impl EngineCore {
     /// Runs the master chain, master fader, limiter clamp, peak meter, and bounce capture for one frame.
     #[inline]
     #[allow(clippy::too_many_arguments)]
+    /// Sets the Control Room monitor mono-sum and `-18 dB` dim switches (zero-alloc, RT-safe).
+    pub fn set_control_room(&mut self, mono: bool, dim: bool) {
+        self.control_room_mono = mono;
+        self.control_room_dim = dim;
+    }
+
+    /// Returns the current `(mono, dim)` Control Room monitor switch states.
+    #[inline]
+    pub fn control_room(&self) -> (bool, bool) {
+        (self.control_room_mono, self.control_room_dim)
+    }
+
+    #[inline]
     fn finish_master_sample(
         &mut self,
         mut l: f64,
@@ -2621,10 +2647,22 @@ impl EngineCore {
         // `clamp` lets NaN through, so a non-finite sum becomes silence first.
         let l = finite_or_zero((l * master) as f32).clamp(-1.0, 1.0);
         let r = finite_or_zero((r * master) as f32).clamp(-1.0, 1.0);
-        *pk_l = pk_l.max(l.abs());
-        *pk_r = pk_r.max(r.abs());
-        frame[0] = l;
-        frame[1] = r;
+        let mut out_l = l;
+        let mut out_r = r;
+        if self.control_room_mono {
+            let m = 0.5 * (out_l + out_r);
+            out_l = m;
+            out_r = m;
+        }
+        if self.control_room_dim {
+            const CONTROL_ROOM_DIM_GAIN: f32 = 0.125_892_54; // -18 dB
+            out_l *= CONTROL_ROOM_DIM_GAIN;
+            out_r *= CONTROL_ROOM_DIM_GAIN;
+        }
+        *pk_l = pk_l.max(out_l.abs());
+        *pk_r = pk_r.max(out_r.abs());
+        frame[0] = out_l;
+        frame[1] = out_r;
         // A bounce gets exactly what is heard: the mix after the master effects and fader.
         if let Some(capture) = self.capture.as_mut() {
             if capture.frames.push([l, r]).is_err() {
@@ -5415,5 +5453,82 @@ mod tests {
         for i in 0..bs.len() {
             assert_eq!(bs[i].to_bits(), bp[i].to_bits());
         }
+    }
+
+    #[test]
+    fn control_room_mono_and_dim_apply_cleanly_zero_alloc() {
+        let rms = |buf: &[f32]| -> (f64, f64) {
+            let mut sl = 0.0f64;
+            let mut sr = 0.0f64;
+            let frames = buf.len() / 2;
+            for f in 0..frames {
+                sl += f64::from(buf[f * 2]).powi(2);
+                sr += f64::from(buf[f * 2 + 1]).powi(2);
+            }
+            ((sl / frames as f64).sqrt(), (sr / frames as f64).sqrt())
+        };
+
+        let make_panned_rig = |cr_cmd: Option<Command>| -> Vec<f32> {
+            let (mut core, mut tx, _) = rig();
+            let track = TrackMix {
+                pan: -1.0, // hard-left so stereo L != R
+                ..TrackMix::default()
+            };
+            let note = NoteEvent {
+                start_beat: 0.0,
+                end_beat: 4.0,
+                pitch: 60,
+                vel: 110,
+                track: 0,
+            };
+            assert!(tx
+                .push(Command::SetSong(Box::new(Song::new(vec![note], vec![track]))))
+                .is_ok());
+            assert!(tx.push(Command::Play).is_ok());
+            if let Some(cmd) = cr_cmd {
+                assert!(tx.push(cmd).is_ok());
+            }
+            let mut out = vec![0.0f32; 512 * 2];
+            assert_no_alloc::assert_no_alloc(|| {
+                core.process(&mut out);
+            });
+            out
+        };
+
+        // 1. Baseline stereo (hard-left pan: L loud, R silent/near-zero)
+        let stereo = make_panned_rig(None);
+        let (stereo_l, stereo_r) = rms(&stereo);
+        assert!(stereo_l > 0.02, "expected audible left channel, got {stereo_l}");
+        assert!(
+            stereo_l > stereo_r * 5.0,
+            "expected hard-left stereo separation: L={stereo_l}, R={stereo_r}"
+        );
+
+        // 2. Control Room Mono: identical L and R (`0.5 * (L + R)`)
+        let mono = make_panned_rig(Some(Command::SetControlRoom {
+            mono: true,
+            dim: false,
+        }));
+        for f in 0..(mono.len() / 2) {
+            assert_eq!(
+                mono[f * 2].to_bits(),
+                mono[f * 2 + 1].to_bits(),
+                "mono L/R must be bit-identical at frame {f}"
+            );
+            let expected = 0.5 * (stereo[f * 2] + stereo[f * 2 + 1]);
+            assert!((mono[f * 2] - expected).abs() < 1e-6);
+        }
+
+        // 3. Control Room Dim (-18 dB ± 0.05 dB)
+        let dimmed = make_panned_rig(Some(Command::SetControlRoom {
+            mono: false,
+            dim: true,
+        }));
+        let (dim_l, _) = rms(&dimmed);
+        let atten_db = 20.0 * (dim_l / stereo_l).log10();
+        assert!(
+            (atten_db - (-18.0)).abs() <= 0.05,
+            "expected -18.0 dB (±0.05 dB) dim attenuation, got {atten_db:.4} dB"
+        );
     }
 }

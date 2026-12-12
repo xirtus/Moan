@@ -80,6 +80,7 @@ mod session_launcher;
 mod side_panes;
 mod signature_track;
 mod smart_tempo;
+mod smpte;
 mod soundfonts;
 mod space_designer_ui;
 mod stack_dialog;

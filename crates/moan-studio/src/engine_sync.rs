@@ -95,6 +95,8 @@ pub struct EngineSync {
     /// The plug-in revision the chains were last built for (see `plugins::revision`): when a
     /// missing plug-in is installed again, the strips that use hosted plug-ins are rebuilt.
     plugin_rev: u64,
+    /// Active VCA group fader trims applied non-destructively on top of each member track's fader.
+    vca_group_trims: Vec<crate::groups::VcaGroupTrim>,
 }
 
 /// Audio-thread sink interface for [`HostedInstrumentBridge`], implemented for
@@ -735,10 +737,21 @@ fn track_index(i: usize) -> Option<u16> {
     (i < MAX_TRACKS).then_some(i as u16)
 }
 
-/// The mix the engine plays track `i` with: its fader and its VCA's, Mute and Solo from the
-/// track or its VCA.
+/// The mix the engine plays track `i` with: its fader plus VCA/folder trims via
+/// [`crate::groups::effective_track_gain_db`], and Mute/Solo from the track or its VCA.
 fn mix_of(p: &Project, i: usize) -> Mix {
-    let (gain_db, mute, solo) = p.track_mix_of(i);
+    mix_of_with_trims(p, i, &[])
+}
+
+/// Same as [`mix_of`], additionally summing any active [`crate::groups::VcaGroupTrim`] offsets
+/// for the track's mix group without mutating the track's stored fader.
+fn mix_of_with_trims(
+    p: &Project,
+    i: usize,
+    trims: &[crate::groups::VcaGroupTrim],
+) -> Mix {
+    let (_, mute, solo) = p.track_mix_of(i);
+    let gain_db = crate::groups::effective_track_gain_db_with_trims(p, i, trims);
     Mix {
         gain_db,
         mute,
@@ -1046,9 +1059,33 @@ impl EngineSync {
             automation: Vec::new(),
             retry: false,
             plugin_rev: crate::hosted_plugins::revision(),
+            vca_group_trims: Vec::new(),
         };
         sync.push(p);
         sync
+    }
+
+    /// Replaces the active VCA group fader trims summed into member tracks' effective engine gain.
+    #[allow(dead_code)]
+    pub fn set_vca_group_trims(&mut self, trims: Vec<crate::groups::VcaGroupTrim>) {
+        self.vca_group_trims = trims;
+    }
+
+    /// Sets (or inserts) the active VCA group fader trim in dB (`-24.0..=+12.0`) for `group_idx`
+    /// without mutating any individual track's stored fader.
+    #[allow(dead_code)]
+    pub fn set_vca_group_trim(&mut self, group_idx: usize, trim_db: f32) {
+        if let Some(existing) = self
+            .vca_group_trims
+            .iter_mut()
+            .find(|t| t.group_idx == group_idx)
+        {
+            existing.set_vca_trim_db(trim_db);
+            existing.active = true;
+        } else {
+            self.vca_group_trims
+                .push(crate::groups::VcaGroupTrim::new(group_idx, trim_db));
+        }
     }
 
     /// Sends every change of `p` the engine has not accepted yet. Returns `false` while some
@@ -1501,7 +1538,7 @@ impl EngineSync {
         // Mixer moves. Until a song is accepted, its `SetSong` carries the mix instead.
         if self.layout.is_some() {
             for i in 0..p.tracks.len().min(MAX_TRACKS) {
-                let m = mix_of(p, i);
+                let m = mix_of_with_trims(p, i, &self.vca_group_trims);
                 if self.mixes.get(i) == Some(&m) {
                     continue;
                 }
@@ -2864,5 +2901,82 @@ mod tests {
         player.note_on(67, 100);
         let (sl, sr) = player.render();
         assert!((sl - 0.25).abs() < 1e-6 && (sr + 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vca_group_fader_trim_attenuates_offline_audio_by_6db_without_moving_track_fader() {
+        let render_with_trim = |trim_db: Option<f32>| -> (f32, f32) {
+            let mut p = Project::empty();
+            p.tracks[0].volume_db = -3.0;
+            let g = p.add_group("Synth Bus").expect("group created");
+            assert!(p.assign_group(0, Some(g)));
+            p.tracks[0].regions.push(Region {
+                name: "Sustained".into(),
+                start_bar: 1.0,
+                len_bars: 2.0,
+                notes: vec![Note {
+                    start: 0.0,
+                    len: 4.0,
+                    pitch: 60,
+                    vel: 110,
+                }],
+                controls: Vec::new(),
+                folder: None,
+                generated: None,
+                audio: None,
+                params: RegionParams::default(),
+            });
+            p.playing = false;
+            p.position_beats = 0.0;
+
+            let engine = Engine::offline(48_000).unwrap();
+            let mut sync = EngineSync::new(engine, &p);
+            let mut buf = [0.0f32; 512];
+            while !sync.settle(&mut p) {
+                let _ = sync.engine.render_offline(&mut buf);
+            }
+            if let Some(db) = trim_db {
+                sync.set_vca_group_trim(g, db);
+            }
+            p.playing = true;
+            while !sync.settle(&mut p) {
+                let _ = sync.engine.render_offline(&mut buf);
+            }
+
+            // Skip initial 2 blocks for gain smoothing, then measure steady-state RMS over 24 blocks.
+            for _ in 0..2 {
+                sync.engine.render_offline(&mut buf).unwrap();
+            }
+            let mut sum_sq = 0.0f64;
+            let mut count = 0usize;
+            for _ in 0..24 {
+                sync.engine.render_offline(&mut buf).unwrap();
+                for &s in &buf {
+                    assert!(s.is_finite());
+                    sum_sq += f64::from(s) * f64::from(s);
+                    count += 1;
+                }
+            }
+            let rms = (sum_sq / count as f64).sqrt() as f32;
+            (rms, p.tracks[0].volume_db)
+        };
+
+        let (rms_base, fader_base) = render_with_trim(None);
+        let (rms_trimmed, fader_trimmed) = render_with_trim(Some(-6.0));
+
+        assert_eq!(fader_base, -3.0);
+        assert_eq!(
+            fader_trimmed, -3.0,
+            "VCA group trim must NOT mutate the individual track fader"
+        );
+        assert!(
+            rms_base > 0.01 && rms_trimmed > 0.005,
+            "expected audible signal: base={rms_base:.4}, trimmed={rms_trimmed:.4}"
+        );
+        let drop_db = 20.0 * (rms_base / rms_trimmed).log10();
+        assert!(
+            (drop_db - 6.0).abs() < 0.5,
+            "expected ~6.0 dB attenuation from -6.0 dB VCA group trim, got {drop_db:.2} dB"
+        );
     }
 }

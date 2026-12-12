@@ -448,7 +448,14 @@ impl Tier0Engine {
         })
     }
 
-    /// Split input audio into 6 distinct stems: Vocals, Drums, Bass, Chords, FX, Other.
+    /// Split input audio into spectral stems using a pure-Rust `#![no_std]`
+    /// 2048-pt 75%-overlap Hann STFT + Fitzgerald (2010) HPSS separator.
+    ///
+    /// The 4 primary stems (`Vocals`, `Drums`, `Bass`, `Other`) form an exact
+    /// soft Wiener partition of unity (`m_drums + m_bass + m_vocals + m_other == 1.0`)
+    /// so summing them reconstructs the original stereo mix cleanly (`< -25 dB` error,
+    /// zero DC pulses). Auxiliary `Chords` and `Fx` stems are also emitted for
+    /// 6-stem compatibility.
     pub fn extract_stems(
         &self,
         nonce: [u8; 16],
@@ -459,63 +466,15 @@ impl Tier0Engine {
             return Err(MuseError::InvalidParameters("Empty input for stem extraction"));
         }
 
-        let mut vocals = try_alloc_frames(len)?;
-        let mut drums = try_alloc_frames(len)?;
-        let mut bass = try_alloc_frames(len)?;
-        let mut chords = try_alloc_frames(len)?;
-        let mut fx = try_alloc_frames(len)?;
-        let mut other = try_alloc_frames(len)?;
-
-        // Real frequency and mid/side stem splitting filters:
-        // 1. Bass: lowpass filter (< 250 Hz)
-        // 2. Vocals: center mid-channel (L+R)/2 bandpass
-        // 3. Drums: high-frequency transient detector
-        // 4. Chords: side channel (L-R)/2 stereo width
-        // 5. FX: extreme highs (> 6000 Hz)
-        // 6. Other: remaining residual
-        let mut lp_l = 0i32;
-        let mut lp_r = 0i32;
-        let mut hp_l = 0i32;
-        let mut hp_r = 0i32;
-
-        for i in 0..len {
-            let l = input[i][0] as i32;
-            let r = input[i][1] as i32;
-
-            // Lowpass for Bass (simple single-pole)
-            lp_l += (l - lp_l) * 3 / 32;
-            lp_r += (r - lp_r) * 3 / 32;
-            bass[i] = [lp_l.clamp(-32768, 32767) as i16, lp_r.clamp(-32768, 32767) as i16];
-
-            // Highpass for FX / Hats
-            hp_l += (l - hp_l) * 20 / 32;
-            hp_r += (r - hp_r) * 20 / 32;
-            let hi_l = l - hp_l;
-            let hi_r = r - hp_r;
-            fx[i] = [(hi_l * 2).clamp(-32768, 32767) as i16, (hi_r * 2).clamp(-32768, 32767) as i16];
-
-            // Mid / Side separation
-            let mid = (l + r) / 2;
-            let side = (l - r) / 2;
-
-            vocals[i] = [((mid - lp_l) * 4 / 5).clamp(-32768, 32767) as i16; 2];
-            chords[i] = [side.clamp(-32768, 32767) as i16, (-side).clamp(-32768, 32767) as i16];
-
-            // Transient detection for drums
-            let diff = (l - lp_l).abs() + (r - lp_r).abs();
-            let drum_val = if diff > 4000 { (diff / 2).min(30000) } else { 0 };
-            drums[i] = [drum_val as i16, drum_val as i16];
-
-            other[i] = [(l / 4).clamp(-32768, 32767) as i16, (r / 4).clamp(-32768, 32767) as i16];
-        }
+        let separated = separate_stems_stft_hpss(input)?;
 
         let stems = alloc::vec![
-            (StemRole::Vocals, Arc::new(vocals)),
-            (StemRole::Drums, Arc::new(drums)),
-            (StemRole::Bass, Arc::new(bass)),
-            (StemRole::Chords, Arc::new(chords)),
-            (StemRole::Fx, Arc::new(fx)),
-            (StemRole::Other, Arc::new(other)),
+            (StemRole::Vocals, Arc::new(separated.vocals)),
+            (StemRole::Drums, Arc::new(separated.drums)),
+            (StemRole::Bass, Arc::new(separated.bass)),
+            (StemRole::Chords, Arc::new(separated.chords)),
+            (StemRole::Fx, Arc::new(separated.fx)),
+            (StemRole::Other, Arc::new(separated.other)),
         ];
 
         Ok(MuseJobResult {
@@ -916,4 +875,652 @@ fn triangle_wave(phase: u32) -> i16 {
         98303 - x * 2
     };
     tri.clamp(-32768, 32767) as i16
+}
+
+// ============================================================================
+// Pure-Rust #![no_std] STFT + Fitzgerald (2010) HPSS Stem Separator
+// ============================================================================
+
+const STFT_FFT_SIZE: usize = 2048;
+const STFT_HOP_SIZE: usize = 512; // 75% overlap
+const STFT_NUM_BINS: usize = STFT_FFT_SIZE / 2 + 1;
+const HPSS_TIME_RADIUS: usize = 8; // 17-frame temporal median (~181 ms @ 48 kHz)
+const HPSS_FREQ_RADIUS: usize = 8; // 17-bin frequency median (~398 Hz @ 48 kHz)
+const HPSS_KERNEL_LEN: usize = 17;
+
+struct SeparatedStems {
+    vocals: Vec<Frame>,
+    drums: Vec<Frame>,
+    bass: Vec<Frame>,
+    chords: Vec<Frame>,
+    fx: Vec<Frame>,
+    other: Vec<Frame>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Complex32 {
+    re: f32,
+    im: f32,
+}
+
+impl Complex32 {
+    #[inline]
+    fn new(re: f32, im: f32) -> Self {
+        Self { re, im }
+    }
+
+    #[inline]
+    fn norm_sq(self) -> f32 {
+        self.re * self.re + self.im * self.im
+    }
+
+    #[inline]
+    fn scale(self, s: f32) -> Self {
+        Self {
+            re: self.re * s,
+            im: self.im * s,
+        }
+    }
+
+    #[inline]
+    fn conj(self) -> Self {
+        Self {
+            re: self.re,
+            im: -self.im,
+        }
+    }
+}
+
+#[inline]
+fn sqrt_f32(x: f32) -> f32 {
+    if !(x > 0.0) || !x.is_finite() {
+        return 0.0;
+    }
+    let mut y = f32::from_bits((x.to_bits() >> 1) + (0x3f80_0000 >> 1));
+    for _ in 0..4 {
+        y = 0.5 * (y + x / y);
+    }
+    y
+}
+
+#[inline]
+fn sin_cos_f64(x: f64) -> (f64, f64) {
+    use core::f64::consts::{FRAC_PI_2, PI, TAU};
+    let mut r = x % TAU;
+    if r > PI {
+        r -= TAU;
+    } else if r < -PI {
+        r += TAU;
+    }
+
+    let (r_red, cos_sign) = if r > FRAC_PI_2 {
+        (PI - r, -1.0)
+    } else if r < -FRAC_PI_2 {
+        (-PI - r, -1.0)
+    } else {
+        (r, 1.0)
+    };
+
+    let x2 = r_red * r_red;
+    // Degree-13 Taylor polynomial for sin on [-pi/2, pi/2] (< 1e-12 error)
+    let sin_v = r_red
+        * (1.0
+            - x2 * (1.0 / 6.0
+                - x2 * (1.0 / 120.0
+                    - x2 * (1.0 / 5040.0
+                        - x2 * (1.0 / 362_880.0
+                            - x2 * (1.0 / 39_916_800.0 - x2 / 6_227_020_800.0))))));
+
+    // Degree-14 Taylor polynomial for cos on [-pi/2, pi/2] (< 1e-12 error)
+    let cos_v = cos_sign
+        * (1.0
+            - x2 * (0.5
+                - x2 * (1.0 / 24.0
+                    - x2 * (1.0 / 720.0
+                        - x2 * (1.0 / 40_320.0
+                            - x2 * (1.0 / 3_628_800.0
+                                - x2 * (1.0 / 479_001_600.0
+                                    - x2 / 87_178_291_200.0)))))));
+
+    (sin_v, cos_v)
+}
+
+#[inline]
+fn exp_f32(x: f32) -> f32 {
+    let xc = x.clamp(-80.0, 80.0);
+    const LOG2_E: f32 = 1.4426950408889634;
+    const LN_2: f32 = 0.6931471805599453;
+
+    let kf = xc * LOG2_E;
+    let k = if kf >= 0.0 {
+        (kf + 0.5) as i32
+    } else {
+        (kf - 0.5) as i32
+    };
+    let r = xc - (k as f32) * LN_2;
+    let r2 = r * r;
+    let poly = 1.0 + r + r2 * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0))));
+    let pow2 = f32::from_bits(((k + 127) as u32) << 23);
+    poly * pow2
+}
+
+#[inline]
+fn sigmoid_f32(x: f32) -> f32 {
+    1.0 / (1.0 + exp_f32(-x))
+}
+
+#[inline]
+fn round_to_i16(v: f32) -> i16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let r = if v >= 0.0 { v + 0.5 } else { v - 0.5 };
+    r.clamp(-32768.0, 32767.0) as i16
+}
+
+/// In-place radix-2 Cooley-Tukey FFT / IFFT (power-of-two length).
+fn fft_in_place(buf: &mut [Complex32], inverse: bool) {
+    let n = buf.len();
+    debug_assert!(n.is_power_of_two());
+
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+
+    // Iterative butterfly stages
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle = if inverse {
+            core::f64::consts::TAU / len as f64
+        } else {
+            -core::f64::consts::TAU / len as f64
+        };
+        let (wlen_im, wlen_re) = sin_cos_f64(angle);
+
+        let mut start = 0usize;
+        while start < n {
+            let mut w_re = 1.0f64;
+            let mut w_im = 0.0f64;
+            for k in 0..half {
+                let u = buf[start + k];
+                let v_in = buf[start + k + half];
+                let wr = w_re as f32;
+                let wi = w_im as f32;
+                let v = Complex32 {
+                    re: v_in.re * wr - v_in.im * wi,
+                    im: v_in.re * wi + v_in.im * wr,
+                };
+                buf[start + k] = Complex32 {
+                    re: u.re + v.re,
+                    im: u.im + v.im,
+                };
+                buf[start + k + half] = Complex32 {
+                    re: u.re - v.re,
+                    im: u.im - v.im,
+                };
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                let next_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+                w_im = next_im;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+
+    if inverse {
+        let inv_n = 1.0 / n as f32;
+        for c in buf.iter_mut() {
+            c.re *= inv_n;
+            c.im *= inv_n;
+        }
+    }
+}
+
+/// Fast stack-allocated median of up to `HPSS_KERNEL_LEN` finite `f32` values.
+#[inline]
+fn median_slice(vals: &mut [f32]) -> f32 {
+    let n = vals.len();
+    for i in 1..n {
+        let key = vals[i];
+        let mut j = i;
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1];
+            j -= 1;
+        }
+        vals[j] = key;
+    }
+    vals[n / 2]
+}
+
+fn separate_stems_stft_hpss(input: &[Frame]) -> Result<SeparatedStems, MuseError> {
+    let len = input.len();
+    let pad = STFT_FFT_SIZE;
+    let padded_len = ((len + 2 * pad - 1) / STFT_HOP_SIZE + 1) * STFT_HOP_SIZE + STFT_FFT_SIZE;
+    let num_frames = (padded_len - STFT_FFT_SIZE) / STFT_HOP_SIZE + 1;
+
+    // Periodic Hann window
+    let mut window = alloc::vec![0.0f32; STFT_FFT_SIZE];
+    for (n, w) in window.iter_mut().enumerate() {
+        let (_, c) = sin_cos_f64(core::f64::consts::TAU * n as f64 / STFT_FFT_SIZE as f64);
+        *w = (0.5 * (1.0 - c)) as f32;
+    }
+
+    // Pad stereo input into f32 buffers
+    let mut in_l = alloc::vec![0.0f32; padded_len];
+    let mut in_r = alloc::vec![0.0f32; padded_len];
+    for i in 0..len {
+        in_l[pad + i] = input[i][0] as f32;
+        in_r[pad + i] = input[i][1] as f32;
+    }
+
+    // Forward 2048-pt 75%-overlap Hann STFT
+    let total_bins = num_frames * STFT_NUM_BINS;
+    let mut spec_l = alloc::vec![Complex32::default(); total_bins];
+    let mut spec_r = alloc::vec![Complex32::default(); total_bins];
+    let mut mag = alloc::vec![0.0f32; total_bins];
+    let mut fft_buf = alloc::vec![Complex32::default(); STFT_FFT_SIZE];
+
+    for t in 0..num_frames {
+        let start = t * STFT_HOP_SIZE;
+        let row = t * STFT_NUM_BINS;
+
+        for n in 0..STFT_FFT_SIZE {
+            fft_buf[n] = Complex32::new(in_l[start + n] * window[n], 0.0);
+        }
+        fft_in_place(&mut fft_buf, false);
+        spec_l[row..row + STFT_NUM_BINS].copy_from_slice(&fft_buf[..STFT_NUM_BINS]);
+
+        for n in 0..STFT_FFT_SIZE {
+            fft_buf[n] = Complex32::new(in_r[start + n] * window[n], 0.0);
+        }
+        fft_in_place(&mut fft_buf, false);
+        spec_r[row..row + STFT_NUM_BINS].copy_from_slice(&fft_buf[..STFT_NUM_BINS]);
+
+        for k in 0..STFT_NUM_BINS {
+            let e = spec_l[row + k].norm_sq() + spec_r[row + k].norm_sq();
+            mag[row + k] = sqrt_f32(e);
+        }
+    }
+
+    // Precompute frequency-dependent smooth band weights
+    let bin_hz = RATE as f32 / STFT_FFT_SIZE as f32;
+    let mut bass_band = alloc::vec![0.0f32; STFT_NUM_BINS];
+    let mut vocal_band = alloc::vec![0.0f32; STFT_NUM_BINS];
+    let mut chord_hi = alloc::vec![0.0f32; STFT_NUM_BINS];
+    let mut fx_band = alloc::vec![0.0f32; STFT_NUM_BINS];
+
+    for k in 1..STFT_NUM_BINS {
+        let freq = k as f32 * bin_hz;
+        bass_band[k] = sigmoid_f32((260.0 - freq) / 25.0);
+        let v_lo = sigmoid_f32((freq - 220.0) / 25.0);
+        let v_hi = sigmoid_f32((5500.0 - freq) / 250.0);
+        vocal_band[k] = v_lo * v_hi;
+        chord_hi[k] = sigmoid_f32((6000.0 - freq) / 300.0);
+        fx_band[k] = sigmoid_f32((freq - 5500.0) / 300.0);
+    }
+
+    // Fitzgerald (2010) HPSS: temporal median (H) vs frequency median (P)
+    // and exact 4-stem soft Wiener masks + auxiliary Chords/Fx masks.
+    let mut m_vocals = alloc::vec![0.0f32; total_bins];
+    let mut m_drums = alloc::vec![0.0f32; total_bins];
+    let mut m_bass = alloc::vec![0.0f32; total_bins];
+    let mut m_other = alloc::vec![0.0f32; total_bins];
+    let mut m_chords = alloc::vec![0.0f32; total_bins];
+    let mut m_fx = alloc::vec![0.0f32; total_bins];
+
+    let mut scratch = [0.0f32; HPSS_KERNEL_LEN];
+    const EPS: f32 = 1e-12;
+
+    for t in 0..num_frames {
+        let row = t * STFT_NUM_BINS;
+
+        // Bin 0 (DC): route purely to Other so Drums/Vocals/Bass have zero DC offset
+        // while preserving exact 4-stem reconstruction.
+        m_vocals[row] = 0.0;
+        m_drums[row] = 0.0;
+        m_bass[row] = 0.0;
+        m_other[row] = 1.0;
+        m_chords[row] = 0.0;
+        m_fx[row] = 0.0;
+
+        for k in 1..STFT_NUM_BINS {
+            // Temporal median across frames -> Harmonic magnitude H
+            let t_lo = t.saturating_sub(HPSS_TIME_RADIUS);
+            let t_hi = (t + HPSS_TIME_RADIUS).min(num_frames - 1);
+            let mut count = 0usize;
+            for tt in t_lo..=t_hi {
+                scratch[count] = mag[tt * STFT_NUM_BINS + k];
+                count += 1;
+            }
+            let h_val = median_slice(&mut scratch[..count]);
+
+            // Frequency median across bins -> Percussive magnitude P
+            let k_lo = k.saturating_sub(HPSS_FREQ_RADIUS);
+            let k_hi = (k + HPSS_FREQ_RADIUS).min(STFT_NUM_BINS - 1);
+            count = 0;
+            for kk in k_lo..=k_hi {
+                scratch[count] = mag[row + kk];
+                count += 1;
+            }
+            let p_val = median_slice(&mut scratch[..count]);
+
+            let h2 = h_val * h_val;
+            let p2 = p_val * p_val;
+            let drums_w = p2 / (h2 + p2 + EPS);
+            let harm_w = 1.0 - drums_w;
+
+            // Low-frequency harmonic mask (< 260 Hz)
+            let bass_w = harm_w * bass_band[k];
+            let rem_harm = (harm_w - bass_w).max(0.0);
+
+            // Center-panned (Mid > Side) mid-band harmonic mask (220 Hz..5.5 kHz)
+            let xl = spec_l[row + k];
+            let xr = spec_r[row + k];
+            let mid = Complex32::new(0.5 * (xl.re + xr.re), 0.5 * (xl.im + xr.im));
+            let side = Complex32::new(0.5 * (xl.re - xr.re), 0.5 * (xl.im - xr.im));
+            let mid_e = mid.norm_sq();
+            let side_e = side.norm_sq();
+            let center_w = if mid_e > side_e {
+                (mid_e - side_e) / (mid_e + side_e + EPS)
+            } else {
+                0.0
+            };
+
+            let vocals_w = rem_harm * vocal_band[k] * center_w;
+            // Exact partition of unity: drums + bass + vocals + other == 1.0
+            let other_w = (1.0 - drums_w - bass_w - vocals_w).max(0.0);
+
+            m_drums[row + k] = drums_w;
+            m_bass[row + k] = bass_w;
+            m_vocals[row + k] = vocals_w;
+            m_other[row + k] = other_w;
+
+            // Auxiliary stems for 6-stem compatibility
+            m_chords[row + k] = harm_w * (1.0 - bass_band[k]) * chord_hi[k] * (1.0 - 0.5 * center_w);
+            m_fx[row + k] = fx_band[k];
+        }
+    }
+
+    // Overlap-add synthesis helper with exact COLA window normalization
+    let mut w_sum = alloc::vec![0.0f32; padded_len];
+    for t in 0..num_frames {
+        let start = t * STFT_HOP_SIZE;
+        for n in 0..STFT_FFT_SIZE {
+            w_sum[start + n] += window[n] * window[n];
+        }
+    }
+
+    let mut synthesize_stem = |mask: &[f32]| -> Result<Vec<Frame>, MuseError> {
+        let mut out_l = alloc::vec![0.0f32; padded_len];
+        let mut out_r = alloc::vec![0.0f32; padded_len];
+
+        for t in 0..num_frames {
+            let start = t * STFT_HOP_SIZE;
+            let row = t * STFT_NUM_BINS;
+
+            // Left channel IFFT
+            fft_buf[0] = Complex32::new(spec_l[row].re * mask[row], 0.0);
+            let nyq = STFT_FFT_SIZE / 2;
+            fft_buf[nyq] = Complex32::new(spec_l[row + nyq].re * mask[row + nyq], 0.0);
+            for k in 1..nyq {
+                let c = spec_l[row + k].scale(mask[row + k]);
+                fft_buf[k] = c;
+                fft_buf[STFT_FFT_SIZE - k] = c.conj();
+            }
+            fft_in_place(&mut fft_buf, true);
+            for n in 0..STFT_FFT_SIZE {
+                out_l[start + n] += fft_buf[n].re * window[n];
+            }
+
+            // Right channel IFFT
+            fft_buf[0] = Complex32::new(spec_r[row].re * mask[row], 0.0);
+            fft_buf[nyq] = Complex32::new(spec_r[row + nyq].re * mask[row + nyq], 0.0);
+            for k in 1..nyq {
+                let c = spec_r[row + k].scale(mask[row + k]);
+                fft_buf[k] = c;
+                fft_buf[STFT_FFT_SIZE - k] = c.conj();
+            }
+            fft_in_place(&mut fft_buf, true);
+            for n in 0..STFT_FFT_SIZE {
+                out_r[start + n] += fft_buf[n].re * window[n];
+            }
+        }
+
+        let mut frames = try_alloc_frames(len)?;
+        for i in 0..len {
+            let p = pad + i;
+            let norm = if w_sum[p] > 1e-12 { 1.0 / w_sum[p] } else { 0.0 };
+            frames[i] = [round_to_i16(out_l[p] * norm), round_to_i16(out_r[p] * norm)];
+        }
+        Ok(frames)
+    };
+
+    Ok(SeparatedStems {
+        vocals: synthesize_stem(&m_vocals)?,
+        drums: synthesize_stem(&m_drums)?,
+        bass: synthesize_stem(&m_bass)?,
+        chords: synthesize_stem(&m_chords)?,
+        fx: synthesize_stem(&m_fx)?,
+        other: synthesize_stem(&m_other)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_stem<'a>(res: &'a MuseJobResult, role: StemRole) -> &'a [Frame] {
+        res.stems
+            .iter()
+            .find(|(r, _)| *r == role)
+            .map(|(_, f)| f.as_slice())
+            .expect("stem role present")
+    }
+
+    /// Single-frequency DFT (Goertzel-equivalent) energy of mono-summed stereo signal.
+    fn tone_energy_at_hz(frames: &[Frame], freq_hz: f64) -> f64 {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let omega = core::f64::consts::TAU * freq_hz / RATE as f64;
+        for (i, f) in frames.iter().enumerate() {
+            let s = 0.5 * (f[0] as f64 + f[1] as f64);
+            let phase = omega * i as f64;
+            let (sn, cs) = sin_cos_f64(phase);
+            re += s * cs;
+            im -= s * sn;
+        }
+        re * re + im * im
+    }
+
+    #[test]
+    fn test_hpss_4stem_separation_bass_vocals_drums() {
+        let engine = Tier0Engine::new();
+        let nonce = [7u8; 16];
+        let len = RATE as usize * 2; // 2 seconds @ 48 kHz
+        let mut mix = alloc::vec![[0i16; 2]; len];
+
+        let click_positions = [12_000usize, 24_000, 36_000, 48_000, 60_000, 72_000, 84_000];
+        let mut prng = SimplePrng::from_seed(0xCAFE_BABE);
+
+        for i in 0..len {
+            let t = i as f64 / RATE as f64;
+            // 80 Hz center bass sine
+            let (s80, _) = sin_cos_f64(core::f64::consts::TAU * 80.0 * t);
+            // 600 Hz center vocal sine
+            let (s600, _) = sin_cos_f64(core::f64::consts::TAU * 600.0 * t);
+            let base = 7000.0 * s80 + 7000.0 * s600;
+            let s = round_to_i16(base as f32);
+            mix[i] = [s, s];
+        }
+
+        // Inject short broadband zero-mean impulsive drum clicks (~1.5 ms bursts)
+        for &pos in &click_positions {
+            for d in 0..64usize {
+                if pos + d < len {
+                    // Alternating-sign noise burst so the click itself is zero-mean broadband
+                    let sign = if (d & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                    let env = 1.0 - (d as f32 / 64.0);
+                    let noise = 0.5 + 0.5 * (prng.next_i16() as f32 / 32768.0).abs();
+                    let imp = round_to_i16(sign * env * noise * 16000.0);
+                    mix[pos + d][0] = mix[pos + d][0].saturating_add(imp);
+                    mix[pos + d][1] = mix[pos + d][1].saturating_add(imp);
+                }
+            }
+        }
+
+        let res = engine.extract_stems(nonce, &mix).expect("extract_stems");
+        let vocals = find_stem(&res, StemRole::Vocals);
+        let drums = find_stem(&res, StemRole::Drums);
+        let bass = find_stem(&res, StemRole::Bass);
+        let other = find_stem(&res, StemRole::Other);
+
+        // 1. Bass captures > 75% of 80 Hz energy
+        let e80_bass = tone_energy_at_hz(bass, 80.0);
+        let e80_total = e80_bass
+            + tone_energy_at_hz(vocals, 80.0)
+            + tone_energy_at_hz(drums, 80.0)
+            + tone_energy_at_hz(other, 80.0);
+        let bass_ratio = e80_bass / e80_total.max(1e-12);
+        assert!(
+            bass_ratio > 0.75,
+            "Bass stem must capture > 75% of 80 Hz energy, got {:.2}%",
+            bass_ratio * 100.0
+        );
+
+        // 2. Vocals captures center 600 Hz (> 75% of 600 Hz energy)
+        let e600_vocals = tone_energy_at_hz(vocals, 600.0);
+        let e600_total = e600_vocals
+            + tone_energy_at_hz(bass, 600.0)
+            + tone_energy_at_hz(drums, 600.0)
+            + tone_energy_at_hz(other, 600.0);
+        let vocal_ratio = e600_vocals / e600_total.max(1e-12);
+        assert!(
+            vocal_ratio > 0.75,
+            "Vocals stem must capture > 75% of center 600 Hz energy, got {:.2}%",
+            vocal_ratio * 100.0
+        );
+
+        // 3. Drums captures impulsive transients with zero DC offset
+        // Measure high-frequency transient energy (> 2 kHz, approximated via 1st difference)
+        // inside click windows vs tonal stems.
+        let click_hf_energy = |frames: &[Frame]| -> f64 {
+            let mut e = 0.0f64;
+            for &pos in &click_positions {
+                for d in 1..64usize {
+                    let dl = frames[pos + d][0] as f64 - frames[pos + d - 1][0] as f64;
+                    let dr = frames[pos + d][1] as f64 - frames[pos + d - 1][1] as f64;
+                    e += dl * dl + dr * dr;
+                }
+            }
+            e
+        };
+        let drum_imp = click_hf_energy(drums);
+        let tonal_imp = click_hf_energy(bass) + click_hf_energy(vocals) + click_hf_energy(other);
+        assert!(
+            drum_imp > tonal_imp,
+            "Drums stem must dominate impulsive click energy (drums={:.1}, tonal={:.1})",
+            drum_imp,
+            tonal_imp
+        );
+
+        // Zero DC offset in Drums stem (old rectified-DC code had huge positive mean!)
+        let drum_mean_l = drums.iter().map(|f| f[0] as f64).sum::<f64>() / len as f64;
+        let drum_mean_r = drums.iter().map(|f| f[1] as f64).sum::<f64>() / len as f64;
+        assert!(
+            drum_mean_l.abs() < 2.0 && drum_mean_r.abs() < 2.0,
+            "Drums stem must have near-zero DC offset, got L={:.3}, R={:.3}",
+            drum_mean_l,
+            drum_mean_r
+        );
+    }
+
+    #[test]
+    fn test_hpss_4stem_reconstruction_under_minus_25db() {
+        let engine = Tier0Engine::new();
+        let nonce = [9u8; 16];
+        let len = RATE as usize; // 1 second
+        let mut mix = alloc::vec![[0i16; 2]; len];
+        let mut prng = SimplePrng::from_seed(0x1234_5678);
+
+        for i in 0..len {
+            let t = i as f64 / RATE as f64;
+            let (s80, _) = sin_cos_f64(core::f64::consts::TAU * 80.0 * t);
+            let (s600, _) = sin_cos_f64(core::f64::consts::TAU * 600.0 * t);
+            let (s1200, _) = sin_cos_f64(core::f64::consts::TAU * 1200.0 * t);
+            // Bass (center) + Vocals (center) + Wide stereo chord (anti-phase L/R)
+            let l = 5000.0 * s80 + 5000.0 * s600 + 3500.0 * s1200;
+            let r = 5000.0 * s80 + 5000.0 * s600 - 3500.0 * s1200;
+            mix[i] = [round_to_i16(l as f32), round_to_i16(r as f32)];
+        }
+        // Add transient clicks
+        for &pos in &[8000usize, 20000, 32000, 42000] {
+            for d in 0..48usize {
+                let imp = (prng.next_i16() as i32 / 3) as i16;
+                mix[pos + d][0] = mix[pos + d][0].saturating_add(imp);
+                mix[pos + d][1] = mix[pos + d][1].saturating_add(imp);
+            }
+        }
+
+        let res = engine.extract_stems(nonce, &mix).expect("extract_stems");
+        let vocals = find_stem(&res, StemRole::Vocals);
+        let drums = find_stem(&res, StemRole::Drums);
+        let bass = find_stem(&res, StemRole::Bass);
+        let other = find_stem(&res, StemRole::Other);
+
+        let mut ref_energy = 0.0f64;
+        let mut err_energy = 0.0f64;
+        for i in 0..len {
+            let sum_l = vocals[i][0] as f64 + drums[i][0] as f64 + bass[i][0] as f64 + other[i][0] as f64;
+            let sum_r = vocals[i][1] as f64 + drums[i][1] as f64 + bass[i][1] as f64 + other[i][1] as f64;
+            let rl = mix[i][0] as f64;
+            let rr = mix[i][1] as f64;
+            ref_energy += rl * rl + rr * rr;
+            err_energy += (sum_l - rl) * (sum_l - rl) + (sum_r - rr) * (sum_r - rr);
+        }
+
+        let err_db = 10.0 * (err_energy.max(1e-18) / ref_energy).log10();
+        assert!(
+            err_db < -25.0,
+            "4-stem sum must reconstruct original mix within < -25 dB, got {:.2} dB",
+            err_db
+        );
+    }
+
+    #[test]
+    fn test_hpss_short_and_silent_buffers() {
+        let engine = Tier0Engine::new();
+        let nonce = [11u8; 16];
+
+        // Silence stays zero
+        let silent = alloc::vec![[0i16; 2]; 256];
+        let res_silent = engine.extract_stems(nonce, &silent).expect("silent");
+        for (_, stem) in &res_silent.stems {
+            assert_eq!(stem.len(), 256);
+            assert!(stem.iter().all(|f| f[0] == 0 && f[1] == 0));
+        }
+
+        // Very short non-empty buffer (1 sample) reconstructs cleanly without panicking
+        let one = alloc::vec![[10_000i16, -10_000i16]];
+        let res_one = engine.extract_stems(nonce, &one).expect("1-frame");
+        let vocals = find_stem(&res_one, StemRole::Vocals);
+        let drums = find_stem(&res_one, StemRole::Drums);
+        let bass = find_stem(&res_one, StemRole::Bass);
+        let other = find_stem(&res_one, StemRole::Other);
+        let sum_l = vocals[0][0] as i32 + drums[0][0] as i32 + bass[0][0] as i32 + other[0][0] as i32;
+        let sum_r = vocals[0][1] as i32 + drums[0][1] as i32 + bass[0][1] as i32 + other[0][1] as i32;
+        assert!((sum_l - 10_000).abs() <= 4);
+        assert!((sum_r + 10_000).abs() <= 4);
+    }
 }

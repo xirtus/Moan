@@ -18,6 +18,7 @@ pub mod presets;
 pub mod rt;
 pub mod serialize;
 pub mod signal;
+pub mod vcv_import;
 
 pub use catalog::{
     filter_by_category, find_metadata, search, ModuleCategory, ModuleFavorites, ModuleMetadata,

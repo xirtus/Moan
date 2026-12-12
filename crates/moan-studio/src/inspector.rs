@@ -69,6 +69,36 @@ fn hydrogen_kit_file(path: &std::path::Path) -> Result<String, String> {
     Ok(file.to_string_lossy().into_owned())
 }
 
+/// Assigns a hosted third-party instrument plug-in (e.g. a scanned CLAP instrument such as
+/// `PMS.clap` / `pms-nih`) onto `track_idx`, clearing competing built-in instrument slots,
+/// updating the track name, and bumping `p.song_rev`.
+///
+/// Does nothing if `track_idx` is out of range or is not a [`TrackKind::Instrument`] track.
+pub fn assign_hosted_instrument(
+    p: &mut Project,
+    track_idx: usize,
+    info: crate::hosted_plugins::PluginInfo,
+) {
+    let Some(track) = p.tracks.get_mut(track_idx) else {
+        return;
+    };
+    if track.kind != TrackKind::Instrument {
+        return;
+    }
+    if !info.name.is_empty() {
+        track.name = info.name.clone();
+    }
+    track.hosted_instrument = Some(crate::model::PluginSlot::from_info(info));
+    track.symp = None;
+    track.modular = None;
+    track.vibe_forge = None;
+    track.epiano = None;
+    track.sampler = None;
+    track.drums = None;
+    track.soundfont = None;
+    p.song_rev += 1;
+}
+
 /// Gives track `ti` the SoundFont or Hydrogen drum kit at `path`, playing its first preset.
 fn use_soundfont_file(p: &mut Project, ti: usize, path: String) {
     // Read the file again, even if it was loaded before.
@@ -88,6 +118,7 @@ fn use_soundfont_file(p: &mut Project, ti: usize, path: String) {
         bank: first.0,
         program: first.1,
     });
+    p.tracks[ti].hosted_instrument = None;
     p.tracks[ti].epiano = None;
     p.tracks[ti].sampler = None;
     p.tracks[ti].drums = None;
@@ -140,6 +171,7 @@ fn key_name(key: u8) -> String {
 /// Makes the track play the Sampler with `source`, and not a SoundFont or the Electric Piano.
 fn use_sampler(p: &mut Project, ti: usize, source: crate::sampler_load::SamplerSource) {
     p.tracks[ti].sampler = Some(crate::model::SamplerUse::new(source));
+    p.tracks[ti].hosted_instrument = None;
     p.tracks[ti].soundfont = None;
     p.tracks[ti].epiano = None;
     p.tracks[ti].drums = None;
@@ -1097,6 +1129,65 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                 y += ROW_H;
             }
             if !external {
+                if p.tracks[ti].kind == TrackKind::Instrument {
+                    // Hosted CLAP instrument selector (e.g. PMS.clap / pms-nih) + "None".
+                    label(&g, left, y, "Hosted Instrument:", true);
+                    let current_hosted = p.tracks[ti].hosted_instrument.clone();
+                    let hosted_shown = current_hosted
+                        .as_ref()
+                        .map_or_else(|| tr("None").to_string(), |slot| slot.info.name.clone());
+                    let hosted_rect = Rect::from_min_size(pos2(vx, y + 2.0), vec2(vw, ROW_H - 4.0));
+                    if let Some(resp) =
+                        popup(ui, &g, hosted_rect, "hosted_instrument", &hosted_shown, true)
+                    {
+                        egui::Popup::menu(&resp).show(|ui| {
+                            if ui
+                                .selectable_label(current_hosted.is_none(), tr("None"))
+                                .clicked()
+                            {
+                                if p.tracks[ti].hosted_instrument.is_some() {
+                                    p.tracks[ti].hosted_instrument = None;
+                                    p.song_rev += 1;
+                                }
+                                ui.close();
+                            }
+                            let clap_plugins: Vec<crate::hosted_plugins::PluginInfo> =
+                                crate::hosted_plugins::catalog()
+                                    .into_iter()
+                                    .filter(|info| {
+                                        info.format == crate::hosted_plugins::Format::Clap
+                                    })
+                                    .collect();
+                            ui.separator();
+                            if clap_plugins.is_empty() {
+                                ui.weak("No CLAP plug-ins scanned");
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .max_height(320.0)
+                                    .show(ui, |ui| {
+                                        for info in clap_plugins {
+                                            let picked = current_hosted.as_ref().is_some_and(
+                                                |slot| {
+                                                    slot.info.format == info.format
+                                                        && slot.info.id == info.id
+                                                },
+                                            );
+                                            let entry_label = if info.vendor.is_empty() {
+                                                info.name.clone()
+                                            } else {
+                                                format!("{} ({})", info.name, info.vendor)
+                                            };
+                                            if ui.selectable_label(picked, entry_label).clicked() {
+                                                assign_hosted_instrument(p, ti, info);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                    }
+                    y += ROW_H;
+                }
                 // The SoundFont instrument this track plays instead of its synth patch.
                 label(&g, left, y, tr("SoundFont:"), true);
                 let current = p.tracks[ti].soundfont.clone();
@@ -1147,6 +1238,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                         }
                         if ui.button(tr("Electric Piano")).clicked() {
                             p.tracks[ti].epiano = Some(crate::model::EPianoUse::default());
+                            p.tracks[ti].hosted_instrument = None;
                             p.tracks[ti].soundfont = None;
                             p.tracks[ti].sampler = None;
                             p.tracks[ti].drums = None;
@@ -1155,6 +1247,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                         ui.separator();
                         if ui.button(tr("Drum Machine")).clicked() {
                             p.tracks[ti].drums = Some(crate::drum_kit::DrumsUse::new());
+                            p.tracks[ti].hosted_instrument = None;
                             p.tracks[ti].sampler = None;
                             p.tracks[ti].epiano = None;
                             p.tracks[ti].soundfont = None;
@@ -1632,5 +1725,69 @@ mod tests {
             show(ui, &mut p, &mut s, &Meters::default());
         });
         assert!(p.tracks[0].frozen);
+    }
+
+    #[test]
+    fn assign_hosted_instrument_sets_slot_clears_competing_slots_and_bumps_rev() {
+        let mut p = Project::empty();
+        p.tracks.clear();
+        let mut inst = crate::model::Track::new("Old Synth", TrackKind::Instrument);
+        inst.symp = Some(crate::model::SympTrackUse {
+            id: "org.symp.horizon".into(),
+            preset: 0,
+            params: vec![0.5],
+        });
+        inst.modular = Some(crate::model::EuropaRackTrackUse::factory(0));
+        inst.vibe_forge = Some(crate::model::VibeForgeTrackUse {
+            prompt: "warm pad".into(),
+            bundle_json: String::new(),
+            preset: 0,
+            params: [0.5; 64],
+        });
+        inst.epiano = Some(crate::model::EPianoUse::default());
+        inst.sampler = Some(crate::model::SamplerUse::new(
+            crate::sampler_load::SamplerSource::Sfz("/tmp/test.sfz".into()),
+        ));
+        inst.drums = Some(crate::drum_kit::DrumsUse::new());
+        inst.soundfont = Some(SoundFontUse {
+            path: "/tmp/test.sf2".into(),
+            bank: 0,
+            program: 0,
+        });
+        let audio = crate::model::Track::new("Audio 1", TrackKind::Audio);
+        p.tracks.push(inst);
+        p.tracks.push(audio);
+
+        let rev_before = p.song_rev;
+        let info = crate::hosted_plugins::PluginInfo {
+            format: crate::hosted_plugins::Format::Clap,
+            id: "com.pms.synth".into(),
+            name: "PMS".into(),
+            vendor: "PMS".into(),
+            path: std::path::PathBuf::from("/Library/Audio/Plug-Ins/CLAP/PMS.clap"),
+        };
+
+        assign_hosted_instrument(&mut p, 0, info.clone());
+
+        let t = &p.tracks[0];
+        assert_eq!(t.name, "PMS");
+        assert_eq!(
+            t.hosted_instrument,
+            Some(crate::model::PluginSlot::from_info(info.clone()))
+        );
+        assert!(t.symp.is_none());
+        assert!(t.modular.is_none());
+        assert!(t.vibe_forge.is_none());
+        assert!(t.epiano.is_none());
+        assert!(t.sampler.is_none());
+        assert!(t.drums.is_none());
+        assert!(t.soundfont.is_none());
+        assert_eq!(p.song_rev, rev_before + 1);
+
+        // Non-instrument tracks must be ignored without bumping song_rev.
+        assign_hosted_instrument(&mut p, 1, info);
+        assert!(p.tracks[1].hosted_instrument.is_none());
+        assert_eq!(p.tracks[1].name, "Audio 1");
+        assert_eq!(p.song_rev, rev_before + 1);
     }
 }

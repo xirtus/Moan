@@ -112,6 +112,120 @@ fn step_pitch_in_scale(pitch: u8, dir: i32, root: u8, scale: Scale) -> u8 {
     }
 }
 
+/// Generates a deterministic Euclidean rhythm (Bjorklund algorithm) of `pulses` hits evenly
+/// distributed across `steps` grid slots, rotated by `rotation` steps, starting at `start_beat`
+/// with each step lasting `step_beats`.
+pub fn generate_euclidean_pattern(
+    steps: usize,
+    pulses: usize,
+    rotation: usize,
+    start_beat: f64,
+    step_beats: f64,
+    pitch: u8,
+    velocity: u8,
+) -> Vec<Note> {
+    if steps == 0
+        || pulses == 0
+        || !start_beat.is_finite()
+        || !(step_beats.is_finite() && step_beats > 0.0)
+    {
+        return Vec::new();
+    }
+    let k = pulses.min(steps);
+    let mut head: Vec<Vec<bool>> = (0..k).map(|_| vec![true]).collect();
+    let mut tail: Vec<Vec<bool>> = (0..(steps - k)).map(|_| vec![false]).collect();
+
+    while tail.len() > 1 {
+        let pair_count = head.len().min(tail.len());
+        let mut next_head = Vec::with_capacity(pair_count);
+        for i in 0..pair_count {
+            let mut combined = head[i].clone();
+            combined.extend_from_slice(&tail[i]);
+            next_head.push(combined);
+        }
+        let next_tail = if head.len() > pair_count {
+            head[pair_count..].to_vec()
+        } else {
+            tail[pair_count..].to_vec()
+        };
+        head = next_head;
+        tail = next_tail;
+    }
+
+    let mut pattern: Vec<bool> = Vec::with_capacity(steps);
+    for seq in head.into_iter().chain(tail.into_iter()) {
+        pattern.extend(seq);
+    }
+    if rotation > 0 && !pattern.is_empty() {
+        let shift = rotation % pattern.len();
+        pattern.rotate_right(shift);
+    }
+
+    let pitch = pitch.min(127);
+    let vel = velocity.clamp(1, 127);
+    let len = step_beats as f32;
+    pattern
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, hit)| {
+            hit.then(|| Note {
+                start: (start_beat + i as f64 * step_beats) as f32,
+                len,
+                pitch,
+                vel,
+            })
+        })
+        .collect()
+}
+
+/// Builds a deterministic diatonic chord (stacked thirds: triad for `voices == 3`, 7th for
+/// `voices == 4`, 9th for `voices == 5`, etc.) strictly inside `scale` rooted at `scale_root`
+/// (0..12).
+pub fn generate_scale_chord(
+    root_pitch: u8,
+    scale_root: u8,
+    scale: Scale,
+    voices: usize,
+    start_beat: f64,
+    len_beats: f64,
+    velocity: u8,
+) -> Vec<Note> {
+    if voices == 0
+        || !start_beat.is_finite()
+        || !(len_beats.is_finite() && len_beats > 0.0)
+    {
+        return Vec::new();
+    }
+    let scale_root = scale_root % 12;
+    let vel = velocity.clamp(1, 127);
+    let start = start_beat as f32;
+    let len = len_beats as f32;
+
+    let mut cur = snap_pitch_to_scale(root_pitch.min(127), scale_root, scale);
+    let mut out = Vec::with_capacity(voices);
+    out.push(Note {
+        start,
+        len,
+        pitch: cur,
+        vel,
+    });
+    for _ in 1..voices {
+        let step1 = step_pitch_in_scale(cur, 1, scale_root, scale);
+        let step2 = step_pitch_in_scale(step1, 1, scale_root, scale);
+        if step2 <= cur || step1 <= cur {
+            break;
+        }
+        cur = step2;
+        out.push(Note {
+            start,
+            len,
+            pitch: cur,
+            vel,
+        });
+    }
+    out
+}
+
 /// Parses a project key name such as `"Cmaj"`, `"Ebmin"`, `"F#maj"`, or `"Cbmaj"` into
 /// `(root_pitch_class, Scale)`. Falls back to `(0, Scale::Major)` (C major).
 pub fn parse_project_key(key: &str) -> (u8, Scale) {
@@ -517,11 +631,20 @@ fn tabs(ui: &Ui, g: &Painter, bar: Rect, active: usize, switch: bool) -> Option<
     clicked
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GenAction {
+    Euclidean5_16,
+    Euclidean3_8,
+    DiatonicTriad,
+    Diatonic7th,
+}
+
 struct Actions {
     delete: bool,
     select_all: bool,
     quantize: bool,
     scale: bool,
+    gen: Option<GenAction>,
     /// Open the MIDI Transform window, with this preset (or as it was left).
     transform: Option<Option<crate::transform::Preset>>,
     /// Whether there is something to undo / redo, and the one picked in the Edit menu.
@@ -617,7 +740,7 @@ fn toolbar(
         todo_item(ui, tr("Note Repeat…"));
     });
     let (view, w) = menu_title(ui, &g, x, cy, tr("View"), uid("View"));
-    x += w + 14.0;
+    x += w + 2.0;
     egui::Popup::menu(&view).show(|ui| {
         ui.set_min_width(230.0);
         if ui.button(tr("Zoom In")).clicked() {
@@ -650,6 +773,29 @@ fn toolbar(
             ui.close();
         }
         todo_item(ui, tr("Note Colors"));
+    });
+
+    let (gen_menu, w) = menu_title(ui, &g, x, cy, "Gen", uid("Gen"));
+    x += w + 14.0;
+    egui::Popup::menu(&gen_menu).show(|ui| {
+        ui.set_min_width(180.0);
+        if ui.button("Euclidean 5/16").clicked() {
+            act.gen = Some(GenAction::Euclidean5_16);
+            ui.close();
+        }
+        if ui.button("Euclidean 3/8").clicked() {
+            act.gen = Some(GenAction::Euclidean3_8);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Diatonic Triad").clicked() {
+            act.gen = Some(GenAction::DiatonicTriad);
+            ui.close();
+        }
+        if ui.button("Diatonic 7th").clicked() {
+            act.gen = Some(GenAction::Diatonic7th);
+            ui.close();
+        }
     });
 
     // Tool buttons: Pointer / Pencil (shortcuts: Esc and P).
@@ -886,6 +1032,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
         select_all: false,
         quantize: false,
         scale: false,
+        gen: None,
         transform: None,
         can_undo: s.can_undo,
         can_redo: s.can_redo,
@@ -1792,6 +1939,35 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
         }
         v.dirty = true;
     }
+    if let Some(gen_cmd) = act.gen {
+        let start_beat = position.max(0.0);
+        let root_pitch = v
+            .selected
+            .first()
+            .and_then(|&i| notes.get(i))
+            .map(|n| n.pitch)
+            .unwrap_or(60 + active_root);
+        let generated = match gen_cmd {
+            GenAction::Euclidean5_16 => {
+                generate_euclidean_pattern(16, 5, 0, start_beat, 0.25, root_pitch, 100)
+            }
+            GenAction::Euclidean3_8 => {
+                generate_euclidean_pattern(8, 3, 0, start_beat, 0.5, root_pitch, 100)
+            }
+            GenAction::DiatonicTriad => {
+                generate_scale_chord(root_pitch, active_root, active_scale, 3, start_beat, 1.0, 96)
+            }
+            GenAction::Diatonic7th => {
+                generate_scale_chord(root_pitch, active_root, active_scale, 4, start_beat, 1.0, 96)
+            }
+        };
+        if !generated.is_empty() {
+            let first_idx = notes.len();
+            notes.extend(generated);
+            v.selected = (first_idx..notes.len()).collect();
+            v.dirty = true;
+        }
+    }
 
     // ---- Draw keys, notes, ruler, playhead (after edits so they show immediately)
     let notes = &p.tracks[ti].regions[ri].notes;
@@ -2254,5 +2430,73 @@ mod tests {
         assert!((ghosts[0].start - 2.0).abs() < 1e-6);
         assert!((ghosts[0].len - 2.0).abs() < 1e-6);
         assert_eq!(ghosts[0].color, Color32::from_rgb(80, 160, 240));
+    }
+
+    #[test]
+    fn euclidean_5_16_and_3_8_have_exact_pulse_counts_and_spacing() {
+        // E(5, 16): 5 pulses at steps [0, 3, 6, 9, 12] -> step intervals [3, 3, 3, 3] (+ wrap 4)
+        let e5_16 = generate_euclidean_pattern(16, 5, 0, 1.0, 0.25, 60, 100);
+        assert_eq!(e5_16.len(), 5);
+        let starts_5_16: Vec<f32> = e5_16.iter().map(|n| n.start).collect();
+        assert_eq!(starts_5_16, vec![1.0, 1.75, 2.5, 3.25, 4.0]);
+        assert!(e5_16.iter().all(|n| n.pitch == 60 && n.vel == 100 && (n.len - 0.25).abs() < 1e-6));
+
+        // E(3, 8) Tresillo: 3 pulses at steps [0, 3, 6] -> step intervals [3, 3] (+ wrap 2)
+        let e3_8 = generate_euclidean_pattern(8, 3, 0, 0.0, 0.5, 48, 90);
+        assert_eq!(e3_8.len(), 3);
+        let starts_3_8: Vec<f32> = e3_8.iter().map(|n| n.start).collect();
+        assert_eq!(starts_3_8, vec![0.0, 1.5, 3.0]);
+        assert!(e3_8.iter().all(|n| n.pitch == 48 && n.vel == 90 && (n.len - 0.5).abs() < 1e-6));
+
+        // Rotation shifts steps circularly while preserving pulse count
+        let e3_8_rot = generate_euclidean_pattern(8, 3, 1, 0.0, 0.5, 48, 90);
+        assert_eq!(e3_8_rot.len(), 3);
+        let starts_rot: Vec<f32> = e3_8_rot.iter().map(|n| n.start).collect();
+        assert_eq!(starts_rot, vec![0.5, 2.0, 3.5]);
+    }
+
+    #[test]
+    fn scale_chords_stay_strictly_inside_active_scale() {
+        // C Major triad & 7th from C4 (60)
+        let c_triad = generate_scale_chord(60, 0, Scale::Major, 3, 0.0, 1.0, 96);
+        assert_eq!(
+            c_triad.iter().map(|n| n.pitch).collect::<Vec<_>>(),
+            vec![60, 64, 67]
+        );
+        let c_7th = generate_scale_chord(60, 0, Scale::Major, 4, 2.0, 1.5, 96);
+        assert_eq!(
+            c_7th.iter().map(|n| n.pitch).collect::<Vec<_>>(),
+            vec![60, 64, 67, 71]
+        );
+
+        // Check every supported scale & root: every voice must belong to the scale
+        for scale in [
+            Scale::Major,
+            Scale::Minor,
+            Scale::Dorian,
+            Scale::Mixolydian,
+            Scale::MajorPentatonic,
+            Scale::MinorPentatonic,
+        ] {
+            for root in [0u8, 2, 5, 9] {
+                for voices in [3usize, 4, 5] {
+                    let chord = generate_scale_chord(60 + root, root, scale, voices, 0.0, 1.0, 96);
+                    assert_eq!(chord.len(), voices);
+                    for note in &chord {
+                        assert!(
+                            scale.contains(note.pitch, root),
+                            "pitch {} not in {:?} (root {})",
+                            note.pitch,
+                            scale,
+                            root
+                        );
+                    }
+                    // Strictly ascending voices
+                    for w in chord.windows(2) {
+                        assert!(w[1].pitch > w[0].pitch);
+                    }
+                }
+            }
+        }
     }
 }

@@ -1017,16 +1017,60 @@ pub fn control_bar(
         p.metronome = !p.metronome;
     }
 
-    // Moan Studio Power Suite pills (Muse AI, Ariel Vocal, EuropaRack) right of master volume.
+    // Moan Studio Power Suite pills (SYMP, Muse, Ariel, Rack) + Session Launcher pill right of master volume.
     let pills_right = bar.right() - 126.0;
-    let show_pills = pills_right - 146.0 > rx(156.0).x + 8.0;
+    let show_pills = pills_right - 208.0 > rx(156.0).x + 8.0;
     if show_pills {
         crate::moan_suite::control_bar_pills(ui, pills_right, cy, &mut s.suite);
+        // Session Launcher toggle pill placed just to the left of the 4 Power Suite pills.
+        let suite_w = 4.0 * 44.0 + 3.0 * 5.0;
+        let sess_w = 54.0;
+        let sess_x = pills_right - suite_w - 6.0 - sess_w;
+        let sess_rect = Rect::from_center_size(pos2(sess_x + sess_w * 0.5, cy), vec2(sess_w, 22.0));
+        let resp = ui.interact(
+            sess_rect,
+            egui::Id::unique(("control_bar", "session_launcher_pill")),
+            egui::Sense::click(),
+        );
+        let accent = crate::session_launcher::ACCENT_SESSION;
+        let bg = if s.show_session {
+            accent
+        } else if resp.hovered() {
+            Color32::from_rgb(0x36, 0x36, 0x3e)
+        } else {
+            Color32::from_rgb(0x28, 0x28, 0x2e)
+        };
+        let border = if s.show_session {
+            accent
+        } else {
+            accent.linear_multiply(0.55)
+        };
+        g.rect_filled(sess_rect, 5.0, bg);
+        g.rect_stroke(
+            sess_rect,
+            5.0,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        g.text(
+            sess_rect.center(),
+            Align2::CENTER_CENTER,
+            "Session",
+            FontId::proportional(10.5),
+            if s.show_session {
+                Color32::BLACK
+            } else {
+                Color32::from_rgb(0xe6, 0xe6, 0xeb)
+            },
+        );
+        if resp.clicked() {
+            s.show_session = !s.show_session;
+        }
     }
 
     // Right: master volume, then Moan pills, then List Editors / Note Pads / Loop Browser / Browsers.
     let vol_right_limit = if show_pills {
-        bar.right() - 154.0
+        bar.right() - 216.0
     } else {
         bar.right()
     };

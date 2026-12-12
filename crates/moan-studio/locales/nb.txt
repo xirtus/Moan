@@ -281,6 +281,7 @@ Show Step Sequencer = Vis trinnsekvenseren
 Show Session Player = Vis Session Player
 Show Flex Editor = Vis Flex-redigering
 Show Mixer = Vis mikser
+Show Session Launcher = Vis øktstarter
 Show Library = Vis bibliotek
 Show Quick Help = Vis hurtighjelp
 Show Inspector = Vis inspektør

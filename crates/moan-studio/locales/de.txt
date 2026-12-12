@@ -281,6 +281,7 @@ Show Step Sequencer = Step Sequencer einblenden
 Show Session Player = Session Player einblenden
 Show Flex Editor = Flex-Editor einblenden
 Show Mixer = Mixer einblenden
+Show Session Launcher = Session-Launcher einblenden
 Show Library = Bibliothek einblenden
 Show Quick Help = Schnellhilfe einblenden
 Show Inspector = Informationen einblenden

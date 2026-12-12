@@ -281,6 +281,7 @@ Show Step Sequencer = Näytä askelsekvensseri
 Show Session Player = Näytä Session Player
 Show Flex Editor = Näytä Flex-editori
 Show Mixer = Näytä mikseri
+Show Session Launcher = Näytä istuntokäynnistin
 Show Library = Näytä kirjasto
 Show Quick Help = Näytä pikaohje
 Show Inspector = Näytä tarkastin

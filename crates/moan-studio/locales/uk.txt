@@ -281,6 +281,7 @@ Show Step Sequencer = Показати кроковий секвенсор
 Show Session Player = Показати Session Player
 Show Flex Editor = Показати редактор Flex
 Show Mixer = Показати мікшер
+Show Session Launcher = Показати запускач сесій
 Show Library = Показати бібліотеку
 Show Quick Help = Показати швидку довідку
 Show Inspector = Показати інспектор

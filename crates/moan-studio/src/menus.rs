@@ -258,6 +258,7 @@ const VIEW: &[&str] = &[
     "Show Flex Editor",
     "-",
     "Show Mixer",
+    "Show Session Launcher",
     "Show Library",
     "Show List Editors",
     "Show Quick Help",
@@ -357,6 +358,7 @@ pub(crate) const CHECKABLE: &[&str] = &[
     "Show Master Track",
     "Show Piano Roll",
     "Show Mixer",
+    "Show Session Launcher",
     "Show Library",
     "Show Inspector",
     "Show List Editors",
@@ -638,6 +640,7 @@ pub(crate) fn enabled(label: &str, p: &Project, s: &crate::UiState) -> bool {
         | "Show Media Browser"
         | "Show Piano Roll"
         | "Show Mixer"
+        | "Show Session Launcher"
         | "Show Library"
         | "Show Inspector"
         | "Show List Editors"
@@ -676,6 +679,7 @@ pub(crate) fn checked(label: &str, p: &Project, s: &crate::UiState) -> bool {
     match label {
         "Show Piano Roll" => s.bottom == Bottom::PianoRoll,
         "Show Mixer" => s.show_mixer && s.bottom == Bottom::Mixer,
+        "Show Session Launcher" => s.show_session,
         "Show Library" => s.show_library,
         "Show Inspector" => s.show_inspector,
         "Show List Editors" => s.show_lists,
@@ -739,6 +743,7 @@ pub(crate) fn apply(label: &str, p: &mut Project, s: &mut crate::UiState) {
             s.show_mixer = !(s.show_mixer && s.bottom == Bottom::Mixer);
             s.bottom = Bottom::Mixer;
         }
+        "Show Session Launcher" => s.show_session = !s.show_session,
         "Show Library" => s.show_library = !s.show_library,
         "Show Inspector" => s.show_inspector = !s.show_inspector,
         "Show List Editors" => s.show_lists = !s.show_lists,
@@ -1333,6 +1338,7 @@ mod tests {
                     s.suite.rack.open,
                     s.suite.vibe_forge.open,
                     s.suite.mix_doctor.open,
+                    s.show_session,
                 ),
                 (i18n::chosen(), i18n::current()),
             )

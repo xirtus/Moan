@@ -281,6 +281,7 @@ Show Step Sequencer = स्टेप सीक्वेंसर दिखा�
 Show Session Player = Session Player दिखाएँ
 Show Flex Editor = Flex एडिटर दिखाएँ
 Show Mixer = मिक्सर दिखाएँ
+Show Session Launcher = सेशन लॉन्चर दिखाएँ
 Show Library = लाइब्रेरी दिखाएँ
 Show Quick Help = त्वरित सहायता दिखाएँ
 Show Inspector = इंस्पेक्टर दिखाएँ

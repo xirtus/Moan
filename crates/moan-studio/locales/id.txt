@@ -281,6 +281,7 @@ Show Step Sequencer = Tampilkan Step Sequencer
 Show Session Player = Tampilkan Session Player
 Show Flex Editor = Tampilkan Editor Flex
 Show Mixer = Tampilkan Mixer
+Show Session Launcher = Tampilkan Peluncur Sesi
 Show Library = Tampilkan Pustaka
 Show Quick Help = Tampilkan Bantuan Cepat
 Show Inspector = Tampilkan Inspektur

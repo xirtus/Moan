@@ -74,6 +74,7 @@ mod score;
 mod score_export;
 mod score_import;
 mod scripter;
+mod session_launcher;
 mod side_panes;
 mod signature_track;
 mod smart_tempo;
@@ -271,6 +272,10 @@ pub struct UiState {
     pub plugin_manager_vendor: Option<String>,
     /// Moan Studio Power Suite (Muse AI Studio, Ariel Vocal Synth, EuropaRack Modular).
     pub suite: moan_suite::MoanSuite,
+    /// Session / Clip Launcher panel visibility (defaults closed).
+    pub show_session: bool,
+    /// Ableton / Logic Live Loops Session Launcher state.
+    pub session: session_launcher::SessionState,
 }
 
 impl UiState {
@@ -281,6 +286,8 @@ impl UiState {
             show_inspector: true,
             show_lists: false,
             suite: moan_suite::MoanSuite::default(),
+            show_session: false,
+            session: session_launcher::SessionState::default(),
             lists: event_list::ListView::default(),
             rec: recorder::Recorder::default(),
             audio_rec: audio_rec::AudioRecorder::default(),
@@ -1552,6 +1559,10 @@ impl eframe::App for App {
             self.project.position_beats = map.advance(self.project.position_beats, dt);
         }
         if self.project.playing {
+            self.ui.session.advance_beat(self.project.position_beats);
+            if let Some(bpm) = self.ui.session.pending_tempo_bpm.take() {
+                self.project.tempo = bpm.clamp(20.0, 300.0);
+            }
             ctx.request_repaint();
         }
         let master_peaks = self.sync.as_mut().map(|s| s.master_peaks());
@@ -1593,6 +1604,20 @@ impl eframe::App for App {
             egui::Panel::top("toolbar")
                 .exact_size(side_panes::TOOLBAR_HEIGHT)
                 .show(ui, |ui| side_panes::toolbar(ui, p, s));
+        }
+        if s.show_session {
+            egui::Panel::top("session_launcher")
+                .resizable(true)
+                .default_size(250.0)
+                .frame(egui::Frame::new())
+                .show(ui, |ui| {
+                    session_launcher::draw_session_launcher(
+                        ui,
+                        p,
+                        &mut s.session,
+                        p.position_beats,
+                    );
+                });
         }
         if s.browser.open.is_some() {
             egui::Panel::right("browser")

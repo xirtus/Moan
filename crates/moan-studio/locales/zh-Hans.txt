@@ -281,6 +281,7 @@ Show Step Sequencer = 显示步进音序器
 Show Session Player = 显示会话演奏者
 Show Flex Editor = 显示 Flex 编辑器
 Show Mixer = 显示调音台
+Show Session Launcher = 显示会话启动器
 Show Library = 显示资源库
 Show Quick Help = 显示快速帮助
 Show Inspector = 显示检查器

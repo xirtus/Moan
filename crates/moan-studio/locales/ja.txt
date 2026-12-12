@@ -281,6 +281,7 @@ Show Step Sequencer = ステップシーケンサーを表示
 Show Session Player = Session Player を表示
 Show Flex Editor = Flex エディタを表示
 Show Mixer = ミキサーを表示
+Show Session Launcher = セッションランチャーを表示
 Show Library = ライブラリを表示
 Show Quick Help = クイックヘルプを表示
 Show Inspector = インスペクタを表示

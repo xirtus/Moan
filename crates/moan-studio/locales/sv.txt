@@ -281,6 +281,7 @@ Show Step Sequencer = Visa stegsekvenseraren
 Show Session Player = Visa Session Player
 Show Flex Editor = Visa Flex-redigeraren
 Show Mixer = Visa mixer
+Show Session Launcher = Visa sessionsstartare
 Show Library = Visa bibliotek
 Show Quick Help = Visa snabbhjälp
 Show Inspector = Visa inspektör

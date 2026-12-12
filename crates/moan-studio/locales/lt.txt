@@ -281,6 +281,7 @@ Show Step Sequencer = Rodyti žingsninį sekvencerį
 Show Session Player = Rodyti Session Player
 Show Flex Editor = Rodyti Flex rengyklę
 Show Mixer = Rodyti mikšerį
+Show Session Launcher = Rodyti sesijos paleidiklį
 Show Library = Rodyti biblioteką
 Show Quick Help = Rodyti greitąją pagalbą
 Show Inspector = Rodyti inspektorių

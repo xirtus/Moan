@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::engine_sync::EngineSync;
 use crate::i18n::tr;
-use crate::model::{Control, Note, Project, Region, RegionParams, Track};
+use crate::model::{Control, FreezeMode, Note, Project, Region, RegionParams, Track};
 
 /// The engine's ring holds about 1.4 s at 48 kHz. A collector thread empties it every couple
 /// of milliseconds, so the ring only fills if that thread is starved for that long; if it
@@ -240,6 +240,23 @@ impl Bounce {
         )
     }
 
+    /// Bounces one track offline for Track Freeze (`FreezeMode::PreFader` captures source + FX at
+    /// unity gain; `FreezeMode::SourceOnly` bypasses track inserts so they remain live).
+    pub fn start_freeze(
+        engine: Option<&mut Engine>,
+        project: &Project,
+        track: usize,
+        start_beat: f64,
+        end_beat: f64,
+        path: PathBuf,
+        mode: FreezeMode,
+    ) -> Result<Self, String> {
+        let target = Target::track(project, track)?;
+        let sample_rate = engine.map_or(OFFLINE_RATE, |e| e.sample_rate());
+        Offline::begin_freeze(sample_rate, project, start_beat, end_beat, path, target, track, mode)
+            .map(Self::Offline)
+    }
+
     /// The offline bounce needs no device: `engine` only gives its sample rate when there is one.
     /// The real-time bounce needs the engine.
     fn begin(
@@ -371,6 +388,55 @@ impl Offline {
         if let Some(track) = solo {
             solo_only(&mut copy.tracks, track);
         }
+        Self::spawn_copy(sample_rate, copy, start_beat, end_beat, path, target)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_freeze(
+        sample_rate: u32,
+        project: &Project,
+        start_beat: f64,
+        end_beat: f64,
+        path: PathBuf,
+        target: Target,
+        track: usize,
+        mode: FreezeMode,
+    ) -> Result<Self, String> {
+        let mut copy = project.clone();
+        copy.cycle = false;
+        copy.metronome = false;
+        copy.recording = false;
+        copy.counting_in = false;
+        copy.playing = false;
+        copy.position_beats = start_beat;
+        // Neutralize master bus so the frozen stem is clean.
+        copy.master_vol = 1.0;
+        for ins in &mut copy.master_inserts {
+            ins.bypass = true;
+        }
+        solo_only(&mut copy.tracks, track);
+        if let Some(t) = copy.tracks.get_mut(track) {
+            // Freeze captures pre-fader unity signal so the live fader & pan remain active.
+            t.volume_db = 0.0;
+            t.pan = 0.0;
+            t.sends.clear();
+            if mode == FreezeMode::SourceOnly {
+                for ins in &mut t.inserts {
+                    ins.bypass = true;
+                }
+            }
+        }
+        Self::spawn_copy(sample_rate, copy, start_beat, end_beat, path, target)
+    }
+
+    fn spawn_copy(
+        sample_rate: u32,
+        copy: Project,
+        start_beat: f64,
+        end_beat: f64,
+        path: PathBuf,
+        target: Target,
+    ) -> Result<Self, String> {
         let total = frames_between(&copy, start_beat, end_beat, sample_rate);
         let cancel = Arc::new(AtomicBool::new(false));
         let rendered = Arc::new(AtomicU64::new(0));

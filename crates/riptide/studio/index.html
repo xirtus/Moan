@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SYMP Riptide · Two-Scene Hybrid Synthesizer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@300..900&display=swap" />
+  <link rel="stylesheet" href="riptide.css" />
+</head>
+<body>
+  <main class="chassis">
+    <div class="cheek l"></div><div class="cheek r"></div>
+    <div class="ear l"></div><div class="ear r"></div>
+
+    <!-- Top bar -->
+    <header class="topbar">
+      <button class="chip" id="libBtn" title="Browse presets"><span class="ico-lib"></span>Library <b id="libCount">0</b></button>
+      <div class="brand"><svg viewBox="0 0 40 20" class="wave-logo"><path d="M1 13c4 0 5-9 10-9s5 12 10 12 5-12 10-12 4 5 8 5" /></svg><span>RIPTIDE</span></div>
+      <div class="preset-lcd">
+        <button class="nav" id="prevPreset" title="Previous preset">‹</button>
+        <button class="preset-name" id="presetName" title="Open the library"><i class="dot"></i><span id="presetTitle">Init</span><em id="presetCat">Init</em></button>
+        <button class="nav" id="nextPreset" title="Next preset">›</button>
+      </div>
+      <div class="seg" id="sceneSeg" role="tablist">
+        <button class="active" data-scene="0">Scene A</button>
+        <button data-scene="1">Scene B</button>
+      </div>
+      <div class="lcd-chip"><label>Mode</label><select id="playMode"></select></div>
+      <div class="lcd-chip knobby"><label>Glide</label><span class="mini-knob" id="glideKnob"></span><b id="glideVal">0</b></div>
+      <div class="spacer"></div>
+      <button class="chip" id="panicBtn" title="Stop every voice">Panic</button>
+      <button class="power" id="powerBtn" title="Start the audio engine"><span class="led"></span><span id="powerText">Power</span></button>
+      <div class="status" id="status"><span class="led"></span><span id="statusText">Engine idle · click Power</span></div>
+    </header>
+
+    <div class="grid">
+      <!-- Display -->
+      <section class="panel display">
+        <div class="panel-head">
+          <div class="tabs" id="viewTabs">
+            <button class="active" data-view="scope">Scope</button>
+            <button data-view="filter">Filter</button>
+            <button data-view="env">Envelopes</button>
+          </div>
+          <div class="readout"><span id="voiceCount">0 voices</span><span class="sep">|</span><span class="live" id="rateText">RUST · WASM</span></div>
+        </div>
+        <canvas id="scope" class="screen"></canvas>
+      </section>
+
+      <!-- Master -->
+      <section class="panel master">
+        <div class="panel-head"><h3>Master</h3><b class="lcd" id="masterDb">0.0 dB</b></div>
+        <div class="scene-out" id="sceneOut"></div>
+        <div class="master-body">
+          <div class="vfader big" id="masterFader"></div>
+          <canvas id="vu" class="vu"></canvas>
+        </div>
+      </section>
+
+      <!-- Oscillators -->
+      <section class="panel osc" id="osc0"></section>
+      <section class="panel osc" id="osc1"></section>
+      <section class="panel osc" id="osc2"></section>
+
+      <!-- Mixer -->
+      <section class="panel mixer">
+        <div class="panel-head"><h3><i class="dot c-green"></i>Mixer</h3>
+          <div class="lcd-chip small"><label>FM</label><select id="fmMode"></select></div></div>
+        <div class="faders" id="mixerFaders"></div>
+      </section>
+
+      <!-- Filters -->
+      <section class="panel filters">
+        <div class="panel-head"><h3><i class="dot c-amber"></i>Filters</h3>
+          <div class="lcd-chip small"><label>Routing</label><select id="filterConfig"></select></div></div>
+        <div class="filter-body">
+          <div class="filter-unit" id="f1"></div>
+          <div class="filter-unit" id="f2"></div>
+          <div class="filter-unit shaper" id="ws"></div>
+        </div>
+      </section>
+
+      <!-- Envelopes -->
+      <section class="panel env" id="env0"></section>
+      <section class="panel env" id="env1"></section>
+
+      <!-- LFO -->
+      <section class="panel lfo" id="lfo0"></section>
+
+      <!-- Macros -->
+      <section class="panel macros">
+        <div class="panel-head"><h3><i class="dot c-pink"></i>Macros</h3><span class="hint">shared by both scenes</span></div>
+        <div class="knob-row" id="macroRow"></div>
+      </section>
+
+      <!-- FX -->
+      <section class="panel fx">
+        <div class="panel-head"><h3><i class="dot c-violet"></i>Effects</h3><span class="hint">2 inserts · 2 sends</span></div>
+        <div class="fx-rack" id="fxRack"></div>
+      </section>
+    </div>
+
+    <!-- Keyboard -->
+    <section class="keys-deck">
+      <div class="wheels">
+        <div class="wheel" id="pbWheel" title="Pitch bend (springs back)"><span></span><label>Pitch</label></div>
+        <div class="wheel" id="modWheel" title="Mod wheel"><span></span><label>Mod</label></div>
+      </div>
+      <div class="keyboard" id="keyboard"></div>
+      <div class="octave">
+        <button class="chip" id="octDown">−</button>
+        <b id="octLabel">C3</b>
+        <button class="chip" id="octUp">+</button>
+        <small>Z / X · keys A–L</small>
+      </div>
+    </section>
+
+    <footer class="statusbar">
+      <span>SYMP Riptide · native Rust engine · GPL-3.0-or-later</span>
+      <span>Ported from Surge XT (Surge Synth Team) · see NOTICE</span>
+    </footer>
+  </main>
+
+  <!-- Library modal -->
+  <div class="modal" id="library" hidden>
+    <div class="modal-card">
+      <div class="panel-head"><h3><i class="dot"></i>Library</h3><input id="libFilter" placeholder="Search every preset by name, category or creator…" /><button class="chip" id="libClose">Close</button></div>
+      <div class="lib-body">
+        <nav class="lib-cats" id="libCats"></nav>
+        <div class="lib-main"><h4 id="libHead"></h4><div class="lib-list" id="libList"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="riptide.js"></script>
+</body>
+</html>

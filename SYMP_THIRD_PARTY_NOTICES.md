@@ -21,8 +21,9 @@ Project SYMP (`GPL-3.0-only`) builds upon peer-reviewed open-source physical mod
 
 ## 4. TheWaveWarden — Odin 2 Synthesizer
 - **Repository:** https://github.com/TheWaveWarden/odin2
-- **License:** GNU General Public License v3.0 (`GPL-3.0`)
-- **Usage in SYMP:** Semi-modular 3-oscillator / 2-filter / 4-envelope / 4-LFO / 9-slot mod-matrix / 5-FX synthesizer architecture and 260 official GPL-3.0 factory patches imported cleanly into pure-Rust **SYMP Freyja** (`crates/symp-dsp/src/freyja.rs` and `crates/symp-dsp/src/freyja_presets.rs`).
+- **License:** Odin 2 source and factory soundbank are `GPL-3.0-or-later`; Copyright (C) 2020-2021 TheWaveWarden.
+- **Usage in SYMP:** **SYMP Freyja** (`crates/symp-freyja`, `org.symp.freyja`) is a faithful pure-Rust port of the Odin 2 engine (oscillators, wavetables regenerated from Odin's Fourier data, filters, FX, mod matrix, arpeggiator, voice handling, `.odin` patch reader) and ships the 260 Odin 2 factory patches unchanged in `crates/symp-freyja/data/presets/`, with their original author tags. The crate keeps GPL notices in its sources and README.
+- **Earlier approximation:** `crates/symp-dsp/src/freyja.rs` / `freyja_presets.rs` (no longer used by `org.symp.freyja`).
 
 ## 5. Public-Domain, Open-Acoustic & Clean-Room Calibration Resources
 All acoustic calibration datasets below are cached strictly offline outside this repository (`~/.cache/moan_acoustic/datasets/`) and processed via `scripts/acoustic_datasets.py` and `scripts/extract_ddsp_targets.py`. **Zero third-party raw audio samples are shipped in SYMP**; only clean-room mathematical DSP parameters (4→12→16 MLP weights, 16-knot attack curves, *pp*-to-*ff* spectral tilt curves, residual noise band ceilings, and deconvolved 512-tap minimum-phase body impulse responses) are derived and embedded. **URMP is strictly excluded** due to lack of an explicit commercial-compatible open license.
@@ -53,18 +54,31 @@ All acoustic calibration datasets below are cached strictly offline outside this
 
 ---
 
+## 9. Surge XT (Surge Synth Team) — ported as SYMP Riptide
+- **Repository:** https://github.com/surge-synthesizer/surge (with `sst-basic-blocks`, `sst-filters`, `sst-waveshapers`, `sst-effects`)
+- **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+- **Copyright:** Copyright 2018–2026 the Surge Synth Team and contributors; Copyright 2004–2018 Claes Johanson / Vember Audio
+- **Bundled MIT code inside Surge:** Mutable Instruments Plaits engines (Copyright Emilie Gillet), Airwindows algorithms (Copyright Chris Johnson); ChowDSP effects (Copyright Jatin Chowdhury, as licensed upstream)
+- **Usage in SYMP:** Line-by-line native Rust port of the Surge XT synthesizer (voices, two scenes, all oscillator types, all filter and waveshaper models, the modulation system, every effect) as **SYMP Riptide** in `crates/riptide/`. The port stays `GPL-3.0-or-later`, which is compatible with SYMP's `GPL-3.0-only`. Per-file upstream maps are in each `crates/riptide/*/NOTICE.md`. Surge XT does not endorse SYMP Riptide.
+
 ## Clean-Room Architectural & Published DSP Math Inspirations (Zero Code Copied)
 
 The subsystems below (`moan-mcp`, `moan-vibe-forge`, `moan-modular`, `moan-modular-bridge`, and `moan-studio` modular UI) are **100% original clean-room Rust (`GPL-3.0-only`)**. Strictly **zero AGPL-3.0, proprietary, or third-party unlicensed source code** was copied from any external project, and all Moan/SYMP Rust identifiers, module titles, preset names, tags, and UI strings are strictly trademark-free.
 
-### 9. DAW MCP & AI Production Agent Ecosystem (Architectural Patterns Only)
+### 10. DAW MCP & AI Production Agent Ecosystem (Architectural Patterns Only)
 - **Publicly Studied References:** `devicedaw/device` *(AGPL-3.0 — architectural study only, zero code copied)*, `shiehn/total-reaper-mcp` (`MIT`), `ahujasid/ableton-mcp` (`MIT`), `bonfire-systems/reaper-mcp`, `dschuler36/reaper-mcp-server`, `rosasynthesiz/flstudio-mcp`, `karl-andres/fl-studio-mcp`, `ptaczek/daw-mcp`, `alextrzyna/mcp-muse`.
 - **Clean-Room Synthesis in `crates/moan-mcp/`:** Stdio JSON-RPC 2.0 Model Context Protocol framing (`2024-11-05`), atomic `snapshot -> validate -> apply -> readback -> rollback` DAW command transactions, musical DSL tools (Bjorklund Euclidean rhythms, modal scale composition, EQ/compression intent mapping), and audio-aware Mix Doctor analysis (ITU-R BS.1770-4 LUFS & 4x true peak via `moan-core`, 6-band spectral tilt, stereo phase correlation, transient density, and pre/post-FX comparison).
 
-### 10. Runtime AI Plugin & Synth Compilation (Architectural Patterns Only)
+### 11. Runtime AI Plugin & Synth Compilation (Architectural Patterns Only)
 - **Publicly Studied References:** `k1ln/VibePlugin` *(AGPL-3.0 — architectural study only, zero code copied)*, `MomoPewpew/McpSynth`, `mard4/vital-mcp`.
 - **Clean-Room Synthesis in `crates/moan-vibe-forge/`:** Prompt-to-DSP synthesis, closed-loop offline render + FFT/timbre evaluation (`match_audio`, `match_partials`, `match_harmonics`), and multi-slot live A/B comparison. Rather than embedding WASM/WebView or copying external runtimes, Moan implements an original `#![no_std]` 32-register/DAG bytecode DSP VM (`VibeForgeVm`) with bounded forward-only control flow, per-frame fuel limits, SexOS SASOS PKU arena isolation, an 8-slot equal-power A/B `TestBin`, and `.moanforge` bundles.
 
-### 11. Eurorack, West Coast & Modular Synthesis (Published DSP Math & Open-Source Patterns)
+### 12. Eurorack, West Coast & Modular Synthesis (Published DSP Math & Open-Source Patterns)
 - **Publicly Studied References:** `DISTRHO/cardinal` (`GPL-3.0-or-later`), `vcvrack` (`GPL-3.0-or-later`), `the-seekers-project/vBuchla-700`, `s1thlord/7MU009-Idon`, `stevelittlefish/unracked-vst`, `saustin2010/mpc-vst-denis`, `newdigate/eurorack-awesome`, `psykon/awesome-synth`, `landscape82/awesome-eurorack-modular-resources`.
 - **Clean-Room Synthesis in `crates/moan-modular/` & `crates/moan-modular-bridge/`:** Standard `1V/oct` CV scaling, 16-channel polyphonic audio-rate patchbay (`BLOCK_FRAMES = 64`), off-thread graph compilation with atomic lock-free swaps, Thru-Zero linear FM, first-order antiderivative anti-aliased (`ADAA1`) multi-stage wavefolding with 2x adaptive oversampling, nonlinear optocoupler vactrol ODE lowpass gates, dual universal slope generators, fluctuating/quantized/stored uncertainty sources, zero-delay-feedback (ZDF) 4-pole ladder and Cytomic SVF filters, 64-mode sympathetic modal resonators, coupled bow/blow/strike physical waveguides, 32-grain stereo granular engines, and MIDI 1.0 / MPE / MIDI 2.0 UMP + UDP OSC 1.0/1.1 bridging. All modules and patches use original trademark-free Moan/EuropaRack names.
+
+### Cmajor Pro-54 (SYMP Poly-5 engine and factory bank)
+- **Source:** https://github.com/cmajor-lang/cmajor/tree/main/examples/patches/Pro54 (Pro-54, Cmajor's open-source port of the Pro-53 DSP and its factory program bank)
+- **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+- **Copyright:** (C) 2024 Cmajor Software Ltd
+- **Usage in SYMP:** Line-by-line Rust port of the Pro-54 engine as **SYMP Poly-5** (`crates/symp-dsp/src/poly5_pro.rs`) and its 512-program bank (`poly5_pro_presets.rs`, generated by `scripts/import_pro54_bank.py`; a few program names changed so no trademarks appear in the UI). Cmajor Software Ltd and the original authors do not endorse SYMP Poly-5. The `.syx` importer (`poly5_sysex.rs`) only reads files the user supplies; no third-party SysEx banks ship with SYMP.

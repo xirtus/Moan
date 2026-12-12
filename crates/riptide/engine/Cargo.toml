@@ -1,0 +1,25 @@
+[package]
+name = "symp-riptide"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP Riptide: native pure-Rust hybrid synthesizer for Moan (derived from Surge XT, GPL-3.0-or-later)"
+
+[features]
+default = ["std", "library"]
+# The full preset + wavetable library compiled in (about 56 MB).
+library = ["dep:symp-riptide-presets", "symp-riptide-presets/embedded"]
+std = ["symp-model/std", "symp-riptide-core/std", "symp-riptide-osc-a/std", "symp-riptide-osc-b/std", "symp-riptide-twist/std", "symp-riptide-filters/std", "symp-riptide-fx-surge/std", "symp-riptide-fx-chow/std", "symp-riptide-airwindows/std", "symp-riptide-fx-sst/std", "symp-riptide-presets?/std"]
+
+[dependencies]
+symp-model = { path = "../../symp-model", default-features = false }
+symp-riptide-core = { path = "../core", default-features = false }
+symp-riptide-osc-a = { path = "../osc-a", default-features = false }
+symp-riptide-osc-b = { path = "../osc-b", default-features = false }
+symp-riptide-twist = { path = "../twist", default-features = false }
+symp-riptide-filters = { path = "../filters", default-features = false }
+symp-riptide-fx-surge = { path = "../fx-surge", default-features = false }
+symp-riptide-fx-chow = { path = "../fx-chow", default-features = false }
+symp-riptide-fx-sst = { path = "../fx-sst", default-features = false }
+symp-riptide-airwindows = { path = "../airwindows", default-features = false }
+symp-riptide-presets = { path = "../presets", default-features = false, optional = true }

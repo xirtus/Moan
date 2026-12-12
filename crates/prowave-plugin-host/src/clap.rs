@@ -7,7 +7,8 @@
 //! threads or static data is where hosts crash.
 
 use crate::{
-    buffer_text, c_text, Backend, EditorParent, Error, Format, ParamInfo, PluginInfo, MAX_CHANGES,
+    buffer_text, c_text, Backend, EditorParent, Error, Format, MidiEvent, ParamInfo, PluginInfo,
+    MAX_CHANGES, MAX_MIDI_EVENTS,
 };
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -25,7 +26,14 @@ const MAX_CHANNELS: u32 = 64;
 const MAX_STATE: usize = 64 * 1024 * 1024;
 
 const CORE_EVENT_SPACE: u16 = 0;
+const EVENT_NOTE_ON: u16 = 0;
+const EVENT_NOTE_OFF: u16 = 1;
 const EVENT_PARAM_VALUE: u16 = 5;
+const EVENT_MIDI: u16 = 10;
+const NOTE_DIALECT_CLAP: u32 = 1 << 0;
+const NOTE_DIALECT_MIDI: u32 = 1 << 1;
+const MAX_CLAP_EVENTS: usize = MAX_CHANGES + MAX_MIDI_EVENTS;
+const FEEDBACK_QUEUE: usize = 256;
 const PARAM_IS_STEPPED: u32 = 1 << 0;
 const PARAM_IS_HIDDEN: u32 = 1 << 2;
 const PARAM_IS_READONLY: u32 = 1 << 3;
@@ -164,6 +172,56 @@ struct ParamValueEvent {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct NoteEvent {
+    header: EventHeader,
+    note_id: i32,
+    port_index: i16,
+    channel: i16,
+    key: i16,
+    velocity: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ClapMidiEvent {
+    header: EventHeader,
+    port_index: u16,
+    data: [u8; 3],
+}
+
+/// Heterogeneous CLAP input event stored inline without heap allocation.
+/// Every variant begins with `EventHeader` at offset 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union ClapEvent {
+    header: EventHeader,
+    param: ParamValueEvent,
+    note: NoteEvent,
+    midi: ClapMidiEvent,
+}
+
+impl ClapEvent {
+    const fn empty() -> Self {
+        Self {
+            header: EventHeader {
+                size: 0,
+                time: 0,
+                space: CORE_EVENT_SPACE,
+                kind: 0,
+                flags: 0,
+            },
+        }
+    }
+
+    #[inline]
+    fn time(&self) -> u32 {
+        // SAFETY: every variant of `ClapEvent` starts with `header: EventHeader`.
+        unsafe { self.header.time }
+    }
+}
+
+#[repr(C)]
 struct ParamsExt {
     count: Option<unsafe extern "C" fn(*const Plugin) -> u32>,
     get_info: Option<unsafe extern "C" fn(*const Plugin, u32, *mut RawParam) -> bool>,
@@ -223,6 +281,26 @@ struct RawPort {
     channel_count: u32,
     port_type: *const c_char,
     in_place_pair: u32,
+}
+
+#[repr(C)]
+struct NotePortsExt {
+    count: Option<unsafe extern "C" fn(*const Plugin, bool) -> u32>,
+    get: Option<unsafe extern "C" fn(*const Plugin, u32, bool, *mut RawNotePort) -> bool>,
+}
+
+#[repr(C)]
+struct RawNotePort {
+    id: u32,
+    supported_dialects: u32,
+    preferred_dialect: u32,
+    name: [u8; 256],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotePortInfo {
+    supported_dialects: u32,
+    preferred_dialect: u32,
 }
 
 /// A loaded CLAP library: its factory, valid for the rest of the program.
@@ -333,15 +411,16 @@ pub(crate) fn scan(path: &Path) -> Result<Vec<PluginInfo>, Error> {
             let desc = unsafe { &*desc };
             // SAFETY: descriptor strings are null or NUL-terminated; `features` is a
             // NULL-terminated list.
-            let (id, name, vendor, effect) = unsafe {
+            let (id, name, vendor, supported) = unsafe {
                 (
                     c_text(desc.id),
                     c_text(desc.name),
                     c_text(desc.vendor),
-                    has_feature(desc.features, c"audio-effect"),
+                    has_feature(desc.features, c"audio-effect")
+                        || has_feature(desc.features, c"instrument"),
                 )
             };
-            if effect && !id.is_empty() {
+            if supported && !id.is_empty() {
                 out.push(PluginInfo {
                     format: Format::Clap,
                     name: if name.is_empty() { id.clone() } else { name },
@@ -394,6 +473,7 @@ struct Audio {
     started: bool,
     failed: bool,
     block: usize,
+    use_clap_notes: bool,
     /// Input: the block's sound (the plug-in may not write here). Output: what it made.
     input: [Vec<f32>; 2],
     output: [Vec<f32>; 2],
@@ -404,8 +484,20 @@ struct Audio {
     out_ports: Vec<Port>,
     in_buffers: Vec<AudioBuffer>,
     out_buffers: Vec<AudioBuffer>,
-    events: [ParamValueEvent; MAX_CHANGES],
+    events: [ClapEvent; MAX_CLAP_EVENTS],
     event_count: u32,
+    /// Lock-free feedback queue for plugin-to-host parameter changes emitted in `out_events`.
+    feedback_tx: rtrb::Producer<(u32, f32)>,
+}
+
+/// Stack-scoped context passed as `OutputEvents::ctx` during a single `process` call.
+struct OutEventsCtx {
+    params: *const Param,
+    param_count: usize,
+    /// Sorted `(param_id, param_index)` pairs for O(log N) lookup without allocation.
+    id_map: *const (u32, u32),
+    id_map_len: usize,
+    feedback_tx: *mut rtrb::Producer<(u32, f32)>,
 }
 
 pub(crate) struct ClapBackend {
@@ -420,8 +512,12 @@ pub(crate) struct ClapBackend {
     params_ext: *const ParamsExt,
     latency_ext: *const LatencyExt,
     state_ext: *const StateExt,
+    is_instrument: bool,
     params: Vec<Param>,
+    /// Sorted `(param_id, param_index)` pairs for audio-thread `out_events` feedback lookup.
+    param_id_map: Vec<(u32, u32)>,
     names: Vec<ParamInfo>,
+    feedback_rx: Mutex<rtrb::Consumer<(u32, f32)>>,
     audio: UnsafeCell<Audio>,
 }
 
@@ -558,14 +654,46 @@ unsafe extern "C" fn events_get(list: *const InputEvents, index: u32) -> *const 
     // SAFETY: as in `events_size`.
     let audio = unsafe { &*(*list).ctx.cast::<Audio>() };
     if index < audio.event_count {
-        &audio.events[index as usize].header
+        // SAFETY: every variant of `ClapEvent` begins with `header: EventHeader`.
+        unsafe { std::ptr::from_ref(&audio.events[index as usize].header) }
     } else {
         std::ptr::null()
     }
 }
 
-unsafe extern "C" fn events_push(_: *const OutputEvents, _: *const EventHeader) -> bool {
-    // What the plug-in reports back (its own parameter moves) is not followed yet.
+unsafe extern "C" fn events_push(list: *const OutputEvents, header: *const EventHeader) -> bool {
+    if list.is_null() || header.is_null() {
+        return false;
+    }
+    // SAFETY: `list` is non-null; `ctx` is null or points to a live `OutEventsCtx`.
+    let ctx_ptr = unsafe { (*list).ctx.cast::<OutEventsCtx>() };
+    if ctx_ptr.is_null() {
+        return true;
+    }
+    // SAFETY: `header` is a valid `clap_event_header_t` provided by the plug-in.
+    let h = unsafe { &*header };
+    if h.space == CORE_EVENT_SPACE
+        && h.kind == EVENT_PARAM_VALUE
+        && (h.size as usize) >= std::mem::size_of::<ParamValueEvent>()
+    {
+        // SAFETY: header size and kind confirm this is a `ParamValueEvent`.
+        let ev = unsafe { &*header.cast::<ParamValueEvent>() };
+        // SAFETY: `ctx_ptr` points to the stack-local `OutEventsCtx` created for this `process` call.
+        let ctx = unsafe { &*ctx_ptr };
+        if !ctx.id_map.is_null() && !ctx.params.is_null() && !ctx.feedback_tx.is_null() {
+            // SAFETY: slices come from `ClapBackend::param_id_map` and `ClapBackend::params`.
+            let id_map = unsafe { std::slice::from_raw_parts(ctx.id_map, ctx.id_map_len) };
+            let params = unsafe { std::slice::from_raw_parts(ctx.params, ctx.param_count) };
+            if let Ok(pos) = id_map.binary_search_by_key(&ev.param_id, |&(id, _)| id) {
+                let idx = id_map[pos].1;
+                if let Some(param) = params.get(idx as usize) {
+                    let norm = param.norm(ev.value);
+                    // SAFETY: only the audio thread pushes to `feedback_tx` during `process`.
+                    let _ = unsafe { (*ctx.feedback_tx).push((idx, norm)) };
+                }
+            }
+        }
+    }
     true
 }
 
@@ -621,6 +749,220 @@ fn ports(plugin: *const Plugin, ext: *const AudioPortsExt, input: bool) -> Vec<u
         .collect()
 }
 
+/// The note ports of the plug-in in one direction (`clap.note-ports` extension).
+fn note_ports(plugin: *const Plugin, ext: *const NotePortsExt, input: bool) -> Vec<NotePortInfo> {
+    if ext.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: a non-null extension is static data of the plug-in.
+    let ext = unsafe { &*ext };
+    let (Some(count), Some(get)) = (ext.count, ext.get) else {
+        return Vec::new();
+    };
+    // SAFETY: the extension's functions, called with the plug-in on the main thread.
+    let n = unsafe { count(plugin, input) }.min(MAX_PORTS);
+    (0..n)
+        .filter_map(|i| {
+            // SAFETY: `RawNotePort` is plain data; all-zero is a valid value.
+            let mut raw: RawNotePort = unsafe { std::mem::zeroed() };
+            // SAFETY: `i` is below the count; `raw` is a writable `clap_note_port_info`.
+            unsafe { get(plugin, i, input, &mut raw) }.then_some(NotePortInfo {
+                supported_dialects: raw.supported_dialects,
+                preferred_dialect: raw.preferred_dialect,
+            })
+        })
+        .collect()
+}
+
+/// Validates audio and note port counts, returning `Ok(is_instrument)` if the plug-in can be
+/// hosted (either an audio effect with mono/stereo in+out, or an instrument with mono/stereo out
+/// and note input / instrument feature, including 0-audio-input / 2-audio-output instruments).
+fn validate_port_config(
+    audio_ins: &[u32],
+    audio_outs: &[u32],
+    note_ins: &[NotePortInfo],
+    has_instrument_feature: bool,
+) -> Result<bool, Error> {
+    let main = |list: &[u32]| list.first().is_some_and(|c| (1..=2).contains(c));
+    let has_audio_in = main(audio_ins);
+    let has_audio_out = main(audio_outs);
+    let is_instrument = !note_ins.is_empty() || has_instrument_feature;
+    if !has_audio_out || (!has_audio_in && !is_instrument) {
+        return Err(Error::NotAnEffect);
+    }
+    Ok(is_instrument)
+}
+
+/// Whether the plug-in's main note input port should receive native `CLAP_EVENT_NOTE_ON/OFF`
+/// events (`true`) or raw `CLAP_EVENT_MIDI` note messages (`false`).
+fn prefers_clap_note_dialect(note_ins: &[NotePortInfo]) -> bool {
+    match note_ins.first() {
+        Some(port) => {
+            if port.supported_dialects != 0 {
+                (port.supported_dialects & NOTE_DIALECT_CLAP) != 0
+            } else if port.preferred_dialect == NOTE_DIALECT_MIDI {
+                false
+            } else {
+                true
+            }
+        }
+        None => true,
+    }
+}
+
+/// Encodes a [`MidiEvent`] into a CLAP event (`NoteEvent` or `ClapMidiEvent`).
+fn encode_midi_event(ev: MidiEvent, frames: u32, use_clap_notes: bool) -> ClapEvent {
+    let clamp_time = |offset: u32| -> u32 {
+        if frames == 0 {
+            0
+        } else {
+            offset.min(frames - 1)
+        }
+    };
+    match ev {
+        MidiEvent::NoteOn {
+            sample_offset,
+            channel,
+            key,
+            velocity,
+        } => {
+            let time = clamp_time(sample_offset);
+            let ch = channel & 0x0F;
+            let k = key & 0x7F;
+            let vel = velocity & 0x7F;
+            if use_clap_notes {
+                ClapEvent {
+                    note: NoteEvent {
+                        header: EventHeader {
+                            size: std::mem::size_of::<NoteEvent>() as u32,
+                            time,
+                            space: CORE_EVENT_SPACE,
+                            kind: EVENT_NOTE_ON,
+                            flags: 0,
+                        },
+                        note_id: -1,
+                        port_index: 0,
+                        channel: i16::from(ch),
+                        key: i16::from(k),
+                        velocity: f64::from(vel) / 127.0,
+                    },
+                }
+            } else {
+                ClapEvent {
+                    midi: ClapMidiEvent {
+                        header: EventHeader {
+                            size: std::mem::size_of::<ClapMidiEvent>() as u32,
+                            time,
+                            space: CORE_EVENT_SPACE,
+                            kind: EVENT_MIDI,
+                            flags: 0,
+                        },
+                        port_index: 0,
+                        data: [0x90 | ch, k, vel],
+                    },
+                }
+            }
+        }
+        MidiEvent::NoteOff {
+            sample_offset,
+            channel,
+            key,
+            velocity,
+        } => {
+            let time = clamp_time(sample_offset);
+            let ch = channel & 0x0F;
+            let k = key & 0x7F;
+            let vel = velocity & 0x7F;
+            if use_clap_notes {
+                ClapEvent {
+                    note: NoteEvent {
+                        header: EventHeader {
+                            size: std::mem::size_of::<NoteEvent>() as u32,
+                            time,
+                            space: CORE_EVENT_SPACE,
+                            kind: EVENT_NOTE_OFF,
+                            flags: 0,
+                        },
+                        note_id: -1,
+                        port_index: 0,
+                        channel: i16::from(ch),
+                        key: i16::from(k),
+                        velocity: f64::from(vel) / 127.0,
+                    },
+                }
+            } else {
+                ClapEvent {
+                    midi: ClapMidiEvent {
+                        header: EventHeader {
+                            size: std::mem::size_of::<ClapMidiEvent>() as u32,
+                            time,
+                            space: CORE_EVENT_SPACE,
+                            kind: EVENT_MIDI,
+                            flags: 0,
+                        },
+                        port_index: 0,
+                        data: [0x80 | ch, k, vel],
+                    },
+                }
+            }
+        }
+        MidiEvent::ControlChange {
+            sample_offset,
+            channel,
+            controller,
+            value,
+        } => ClapEvent {
+            midi: ClapMidiEvent {
+                header: EventHeader {
+                    size: std::mem::size_of::<ClapMidiEvent>() as u32,
+                    time: clamp_time(sample_offset),
+                    space: CORE_EVENT_SPACE,
+                    kind: EVENT_MIDI,
+                    flags: 0,
+                },
+                port_index: 0,
+                data: [0xB0 | (channel & 0x0F), controller & 0x7F, value & 0x7F],
+            },
+        },
+        MidiEvent::PitchBend {
+            sample_offset,
+            channel,
+            value,
+        } => {
+            let v = value.min(16383);
+            let lsb = (v & 0x7F) as u8;
+            let msb = ((v >> 7) & 0x7F) as u8;
+            ClapEvent {
+                midi: ClapMidiEvent {
+                    header: EventHeader {
+                        size: std::mem::size_of::<ClapMidiEvent>() as u32,
+                        time: clamp_time(sample_offset),
+                        space: CORE_EVENT_SPACE,
+                        kind: EVENT_MIDI,
+                        flags: 0,
+                    },
+                    port_index: 0,
+                    data: [0xE0 | (channel & 0x0F), lsb, msb],
+                },
+            }
+        }
+    }
+}
+
+/// Stable, zero-allocation insertion sort of CLAP input events by `header.time`.
+fn sort_events_by_time(events: &mut [ClapEvent]) {
+    for i in 1..events.len() {
+        let key = events[i];
+        let key_time = key.time();
+        let mut j = i;
+        while j > 0 && events[j - 1].time() > key_time {
+            events[j] = events[j - 1];
+            j -= 1;
+        }
+        events[j] = key;
+    }
+}
+
 pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<ClapBackend, Error> {
     let c_id = CString::new(id).map_err(|_| Error::NotAPlugin("a bad plug-in id".into()))?;
     let state = Box::new(HostState {
@@ -671,14 +1013,25 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
     let state_ext = extension(c"clap.state").cast::<StateExt>();
     let gui_ext = extension(c"clap.gui").cast::<GuiExt>();
     let ports_ext = extension(c"clap.audio-ports").cast::<AudioPortsExt>();
+    let note_ports_ext = extension(c"clap.note-ports").cast::<NotePortsExt>();
 
     let ins = ports(plugin, ports_ext, true);
     let outs = ports(plugin, ports_ext, false);
-    let main = |list: &[u32]| list.first().is_some_and(|c| (1..=2).contains(c));
-    if !main(&ins) || !main(&outs) {
-        destroy("");
-        return Err(Error::NotAnEffect);
-    }
+    let note_ins = note_ports(plugin, note_ports_ext, true);
+    let has_instrument_feature = if p.desc.is_null() {
+        false
+    } else {
+        // SAFETY: `p.desc` is non-null static descriptor data; `features` is NULL-terminated.
+        unsafe { has_feature((*p.desc).features, c"instrument") }
+    };
+    let is_instrument = match validate_port_config(&ins, &outs, &note_ins, has_instrument_feature) {
+        Ok(inst) => inst,
+        Err(err) => {
+            destroy("");
+            return Err(err);
+        }
+    };
+    let use_clap_notes = prefers_clap_note_dialect(&note_ins);
 
     let mut params = Vec::new();
     let mut names = Vec::new();
@@ -723,10 +1076,19 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
         return Err(destroy("activate"));
     }
 
+    let (feedback_tx, feedback_rx) = rtrb::RingBuffer::new(FEEDBACK_QUEUE);
+    let mut param_id_map: Vec<(u32, u32)> = params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.id, idx as u32))
+        .collect();
+    param_id_map.sort_unstable_by_key(|&(id, _)| id);
+
     let mut audio = Audio {
         started: false,
         failed: false,
         block,
+        use_clap_notes,
         input: [vec![0.0; block], vec![0.0; block]],
         output: [vec![0.0; block], vec![0.0; block]],
         silence: vec![0.0; block],
@@ -735,23 +1097,9 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
         out_ports: Vec::new(),
         in_buffers: Vec::new(),
         out_buffers: Vec::new(),
-        events: [ParamValueEvent {
-            header: EventHeader {
-                size: std::mem::size_of::<ParamValueEvent>() as u32,
-                time: 0,
-                space: CORE_EVENT_SPACE,
-                kind: EVENT_PARAM_VALUE,
-                flags: 0,
-            },
-            param_id: 0,
-            cookie: std::ptr::null_mut(),
-            note_id: -1,
-            port: -1,
-            channel: -1,
-            key: -1,
-            value: 0.0,
-        }; MAX_CHANGES],
+        events: [ClapEvent::empty(); MAX_CLAP_EVENTS],
         event_count: 0,
+        feedback_tx,
     };
     // The first port of each direction carries the strip's sound; a mono port gets the left
     // channel. Every other channel is fed silence or written to the spare buffer.
@@ -794,8 +1142,11 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
         params_ext,
         latency_ext,
         state_ext,
+        is_instrument,
         params,
+        param_id_map,
         names,
+        feedback_rx: Mutex::new(feedback_rx),
         audio: UnsafeCell::new(audio),
     })
 }
@@ -899,6 +1250,18 @@ impl Backend for ClapBackend {
         }
     }
 
+    fn main_drain_param_feedback(&self, out: &mut Vec<(usize, f32)>) {
+        if let Ok(mut rx) = self.feedback_rx.lock() {
+            while let Ok((index, norm)) = rx.pop() {
+                out.push((index as usize, norm));
+            }
+        }
+    }
+
+    fn is_instrument(&self) -> bool {
+        self.is_instrument
+    }
+
     fn main_has_editor(&self) -> bool {
         // SAFETY: a non-null extension is static data of the plug-in.
         let supported = unsafe { self.gui_ext.as_ref() }.and_then(|e| e.is_api_supported);
@@ -982,6 +1345,16 @@ impl Backend for ClapBackend {
     }
 
     fn process(&self, left: &mut [f32], right: &mut [f32], changes: &[(u32, f32)]) {
+        self.process_with_midi(left, right, changes, &[]);
+    }
+
+    fn process_with_midi(
+        &self,
+        left: &mut [f32],
+        right: &mut [f32],
+        changes: &[(u32, f32)],
+        midi: &[MidiEvent],
+    ) {
         // SAFETY: only the audio thread calls `process`, one call at a time (see `Shared`).
         let audio = unsafe { &mut *self.audio.get() };
         let frames = left.len().min(right.len()).min(audio.block);
@@ -1000,32 +1373,78 @@ impl Backend for ClapBackend {
             }
             audio.started = true;
         }
-        audio.event_count = 0;
+        let mut count = 0usize;
         for (index, norm) in changes {
+            if count >= MAX_CLAP_EVENTS {
+                break;
+            }
             if let Some(param) = self.params.get(*index as usize) {
-                let event = &mut audio.events[audio.event_count as usize];
-                event.param_id = param.id;
-                event.cookie = param.cookie;
-                event.value = param.plain(*norm);
-                audio.event_count += 1;
+                audio.events[count] = ClapEvent {
+                    param: ParamValueEvent {
+                        header: EventHeader {
+                            size: std::mem::size_of::<ParamValueEvent>() as u32,
+                            time: 0,
+                            space: CORE_EVENT_SPACE,
+                            kind: EVENT_PARAM_VALUE,
+                            flags: 0,
+                        },
+                        param_id: param.id,
+                        cookie: param.cookie,
+                        note_id: -1,
+                        port: -1,
+                        channel: -1,
+                        key: -1,
+                        value: param.plain(*norm),
+                    },
+                };
+                count += 1;
             }
         }
-        audio.input[0][..frames].copy_from_slice(&left[..frames]);
-        audio.input[1][..frames].copy_from_slice(&right[..frames]);
+        let use_clap_notes = audio.use_clap_notes;
+        for &ev in midi {
+            if count >= MAX_CLAP_EVENTS {
+                break;
+            }
+            audio.events[count] = encode_midi_event(ev, frames as u32, use_clap_notes);
+            count += 1;
+        }
+        if count > 1 && !midi.is_empty() {
+            sort_events_by_time(&mut audio.events[..count]);
+        }
+        audio.event_count = count as u32;
+
+        if !audio.in_buffers.is_empty() {
+            audio.input[0][..frames].copy_from_slice(&left[..frames]);
+            audio.input[1][..frames].copy_from_slice(&right[..frames]);
+        }
+        audio.output[0][..frames].fill(0.0);
+        audio.output[1][..frames].fill(0.0);
+
+        let mut out_ctx = OutEventsCtx {
+            params: self.params.as_ptr(),
+            param_count: self.params.len(),
+            id_map: self.param_id_map.as_ptr(),
+            id_map_len: self.param_id_map.len(),
+            feedback_tx: std::ptr::from_mut(&mut audio.feedback_tx),
+        };
         let in_events = InputEvents {
             ctx: std::ptr::from_mut(audio).cast(),
             size: events_size,
             get: events_get,
         };
         let out_events = OutputEvents {
-            ctx: std::ptr::null_mut(),
+            ctx: std::ptr::from_mut(&mut out_ctx).cast(),
             try_push: events_push,
         };
         let process = Process {
             steady_time: -1,
             frames: frames as u32,
             transport: std::ptr::null(),
-            inputs: audio.in_buffers.as_ptr(),
+            inputs: if audio.in_buffers.is_empty() {
+                std::ptr::null()
+            } else {
+                audio.in_buffers.as_ptr()
+            },
             outputs: audio.out_buffers.as_mut_ptr(),
             input_count: audio.in_buffers.len() as u32,
             output_count: audio.out_buffers.len() as u32,
@@ -1082,23 +1501,221 @@ impl Drop for ClapBackend {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
-    use super::{ClapX11Window, CLAP_X11_API};
-    use std::os::raw::c_ulong;
+    use super::{
+        encode_midi_event, events_push, prefers_clap_note_dialect, sort_events_by_time,
+        validate_port_config, ClapEvent, ClapMidiEvent, EventHeader, NoteEvent, NotePortInfo,
+        OutEventsCtx, OutputEvents, Param, ParamValueEvent, CORE_EVENT_SPACE, EVENT_MIDI,
+        EVENT_NOTE_OFF, EVENT_NOTE_ON, EVENT_PARAM_VALUE, NOTE_DIALECT_CLAP, NOTE_DIALECT_MIDI,
+    };
+    use crate::MidiEvent;
 
     #[test]
-    fn clap_uses_the_x11_window_api() {
-        assert_eq!(CLAP_X11_API.to_bytes(), b"x11");
+    fn clap_note_event_encoding_native_and_midi_dialects() {
+        // Native CLAP dialect for NoteOn / NoteOff
+        let on = encode_midi_event(
+            MidiEvent::NoteOn {
+                sample_offset: 12,
+                channel: 2,
+                key: 60,
+                velocity: 127,
+            },
+            64,
+            true,
+        );
+        // SAFETY: `on` was constructed as `ClapEvent::note`.
+        let on_note = unsafe { on.note };
+        assert_eq!(on_note.header.size as usize, std::mem::size_of::<NoteEvent>());
+        assert_eq!(on_note.header.time, 12);
+        assert_eq!(on_note.header.space, CORE_EVENT_SPACE);
+        assert_eq!(on_note.header.kind, EVENT_NOTE_ON);
+        assert_eq!(on_note.note_id, -1);
+        assert_eq!(on_note.port_index, 0);
+        assert_eq!(on_note.channel, 2);
+        assert_eq!(on_note.key, 60);
+        assert!((on_note.velocity - 1.0).abs() < 1e-9);
+
+        let off = encode_midi_event(
+            MidiEvent::NoteOff {
+                sample_offset: 999, // clamped to frames - 1 = 63
+                channel: 0,
+                key: 60,
+                velocity: 64,
+            },
+            64,
+            true,
+        );
+        // SAFETY: `off` was constructed as `ClapEvent::note`.
+        let off_note = unsafe { off.note };
+        assert_eq!(off_note.header.kind, EVENT_NOTE_OFF);
+        assert_eq!(off_note.header.time, 63);
+        assert!((off_note.velocity - (64.0 / 127.0)).abs() < 1e-9);
+
+        // MIDI dialect fallback for NoteOn / NoteOff
+        let midi_on = encode_midi_event(
+            MidiEvent::NoteOn {
+                sample_offset: 5,
+                channel: 3,
+                key: 64,
+                velocity: 100,
+            },
+            64,
+            false,
+        );
+        // SAFETY: `midi_on` was constructed as `ClapEvent::midi`.
+        let m = unsafe { midi_on.midi };
+        assert_eq!(m.header.size as usize, std::mem::size_of::<ClapMidiEvent>());
+        assert_eq!(m.header.kind, EVENT_MIDI);
+        assert_eq!(m.header.time, 5);
+        assert_eq!(m.data, [0x93, 64, 100]);
+
+        // CC and PitchBend always encode as CLAP_EVENT_MIDI
+        let cc = encode_midi_event(
+            MidiEvent::ControlChange {
+                sample_offset: 8,
+                channel: 1,
+                controller: 74,
+                value: 110,
+            },
+            64,
+            true,
+        );
+        // SAFETY: `cc` was constructed as `ClapEvent::midi`.
+        let cc_ev = unsafe { cc.midi };
+        assert_eq!(cc_ev.header.kind, EVENT_MIDI);
+        assert_eq!(cc_ev.data, [0xB1, 74, 110]);
+
+        let pb = encode_midi_event(
+            MidiEvent::PitchBend {
+                sample_offset: 16,
+                channel: 4,
+                value: 8192,
+            },
+            64,
+            true,
+        );
+        // SAFETY: `pb` was constructed as `ClapEvent::midi`.
+        let pb_ev = unsafe { pb.midi };
+        assert_eq!(pb_ev.header.kind, EVENT_MIDI);
+        assert_eq!(pb_ev.data, [0xE4, 0x00, 0x40]);
+
+        // Event time sorting preserves order by sample offset
+        let mut queue: [ClapEvent; 3] = [pb, on, cc];
+        sort_events_by_time(&mut queue);
+        assert_eq!(queue[0].time(), 8);
+        assert_eq!(queue[1].time(), 12);
+        assert_eq!(queue[2].time(), 16);
     }
 
     #[test]
+    fn clap_instrument_port_configuration() {
+        let clap_note_port = [NotePortInfo {
+            supported_dialects: NOTE_DIALECT_CLAP | NOTE_DIALECT_MIDI,
+            preferred_dialect: NOTE_DIALECT_CLAP,
+        }];
+        let midi_only_port = [NotePortInfo {
+            supported_dialects: NOTE_DIALECT_MIDI,
+            preferred_dialect: NOTE_DIALECT_MIDI,
+        }];
+
+        // 0-in / 2-out instrument (e.g. PMS.clap) with clap.note-ports -> accepted as instrument
+        let res = validate_port_config(&[], &[2], &clap_note_port, true);
+        assert!(matches!(res, Ok(true)));
+        assert!(prefers_clap_note_dialect(&clap_note_port));
+        assert!(!prefers_clap_note_dialect(&midi_only_port));
+
+        // 0-in / 2-out instrument with note-ports even without "instrument" feature -> accepted
+        let res = validate_port_config(&[], &[2], &midi_only_port, false);
+        assert!(matches!(res, Ok(true)));
+
+        // 2-in / 2-out audio effect -> accepted, not instrument
+        let res = validate_port_config(&[2], &[2], &[], false);
+        assert!(matches!(res, Ok(false)));
+
+        // 0-in / 0-out MIDI-only effect -> rejected (no audio output)
+        let res = validate_port_config(&[], &[], &clap_note_port, true);
+        assert!(res.is_err());
+
+        // 0-in / 2-out with no note ports and no instrument feature -> rejected
+        let res = validate_port_config(&[], &[2], &[], false);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn clap_out_events_param_feedback_roundtrip() {
+        let params = [
+            Param {
+                id: 100,
+                cookie: std::ptr::null_mut(),
+                min: 20.0,
+                max: 20_000.0,
+                stepped: false,
+            },
+            Param {
+                id: 42,
+                cookie: std::ptr::null_mut(),
+                min: -12.0,
+                max: 12.0,
+                stepped: false,
+            },
+        ];
+        let mut id_map = vec![(100u32, 0u32), (42u32, 1u32)];
+        id_map.sort_unstable_by_key(|&(id, _)| id);
+
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(16);
+        let mut ctx = OutEventsCtx {
+            params: params.as_ptr(),
+            param_count: params.len(),
+            id_map: id_map.as_ptr(),
+            id_map_len: id_map.len(),
+            feedback_tx: std::ptr::from_mut(&mut tx),
+        };
+        let out_events = OutputEvents {
+            ctx: std::ptr::from_mut(&mut ctx).cast(),
+            try_push: events_push,
+        };
+
+        let ev = ParamValueEvent {
+            header: EventHeader {
+                size: std::mem::size_of::<ParamValueEvent>() as u32,
+                time: 0,
+                space: CORE_EVENT_SPACE,
+                kind: EVENT_PARAM_VALUE,
+                flags: 0,
+            },
+            param_id: 42,
+            cookie: std::ptr::null_mut(),
+            note_id: -1,
+            port: -1,
+            channel: -1,
+            key: -1,
+            value: 6.0, // (-12..=12) => norm 0.75
+        };
+        // SAFETY: `out_events` and `ev` are valid stack structs for this call.
+        assert!(unsafe { (out_events.try_push)(&out_events, &ev.header) });
+
+        let Ok((idx, norm)) = rx.pop() else {
+            panic!("expected parameter feedback event in ring buffer");
+        };
+        assert_eq!(idx, 1);
+        assert!((norm - 0.75).abs() < 1e-6);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clap_uses_the_x11_window_api() {
+        assert_eq!(super::CLAP_X11_API.to_bytes(), b"x11");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn clap_x11_window_handle_has_the_abi_layout() {
         assert_eq!(
-            std::mem::size_of::<ClapX11Window>(),
-            std::mem::size_of::<c_ulong>()
+            std::mem::size_of::<super::ClapX11Window>(),
+            std::mem::size_of::<std::os::raw::c_ulong>()
         );
-        let window = ClapX11Window(42);
+        let window = super::ClapX11Window(42);
         assert_eq!(window.handle() as usize, 42);
     }
 }

@@ -67,6 +67,8 @@ pub struct EngineSync {
     symps: Vec<Option<crate::model::SympTrackUse>>,
     /// The Vibe Forge 64-param instrument each track was last given (`None`: none), by track.
     vibe_forges: Vec<Option<crate::model::VibeForgeTrackUse>>,
+    /// The EuropaRack modular patch each track was last given (`None`: none), by track.
+    modulars: Vec<Option<crate::model::EuropaRackTrackUse>>,
     /// Which tracks the engine was told are external, by track.
     externals: Vec<bool>,
     /// The controller changes the engine has.
@@ -91,6 +93,142 @@ pub struct EngineSync {
     /// The plug-in revision the chains were last built for (see `plugins::revision`): when a
     /// missing plug-in is installed again, the strips that use hosted plug-ins are rebuilt.
     plugin_rev: u64,
+}
+
+/// Real-time `BlockInstrument` adapter wrapping a pre-compiled EuropaRack (`moan-modular`)
+/// [`moan_modular::PatchGraph`]. Constructed and compiled off the audio thread; every
+/// [`prowave_engine::BlockInstrument`] method runs with zero heap allocations.
+pub struct EuropaRackInstrument {
+    graph: moan_modular::PatchGraph,
+    master_idx: Option<usize>,
+    preset: usize,
+    held_notes: [bool; 128],
+}
+
+impl EuropaRackInstrument {
+    pub fn from_graph(
+        mut graph: moan_modular::PatchGraph,
+        preset: usize,
+    ) -> Result<Self, moan_modular::Error> {
+        graph.compile()?;
+        let master_idx = graph
+            .nodes
+            .iter()
+            .position(|n| n.kind == moan_modular::ModuleKind::MasterOut);
+        Ok(Self {
+            graph,
+            master_idx,
+            preset,
+            held_notes: [false; 128],
+        })
+    }
+
+    pub fn from_factory_preset(preset: usize) -> Result<Self, moan_modular::Error> {
+        let all = moan_modular::FactoryPatch::ALL;
+        let idx = preset.min(all.len().saturating_sub(1));
+        let graph = all[idx].build()?;
+        Self::from_graph(graph, idx)
+    }
+
+    pub fn from_patch_bytes(bytes: &[u8]) -> Result<Self, moan_modular::Error> {
+        let graph = moan_modular::PatchGraph::decode_patch(bytes)?;
+        Self::from_graph(graph, 0)
+    }
+}
+
+impl prowave_engine::BlockInstrument for EuropaRackInstrument {
+    fn note_on(&mut self, pitch: u8, vel: u8) {
+        let key = pitch.min(127);
+        self.held_notes[key as usize] = true;
+        self.graph.push_midi_event(
+            moan_modular::ModularMidiEvent::note_on(0, 0, key, vel.max(1)),
+        );
+    }
+
+    fn note_off(&mut self, pitch: u8) {
+        let key = pitch.min(127);
+        self.held_notes[key as usize] = false;
+        self.graph
+            .push_midi_event(moan_modular::ModularMidiEvent::note_off(0, 0, key));
+    }
+
+    fn control(&mut self, number: u8, value: u16) {
+        match number {
+            120 | 123 => self.all_notes_off(),
+            7 => {
+                if let Some(m_idx) = self.master_idx {
+                    if let Some(node) = self.graph.nodes.get_mut(m_idx) {
+                        let norm = (value.min(127) as f32) / 127.0;
+                        node.module.set_param(0, norm * 2.0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let mut rem = index;
+        for node in &mut self.graph.nodes {
+            let count = node.module.param_count();
+            if rem < count {
+                node.module.set_param(rem, value);
+                return;
+            }
+            rem -= count;
+        }
+    }
+
+    fn load_preset(&mut self, preset: usize) {
+        // Preset graph construction happens off the audio thread via `EngineSync`;
+        // on the audio thread we stay strictly zero-allocation.
+        self.preset = preset.min(moan_modular::FactoryPatch::ALL.len().saturating_sub(1));
+        self.reset();
+    }
+
+    fn all_notes_off(&mut self) {
+        for key in 0u8..128 {
+            if self.held_notes[key as usize] {
+                self.held_notes[key as usize] = false;
+                self.graph
+                    .push_midi_event(moan_modular::ModularMidiEvent::note_off(0, 0, key));
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.held_notes = [false; 128];
+        self.graph.external_midi.clear();
+        self.graph.reset();
+    }
+
+    fn render_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let total = left.len().min(right.len());
+        let mut offset = 0usize;
+        while offset < total {
+            let n = (total - offset).min(moan_modular::BLOCK_FRAMES);
+            self.graph.process_quantum(n);
+            if let Some(m_idx) = self.master_idx {
+                if let Some(node) = self.graph.nodes.get(m_idx) {
+                    for f in 0..n {
+                        let s = node.module.master_frame(f).unwrap_or([0.0, 0.0]);
+                        left[offset + f] = if s[0].is_finite() { s[0] } else { 0.0 };
+                        right[offset + f] = if s[1].is_finite() { s[1] } else { 0.0 };
+                    }
+                } else {
+                    left[offset..offset + n].fill(0.0);
+                    right[offset..offset + n].fill(0.0);
+                }
+            } else {
+                left[offset..offset + n].fill(0.0);
+                right[offset..offset + n].fill(0.0);
+            }
+            offset += n;
+        }
+    }
 }
 
 /// The settings that change the impulse response of a Space Designer (not Predelay, Dry, Wet,
@@ -667,6 +805,7 @@ impl EngineSync {
             pianos: Vec::new(),
             symps: Vec::new(),
             vibe_forges: Vec::new(),
+            modulars: Vec::new(),
             externals: Vec::new(),
             controls: Vec::new(),
             mtc: None,
@@ -878,9 +1017,11 @@ impl EngineSync {
             };
             let want_symp = if external { None } else { t.symp.as_ref() };
             let want_vf = if external { None } else { t.vibe_forge.as_ref() };
+            let want_modular = if external { None } else { t.modular.as_ref() };
             let sent_piano = self.pianos.get(i).copied().flatten();
             let sent_symp = self.symps.get(i).and_then(|s| s.as_ref());
             let sent_vf = self.vibe_forges.get(i).and_then(|v| v.as_ref());
+            let sent_modular = self.modulars.get(i).and_then(|m| m.as_ref());
             let same_symp_id = match (sent_symp, want_symp) {
                 (Some(a), Some(b)) => a.id == b.id,
                 (None, None) => true,
@@ -891,12 +1032,14 @@ impl EngineSync {
                 (None, None) => true,
                 _ => false,
             };
+            let same_modular = sent_modular == want_modular;
             let same_sound = match self.soundfonts.get(i) {
                 Some(sent) => sent.as_ref() == want,
                 None => want.is_none(),
             } && sent_piano.is_some() == want_piano.is_some()
                 && same_symp_id
-                && same_vf_bundle;
+                && same_vf_bundle
+                && same_modular;
             if same_sound && !force {
                 // Live 64-parameter Vibe Forge updates without re-instantiating.
                 if let (Some(prev), Some(next)) = (sent_vf.cloned(), want_vf) {
@@ -975,7 +1118,7 @@ impl EngineSync {
                 }
                 continue;
             }
-            // Vibe Forge wins over Project SYMP, which wins over Electric Piano, then SoundFont.
+            // Vibe Forge wins over EuropaRack, which wins over Project SYMP, Electric Piano, then SoundFont.
             let player = if let Some(vf) = want_vf {
                 moan_vibe_forge::MoanForgeBundle::from_json_bytes(vf.bundle_json.as_bytes())
                     .ok()
@@ -993,6 +1136,18 @@ impl EngineSync {
                         }
                         Some(Box::new(SfPlayer::instrument(Box::new(inst), sample_rate)))
                     })
+            } else if let Some(modular) = want_modular {
+                let res = match modular.patch_bytes.as_deref() {
+                    Some(bytes) => EuropaRackInstrument::from_patch_bytes(bytes),
+                    None => EuropaRackInstrument::from_factory_preset(modular.preset),
+                };
+                match res {
+                    Ok(inst) => Some(Box::new(SfPlayer::instrument(Box::new(inst), sample_rate))),
+                    Err(e) => {
+                        tracing::warn!("EuropaRack patch of track {}: {e:?}", t.name);
+                        None
+                    }
+                }
             } else if let Some(symp) = want_symp {
                 moan_symp::instantiate_block_instrument(
                     &symp.id,
@@ -1037,6 +1192,10 @@ impl EngineSync {
                 self.vibe_forges.resize(i + 1, None);
             }
             self.vibe_forges[i] = want_vf.cloned();
+            if self.modulars.len() <= i {
+                self.modulars.resize(i + 1, None);
+            }
+            self.modulars[i] = want_modular.cloned();
         }
         // External MIDI tracks: their notes go out as MIDI instead of sounding here.
         for (i, t) in p.tracks.iter().enumerate().take(MAX_TRACKS) {
@@ -1654,8 +1813,12 @@ mod tests {
             epiano: None,
             symp: None,
             vibe_forge: None,
+            modular: None,
             drums: None,
             summing_stack: false,
+            freeze_mode: crate::model::FreezeMode::PreFader,
+            frozen: false,
+            freeze_cache: None,
             midi_channel: 1,
             midi_program: None,
             midi_bank: None,
@@ -2186,5 +2349,85 @@ mod tests {
         }
         assert_eq!(sync.vibe_forges[0].as_ref().unwrap().params[63], 0.12);
         assert_eq!(sync.fx[0][0].vibe_forge.unwrap().params[63], 0.21);
+    }
+
+    #[test]
+    fn europarack_block_instrument_renders_finite_non_silent_stereo_on_note_on() {
+        use prowave_engine::BlockInstrument as _;
+
+        let mut inst = EuropaRackInstrument::from_factory_preset(0)
+            .expect("Classic Subtractive Lead factory patch compiles");
+        let mut left = [0.0f32; 128];
+        let mut right = [0.0f32; 128];
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
+
+        assert_no_alloc::assert_no_alloc(|| {
+            inst.note_on(60, 110);
+            for _ in 0..16 {
+                inst.render_block(&mut left, &mut right);
+                for (&l, &r) in left.iter().zip(right.iter()) {
+                    assert!(l.is_finite() && r.is_finite());
+                    peak_l = peak_l.max(l.abs());
+                    peak_r = peak_r.max(r.abs());
+                }
+            }
+            inst.note_off(60);
+            inst.all_notes_off();
+            inst.reset();
+        });
+
+        assert!(
+            peak_l > 0.01 && peak_r > 0.01,
+            "EuropaRack BlockInstrument must render audible stereo audio (peak_l={peak_l}, peak_r={peak_r})"
+        );
+    }
+
+    #[test]
+    fn europarack_track_use_syncs_and_renders_audio_in_offline_engine() {
+        let mut p = Project::empty();
+        p.tracks[0].modular = Some(crate::model::EuropaRackTrackUse::factory(0));
+        p.tracks[0].regions.push(Region {
+            name: "Modular Lead".into(),
+            start_bar: 1.0,
+            len_bars: 2.0,
+            notes: vec![Note {
+                start: 0.0,
+                len: 2.0,
+                pitch: 64,
+                vel: 112,
+            }],
+            controls: Vec::new(),
+            folder: None,
+            generated: None,
+            audio: None,
+            params: RegionParams::default(),
+        });
+        p.playing = true;
+        p.position_beats = 0.0;
+
+        let engine = Engine::offline(48_000).unwrap();
+        let mut sync = EngineSync::new(engine, &p);
+        let mut buf = [0.0f32; 512];
+        while !sync.settle(&mut p) {
+            let _ = sync.engine.render_offline(&mut buf);
+        }
+        assert_eq!(
+            sync.modulars[0],
+            Some(crate::model::EuropaRackTrackUse::factory(0))
+        );
+
+        let mut peak = 0.0f32;
+        for _ in 0..24 {
+            sync.engine.render_offline(&mut buf).unwrap();
+            for &s in &buf {
+                assert!(s.is_finite());
+                peak = peak.max(s.abs());
+            }
+        }
+        assert!(
+            peak > 0.01,
+            "EuropaRack track should render finite non-silent audio through EngineSync (peak={peak})"
+        );
     }
 }

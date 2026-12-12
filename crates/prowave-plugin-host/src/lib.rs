@@ -57,10 +57,44 @@ pub(crate) mod x11;
 
 /// The most parameter moves handed to a plug-in in one block; later ones wait for the next.
 const MAX_CHANGES: usize = 128;
+/// The most MIDI / note events handed to an instrument plug-in in one block.
+pub const MAX_MIDI_EVENTS: usize = 256;
 /// The parameter moves that can wait between the main thread and the audio thread.
 const QUEUE: usize = 1024;
 /// The most parameters read from one plug-in.
 pub const MAX_PARAMS: usize = 4096;
+
+/// A MIDI / note event delivered to a hosted instrument plug-in on the audio thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiEvent {
+    /// MIDI Note On (`channel` 0..=15, `key` 0..=127, `velocity` 0..=127).
+    NoteOn {
+        sample_offset: u32,
+        channel: u8,
+        key: u8,
+        velocity: u8,
+    },
+    /// MIDI Note Off (`channel` 0..=15, `key` 0..=127, `velocity` 0..=127).
+    NoteOff {
+        sample_offset: u32,
+        channel: u8,
+        key: u8,
+        velocity: u8,
+    },
+    /// MIDI Control Change (`channel` 0..=15, `controller` 0..=127, `value` 0..=127).
+    ControlChange {
+        sample_offset: u32,
+        channel: u8,
+        controller: u8,
+        value: u8,
+    },
+    /// MIDI Pitch Bend (`channel` 0..=15, 14-bit unsigned `value` 0..=16383, center = 8192).
+    PitchBend {
+        sample_offset: u32,
+        channel: u8,
+        value: u16,
+    },
+}
 
 /// A plug-in format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -156,8 +190,24 @@ pub(crate) trait Backend {
     fn main_load(&self, state: &[u8]) -> bool;
     /// Work the plug-in asked to do on the main thread.
     fn main_idle(&self) {}
+    /// Drains any plugin-to-host parameter feedback queued on the audio thread as `(index, norm)`.
+    fn main_drain_param_feedback(&self, _out: &mut Vec<(usize, f32)>) {}
+    /// Whether this plug-in accepts note/MIDI input (instrument).
+    fn is_instrument(&self) -> bool {
+        false
+    }
     /// One block in place, after applying `changes` (parameter index, position).
     fn process(&self, left: &mut [f32], right: &mut [f32], changes: &[(u32, f32)]);
+    /// One block in place with both parameter `changes` and `midi` note/CC/pitch-bend events.
+    fn process_with_midi(
+        &self,
+        left: &mut [f32],
+        right: &mut [f32],
+        changes: &[(u32, f32)],
+        _midi: &[MidiEvent],
+    ) {
+        self.process(left, right, changes);
+    }
     fn reset(&self);
     /// Whether the plug-in has a window of its own.
     fn main_has_editor(&self) -> bool {
@@ -181,6 +231,9 @@ struct AudioSide {
     changes: [(u32, f32); MAX_CHANGES],
     /// Moves made on the audio thread itself (automation), waiting for the next block.
     pending: usize,
+    /// MIDI events queued on the audio thread for the next block.
+    midi_events: [MidiEvent; MAX_MIDI_EVENTS],
+    pending_midi: usize,
 }
 
 struct Shared {
@@ -226,6 +279,13 @@ impl LocalInstance {
                 moves: rx,
                 changes: [(0, 0.0); MAX_CHANGES],
                 pending: 0,
+                midi_events: [MidiEvent::NoteOff {
+                    sample_offset: 0,
+                    channel: 0,
+                    key: 0,
+                    velocity: 0,
+                }; MAX_MIDI_EVENTS],
+                pending_midi: 0,
             }),
             latency: AtomicUsize::new(latency),
         }))
@@ -302,9 +362,25 @@ impl LocalInstance {
     /// Call often on the main thread (once a frame): the plug-in's main-thread work.
     pub fn idle(&self) {
         self.0.backend.main_idle();
+        let mut feedback = Vec::new();
+        self.0.backend.main_drain_param_feedback(&mut feedback);
+        if !feedback.is_empty() {
+            if let Ok(mut values) = self.0.values.lock() {
+                for (index, norm) in feedback {
+                    if let Some(slot) = values.get_mut(index) {
+                        *slot = norm.clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
         self.0
             .latency
             .store(self.0.backend.main_latency(), Ordering::Relaxed);
+    }
+
+    /// Whether this loaded plug-in is an instrument (accepts note/MIDI events).
+    pub fn is_instrument(&self) -> bool {
+        self.0.backend.is_instrument()
     }
 
     /// The parameters whose position is not what the main thread last knew (the plug-in's own
@@ -349,6 +425,17 @@ impl LocalProcessor {
     /// One block in place. `left` and `right` must have the same length, at most the block
     /// size given to [`load`]. No allocation, no lock.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_with_midi(left, right, &[]);
+    }
+
+    /// One block in place with MIDI / note events. Any events previously queued via
+    /// [`LocalProcessor::queue_midi`] are delivered first, followed by `midi`. No allocation, no lock.
+    pub fn process_with_midi(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        midi: &[MidiEvent],
+    ) {
         let shared = Arc::as_ptr(&self.0);
         let audio = self.audio();
         let mut n = audio.pending;
@@ -362,14 +449,48 @@ impl LocalProcessor {
             }
         }
         audio.pending = 0;
+
+        let mut m = audio.pending_midi;
+        for &ev in midi {
+            if m >= MAX_MIDI_EVENTS {
+                break;
+            }
+            audio.midi_events[m] = ev;
+            m += 1;
+        }
+        audio.pending_midi = 0;
+
         let frames = left.len().min(right.len());
         // SAFETY: `shared` points into the `Arc` this handle holds.
         let backend = unsafe { &(*shared).backend };
-        backend.process(
-            &mut left[..frames],
-            &mut right[..frames],
-            &audio.changes[..n],
-        );
+        if m > 0 {
+            backend.process_with_midi(
+                &mut left[..frames],
+                &mut right[..frames],
+                &audio.changes[..n],
+                &audio.midi_events[..m],
+            );
+        } else {
+            backend.process(
+                &mut left[..frames],
+                &mut right[..frames],
+                &audio.changes[..n],
+            );
+        }
+    }
+
+    /// Queues a MIDI / note event on the audio thread for delivery in the next block.
+    pub fn queue_midi(&mut self, event: MidiEvent) {
+        let audio = self.audio();
+        if audio.pending_midi < MAX_MIDI_EVENTS {
+            audio.midi_events[audio.pending_midi] = event;
+            audio.pending_midi += 1;
+        }
+    }
+
+    /// Whether this processor is an instrument (accepts note/MIDI events).
+    pub fn is_instrument(&self) -> bool {
+        self.0.backend.is_instrument()
     }
 
     /// Automation, on the audio thread: parameter `index` goes to position `norm` at the next
@@ -491,6 +612,15 @@ impl Instance {
         each!(self, x => x.idle())
     }
 
+    /// Whether this loaded plug-in is an instrument (accepts note/MIDI events).
+    pub fn is_instrument(&self) -> bool {
+        match &self.0 {
+            Kind::Local(x) => x.is_instrument(),
+            #[cfg(unix)]
+            Kind::Remote(_) => false,
+        }
+    }
+
     /// The handle the audio thread plays.
     pub fn processor(&self) -> Processor {
         Processor(match &self.0 {
@@ -568,6 +698,41 @@ impl Processor {
             ProcessorKind::Local(p) => p.process(left, right),
             #[cfg(unix)]
             ProcessorKind::Remote(p) => p.process(left, right),
+        }
+    }
+
+    /// One block in place with MIDI / note events. No allocation, no lock.
+    pub fn process_with_midi(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        midi: &[MidiEvent],
+    ) {
+        match &mut self.0 {
+            ProcessorKind::Local(p) => p.process_with_midi(left, right, midi),
+            #[cfg(unix)]
+            ProcessorKind::Remote(p) => {
+                let _ = midi;
+                p.process(left, right);
+            }
+        }
+    }
+
+    /// Queues a MIDI / note event on the audio thread for delivery in the next block.
+    pub fn queue_midi(&mut self, event: MidiEvent) {
+        match &mut self.0 {
+            ProcessorKind::Local(p) => p.queue_midi(event),
+            #[cfg(unix)]
+            ProcessorKind::Remote(_) => {}
+        }
+    }
+
+    /// Whether this processor is an instrument (accepts note/MIDI events).
+    pub fn is_instrument(&self) -> bool {
+        match &self.0 {
+            ProcessorKind::Local(p) => p.is_instrument(),
+            #[cfg(unix)]
+            ProcessorKind::Remote(_) => false,
         }
     }
 

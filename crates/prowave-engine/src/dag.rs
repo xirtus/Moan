@@ -1578,6 +1578,206 @@ impl Drop for DagScheduler {
     }
 }
 
+/// Lock-free atomic dispatch block for [`DagWavePool`].
+struct WavePoolDispatch {
+    generation: CachePadded<AtomicU64>,
+    shutdown: CachePadded<AtomicBool>,
+    next_task: CachePadded<AtomicUsize>,
+    completed_workers: CachePadded<AtomicUsize>,
+    task_count: AtomicUsize,
+    ctx_ptr: AtomicPtr<()>,
+    fn_ptr: AtomicPtr<()>,
+}
+
+impl WavePoolDispatch {
+    fn new() -> Self {
+        Self {
+            generation: CachePadded(AtomicU64::new(0)),
+            shutdown: CachePadded(AtomicBool::new(false)),
+            next_task: CachePadded(AtomicUsize::new(0)),
+            completed_workers: CachePadded(AtomicUsize::new(0)),
+            task_count: AtomicUsize::new(0),
+            ctx_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            fn_ptr: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+}
+
+#[inline]
+fn flush_denormals_worker() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: only sets FTZ/DAZ bits in this worker thread's MXCSR to match the audio thread.
+    #[allow(deprecated)]
+    unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+        _mm_setcsr(_mm_getcsr() | 0x8040);
+    }
+}
+
+fn wave_pool_worker_loop(dispatch: Arc<WavePoolDispatch>) {
+    flush_denormals_worker();
+    let mut seen_gen = 0u64;
+    loop {
+        let mut spins = 0u32;
+        let cur_gen = loop {
+            let g = dispatch.generation.0.load(Ordering::Acquire);
+            if g != seen_gen {
+                break g;
+            }
+            if dispatch.shutdown.0.load(Ordering::Acquire) {
+                return;
+            }
+            if spins < WORKER_SPIN_LIMIT {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+            }
+        };
+        seen_gen = cur_gen;
+
+        let ctx = dispatch.ctx_ptr.load(Ordering::Relaxed).cast_const();
+        let fn_raw = dispatch.fn_ptr.load(Ordering::Relaxed);
+        let task_count = dispatch.task_count.load(Ordering::Relaxed);
+
+        if !ctx.is_null() && !fn_raw.is_null() {
+            // SAFETY: `fn_raw` was stored from an `unsafe fn(*const (), usize)` in `dispatch`.
+            let task_fn: unsafe fn(*const (), usize) = unsafe { std::mem::transmute(fn_raw) };
+            loop {
+                let idx = dispatch.next_task.0.fetch_add(1, Ordering::Relaxed);
+                if idx >= task_count {
+                    break;
+                }
+                // SAFETY: `idx` is uniquely claimed for this wave; caller guarantees `ctx` is
+                // valid until all workers increment `completed_workers`.
+                unsafe {
+                    task_fn(ctx, idx);
+                }
+            }
+        }
+
+        // Release fence publishes all DSP writes before signaling wave completion.
+        dispatch.completed_workers.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Reusable lock-free, zero-allocation parallel wave worker pool.
+///
+/// Shares the cache-line-padded atomic generation + hybrid spin-wait dispatch architecture of
+/// [`DagScheduler`], allowing [`crate::EngineCore`] to parallelize independent channel strip
+/// DSP waves without allocating or locking on the audio thread.
+pub struct DagWavePool {
+    dispatch: Arc<WavePoolDispatch>,
+    workers: Vec<JoinHandle<()>>,
+    local_gen: u64,
+}
+
+impl DagWavePool {
+    /// Pre-spawns `worker_threads` background workers off the audio thread.
+    pub fn new(worker_threads: usize) -> Result<Self, DagError> {
+        let dispatch = Arc::new(WavePoolDispatch::new());
+        let mut workers = Vec::with_capacity(worker_threads);
+        for idx in 0..worker_threads {
+            let d = Arc::clone(&dispatch);
+            let handle = thread::Builder::new()
+                .name(format!("prowave-strip-{idx}"))
+                .spawn(move || wave_pool_worker_loop(d))
+                .map_err(|_| {
+                    dispatch.shutdown.0.store(true, Ordering::Release);
+                    DagError::ThreadSpawnFailed
+                })?;
+            workers.push(handle);
+        }
+        Ok(Self {
+            dispatch,
+            workers,
+            local_gen: 0,
+        })
+    }
+
+    /// Number of pre-spawned worker threads (excluding the audio thread).
+    #[inline]
+    pub fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Executes `task_fn(ctx, idx)` for every `idx in 0..task_count` in parallel across the
+    /// worker pool and calling audio thread, blocking until every task has finished.
+    ///
+    /// Zero heap allocations, zero mutexes.
+    ///
+    /// # Safety
+    /// - `ctx` must remain valid and safe to share across threads for the duration of this call.
+    /// - `task_fn(ctx, idx)` must only mutate disjoint state per `idx`.
+    #[inline]
+    pub unsafe fn dispatch(
+        &mut self,
+        task_count: usize,
+        ctx: *const (),
+        task_fn: unsafe fn(*const (), usize),
+    ) {
+        if task_count == 0 {
+            return;
+        }
+        let num_workers = self.workers.len();
+        if num_workers == 0 || task_count <= 1 {
+            for idx in 0..task_count {
+                task_fn(ctx, idx);
+            }
+            return;
+        }
+
+        self.dispatch
+            .ctx_ptr
+            .store(ctx.cast_mut(), Ordering::Relaxed);
+        self.dispatch
+            .fn_ptr
+            .store(task_fn as *mut (), Ordering::Relaxed);
+        self.dispatch
+            .task_count
+            .store(task_count, Ordering::Relaxed);
+        self.dispatch.next_task.0.store(0, Ordering::Relaxed);
+        self.dispatch
+            .completed_workers
+            .0
+            .store(0, Ordering::Relaxed);
+
+        let next_gen = self.local_gen.wrapping_add(1);
+        self.local_gen = next_gen;
+        self.dispatch
+            .generation
+            .0
+            .store(next_gen, Ordering::Release);
+
+        // Audio thread participates in work-stealing alongside workers.
+        loop {
+            let idx = self.dispatch.next_task.0.fetch_add(1, Ordering::Relaxed);
+            if idx >= task_count {
+                break;
+            }
+            task_fn(ctx, idx);
+        }
+
+        // Spin-wait until every worker has published its DSP writes via Release.
+        while self.dispatch.completed_workers.0.load(Ordering::Acquire) < num_workers {
+            std::hint::spin_loop();
+        }
+
+        self.dispatch
+            .ctx_ptr
+            .store(std::ptr::null_mut(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for DagWavePool {
+    fn drop(&mut self) {
+        self.dispatch.shutdown.0.store(true, Ordering::Release);
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -34,6 +34,7 @@ use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKin
 
 use crate::primitives::SrDcBlocker;
 use crate::rng::DetRng;
+use crate::simd_core::VoiceSleepGate;
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
 
@@ -1954,6 +1955,7 @@ impl StereoChorus {
 #[derive(Debug, Clone, Copy)]
 struct Fm6ProVoice {
     active: bool,
+    sleep_gate: VoiceSleepGate,
     held: bool,
     sustained: bool,
     note: u8,
@@ -1976,9 +1978,12 @@ struct Fm6ProVoice {
 }
 
 impl Fm6ProVoice {
-    const fn new() -> Self {
+    fn new(sample_rate: f32) -> Self {
+        let mut sleep_gate = VoiceSleepGate::from_hold_ms(20.0, sample_rate);
+        sleep_gate.sleep_now();
         Self {
             active: false,
+            sleep_gate,
             held: false,
             sustained: false,
             note: 60,
@@ -1995,8 +2000,32 @@ impl Fm6ProVoice {
         }
     }
 
+    fn set_sample_rate(&mut self, sample_rate: f32) {
+        let was_asleep = self.sleep_gate.is_asleep();
+        self.sleep_gate = VoiceSleepGate::from_hold_ms(20.0, sample_rate);
+        if was_asleep {
+            self.sleep_gate.sleep_now();
+        }
+    }
+
     fn reset(&mut self) {
-        *self = Self::new();
+        let mut gate = self.sleep_gate;
+        gate.sleep_now();
+        self.active = false;
+        self.sleep_gate = gate;
+        self.held = false;
+        self.sustained = false;
+        self.note = 60;
+        self.velocity = 0.8;
+        self.age = 0;
+        self.current_note = 60.0;
+        self.target_note = 60.0;
+        self.phases = [0.0; 6];
+        self.egs = [OpEgState::new(); 6];
+        self.pitch_eg = PitchEgState::new();
+        self.fb_hist = [0; 2];
+        self.lfo_delay_ramp = 0.0;
+        self.pan = 0.0;
     }
 }
 
@@ -2083,7 +2112,7 @@ impl SympFm6ProEngine {
             lfo_phase: 0.0,
             lfo_sh_val: 0.0,
             rng: DetRng::new(0x5359_4D50_464D_3650),
-            voices: [Fm6ProVoice::new(); FM6_PRO_MAX_VOICES],
+            voices: core::array::from_fn(|_| Fm6ProVoice::new(sr)),
             gain_smooth: Smoother::new(0.78, 8.0, sr),
             dac_lpf_l: 0.0,
             dac_lpf_r: 0.0,
@@ -2109,6 +2138,14 @@ impl SympFm6ProEngine {
     /// Inspect the currently loaded `Fm6ProPatch`.
     pub fn current_patch(&self) -> &Fm6ProPatch {
         &self.patch
+    }
+
+    /// Number of currently active (awake) polyphonic voices.
+    pub fn active_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|v| v.active && !v.sleep_gate.is_asleep())
+            .count()
     }
 
     #[inline]
@@ -2169,7 +2206,7 @@ impl SympFm6ProEngine {
         // Find free voice, or reuse same note, or steal oldest voice.
         let mut slot = None;
         for (i, v) in self.voices.iter().enumerate() {
-            if !v.active {
+            if !v.active || v.sleep_gate.is_asleep() {
                 slot = Some(i);
                 break;
             }
@@ -2199,6 +2236,7 @@ impl SympFm6ProEngine {
 
         let v = &mut self.voices[idx];
         v.active = true;
+        v.sleep_gate.wake();
         v.held = true;
         v.sustained = false;
         v.note = note;
@@ -2453,6 +2491,9 @@ impl SympInstrument for SympFm6ProEngine {
         self.sample_rate = sr;
         self.inv_sr = 1.0 / sr;
         self.gain_smooth.set_time_ms(8.0, sr);
+        for v in &mut self.voices {
+            v.set_sample_rate(sr);
+        }
         self.dac_lpf_coeff = Self::calc_dac_lpf_coeff(sr);
         self.chorus.set_sample_rate(sr);
         self.dc_l.set_sample_rate(sr, 15.0);
@@ -2533,7 +2574,8 @@ impl SympInstrument for SympFm6ProEngine {
             let mut mix_r = 0.0_f32;
 
             for v_idx in 0..FM6_PRO_MAX_VOICES {
-                if !self.voices[v_idx].active {
+                if !self.voices[v_idx].active || self.voices[v_idx].sleep_gate.is_asleep() {
+                    self.voices[v_idx].active = false;
                     continue;
                 }
 
@@ -2569,6 +2611,8 @@ impl SympInstrument for SympFm6ProEngine {
                 // Evaluate all 6 operators in reverse order (Op6 -> Op1)
                 let mut op_out = [0i32; 6];
                 let mut any_carrier_alive = false;
+                let mut any_carrier_attacking = false;
+                let mut all_carriers_releasing_or_silent = true;
 
                 for rev in 0..6 {
                     let op = 5 - rev;
@@ -2590,8 +2634,16 @@ impl SympInstrument for SympFm6ProEngine {
                         self.env_release,
                     );
 
-                    if is_carrier && (v.egs[op].stage < 5 || eg_lv > 0.5) {
-                        any_carrier_alive = true;
+                    if is_carrier {
+                        if v.egs[op].stage < 5 || eg_lv > 0.5 {
+                            any_carrier_alive = true;
+                        }
+                        if v.egs[op].stage == 0 {
+                            any_carrier_attacking = true;
+                        }
+                        if !(v.egs[op].stage >= 4 || (v.egs[op].stage >= 2 && eg_lv <= 1.0)) {
+                            all_carriers_releasing_or_silent = false;
+                        }
                     }
 
                     // Advance operator phase
@@ -2658,6 +2710,7 @@ impl SympInstrument for SympFm6ProEngine {
 
                 if !any_carrier_alive {
                     v.active = false;
+                    v.sleep_gate.sleep_now();
                     continue;
                 }
 
@@ -2670,6 +2723,16 @@ impl SympInstrument for SympFm6ProEngine {
                 }
 
                 let sample = (voice_sum as f32) * carrier_norm * 0.52;
+                if any_carrier_attacking {
+                    v.sleep_gate.wake();
+                } else if all_carriers_releasing_or_silent {
+                    if !v.sleep_gate.update_sample(sample) {
+                        v.active = false;
+                        continue;
+                    }
+                } else if sample.abs() > v.sleep_gate.threshold() {
+                    v.sleep_gate.wake();
+                }
                 let pan = v.pan * self.stereo_width;
                 let gl = (0.7071 - pan * 0.28).clamp(0.25, 1.0);
                 let gr = (0.7071 + pan * 0.28).clamp(0.25, 1.0);
@@ -2982,5 +3045,51 @@ mod tests {
             diff += (vl[i] - sl[i]).abs();
         }
         assert!(diff > 1e-4, "Vintage12Bit and Studio24Bit should produce distinct output");
+    }
+
+    #[test]
+    fn voice_sleep_gate_sleeps_after_decay_and_wakes_on_note_on() {
+        let mut engine = SympFm6ProEngine::new(48_000.0);
+        let mut patch = *engine.current_patch();
+        for op in &mut patch.ops {
+            op.rates = [99, 90, 90, 90];
+            op.levels = [99, 0, 0, 0];
+        }
+        engine.load_patch(&patch);
+        engine.set_param(25, 0.0); // Chorus off
+
+        assert_eq!(engine.active_voice_count(), 0);
+
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 60,
+                velocity: 0.9,
+            },
+        }];
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+
+        // Trigger note: wakes immediately and produces audible output
+        engine.process(&note_on, &mut l, &mut r);
+        assert_eq!(engine.active_voice_count(), 1);
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected audible attack");
+
+        // Render ~300 ms without NoteOff: zero-sustain FM pluck must decay and sleep automatically
+        for _ in 0..56 {
+            engine.process(&[], &mut l, &mut r);
+        }
+        assert_eq!(
+            engine.active_voice_count(),
+            0,
+            "Zero-sustain FM6 voice should be gated asleep after decay"
+        );
+
+        // Update sample rate while asleep, then trigger a new note to verify immediate wake
+        engine.set_sample_rate(96_000.0);
+        assert_eq!(engine.active_voice_count(), 0);
+        engine.process(&note_on, &mut l, &mut r);
+        assert_eq!(engine.active_voice_count(), 1);
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected immediate wake on NoteOn");
     }
 }

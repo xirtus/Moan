@@ -241,10 +241,10 @@ const GLASS_TOLEX_CHROME: LiquidGlassStyle = LiquidGlassStyle {
 };
 
 /// Complete catalog of bespoke vintage hardware + Liquid Glass faceplates for
-/// all 36 SYMP instruments and 13 SYMP studio FX processors (49 total entries).
+/// all 38 SYMP instruments and 13 SYMP studio FX processors (51 total entries).
 pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
     // =========================================================================
-    // SYMP INSTRUMENTS (36)
+    // SYMP INSTRUMENTS (38)
     // =========================================================================
     FaceplateTheme {
         instrument_or_fx_id: "org.symp.wave",
@@ -260,6 +260,36 @@ pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
         liquid_glass: GLASS_SAPPHIRE_CYAN,
         width_px: 1120,
         height_px: 680,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.riptide",
+        display_title: "SYMP Riptide",
+        subtitle: "Two-Scene Hybrid Synthesizer",
+        material: ChassisMaterial::BrushedTitaniumGlass,
+        primary_accent: Rgba::rgb(0, 214, 190),
+        secondary_accent: Rgba::rgb(255, 122, 92),
+        faceplate_bg: Rgba::rgb(10, 24, 30),
+        wood_cheeks: false,
+        knob_style: KnobStyle::FrostedLiquidGlass,
+        hero_display: DisplayWidget::FilterResponseCurve,
+        liquid_glass: GLASS_SAPPHIRE_CYAN,
+        width_px: 1280,
+        height_px: 720,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.halcyon",
+        display_title: "SYMP Halcyon",
+        subtitle: "Six-Voice Dual-DCO Polysynth & BBD Chorus",
+        material: ChassisMaterial::StudioRackSteel,
+        primary_accent: Rgba::rgb(46, 208, 188),
+        secondary_accent: Rgba::rgb(246, 174, 72),
+        faceplate_bg: Rgba::rgb(22, 26, 30),
+        wood_cheeks: false,
+        knob_style: KnobStyle::SlideFader,
+        hero_display: DisplayWidget::DualEnvelopeCurve,
+        liquid_glass: GLASS_RACK_STEEL,
+        width_px: 1160,
+        height_px: 640,
     },
     FaceplateTheme {
         instrument_or_fx_id: "org.symp.freyja",
@@ -623,7 +653,7 @@ pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
     },
     FaceplateTheme {
         instrument_or_fx_id: "org.symp.sub37",
-        display_title: "SYMP Monolith",
+        display_title: "SYMP Monolith 37",
         subtitle: "Paraphonic Dual-Oscillator Sub Bass",
         material: ChassisMaterial::WalnutAndObsidian,
         primary_accent: Rgba::rgb(242, 134, 58),
@@ -1023,7 +1053,7 @@ mod tests {
 
     #[test]
     fn catalog_has_expected_count_and_unique_ids() {
-        assert_eq!(SYMP_FACEPLATE_CATALOG.len(), 49);
+        assert_eq!(SYMP_FACEPLATE_CATALOG.len(), 51);
 
         let mut instrument_count = 0usize;
         let mut fx_count = 0usize;
@@ -1056,7 +1086,7 @@ mod tests {
             }
         }
 
-        assert_eq!(instrument_count, 36);
+        assert_eq!(instrument_count, 38);
         assert_eq!(fx_count, 13);
     }
 

@@ -175,6 +175,7 @@ impl SympRackState {
                 track.sampler = None;
                 track.drums = None;
                 track.soundfont = None;
+                track.modular = None;
                 let preset_label = self
                     .preset_names
                     .get(self.preset_index)

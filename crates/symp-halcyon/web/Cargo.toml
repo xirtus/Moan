@@ -1,0 +1,14 @@
+[package]
+name = "symp-halcyon-web"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SYMP Halcyon as a zero-import WebAssembly module for the Halcyon Studio page"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+symp-halcyon = { path = ".." }
+symp-model = { path = "../../symp-model" }

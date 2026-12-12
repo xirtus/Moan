@@ -151,6 +151,35 @@ impl From<AudioError> for EngineError {
     }
 }
 
+/// Recommended number of pre-spawned `DagWavePool` worker threads for this machine:
+/// `(cpus / 2).clamp(2, 6)` when `available_parallelism() >= 4`, or `0` (single-threaded)
+/// on smaller machines.
+pub fn default_parallel_workers() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    default_parallel_workers_for(cpus)
+}
+
+fn default_parallel_workers_for(cpus: usize) -> usize {
+    if cpus >= 4 {
+        (cpus / 2).clamp(2, 6)
+    } else {
+        0
+    }
+}
+
+fn auto_enable_parallel_strips(core: &mut EngineCore) {
+    let workers = default_parallel_workers();
+    if workers > 0 {
+        if let Err(err) = core.enable_parallel_strips(workers) {
+            tracing::warn!(
+                "parallel strip pool ({workers} workers) unavailable ({err:?}); using single thread"
+            );
+        }
+    }
+}
+
 /// Decodes `file` off the audio thread and returns its maximum absolute sample value.
 /// Use `20 * log10(peak)` to calculate the non-destructive gain for normalization.
 pub fn peak_of(file: &AudioFile) -> Result<f32, EngineError> {
@@ -409,6 +438,7 @@ impl Engine {
         let (gtx, grx) = RingBuffer::<Garbage>::new(GARBAGE_CAPACITY);
         let shared = Arc::new(Shared::new());
         let mut core = EngineCore::new(sample_rate, rx, gtx, shared.clone());
+        auto_enable_parallel_strips(&mut core);
         core.set_offline(true);
         let readers = core.take_readers();
         let state = readers
@@ -467,6 +497,7 @@ impl Engine {
         let shared_rt = shared.clone();
         let make = move |sample_rate: u32, channels: usize| {
             let mut core = EngineCore::new(sample_rate, rx, gtx, shared_rt.clone());
+            auto_enable_parallel_strips(&mut core);
             let readers = core.take_readers();
             (
                 Renderer::new(core, shared_rt, channels, sample_rate),
@@ -577,6 +608,7 @@ impl Engine {
         let (gtx, grx) = RingBuffer::<Garbage>::new(GARBAGE_CAPACITY);
         let shared = Arc::new(Shared::new());
         let mut core = EngineCore::new(sample_rate, rx, gtx, shared.clone());
+        auto_enable_parallel_strips(&mut core);
         let readers = core.take_readers();
         let state = readers
             .state
@@ -659,6 +691,12 @@ impl Engine {
     }
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// Number of pre-spawned parallel strip worker threads for an offline engine (`0` when disabled
+    /// or when running on a live audio device).
+    pub fn offline_parallel_workers(&self) -> usize {
+        self.offline.as_ref().map_or(0, |c| c.parallel_workers())
     }
 
     /// How busy the disk streaming thread has been lately, 0 to 1 (the app's HD meter): zero
@@ -1006,6 +1044,71 @@ mod offline_tests {
                 .zip(&offline)
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "the capture and the offline render are identical"
+        );
+    }
+
+    #[test]
+    fn default_parallel_workers_scales_with_cpu_count() {
+        assert_eq!(default_parallel_workers_for(1), 0);
+        assert_eq!(default_parallel_workers_for(2), 0);
+        assert_eq!(default_parallel_workers_for(3), 0);
+        assert_eq!(default_parallel_workers_for(4), 2);
+        assert_eq!(default_parallel_workers_for(6), 3);
+        assert_eq!(default_parallel_workers_for(8), 4);
+        assert_eq!(default_parallel_workers_for(12), 6);
+        assert_eq!(default_parallel_workers_for(16), 6);
+        assert_eq!(default_parallel_workers_for(32), 6);
+    }
+
+    #[test]
+    fn offline_engine_auto_enables_parallel_strips_and_matches_single_threaded_bit_for_bit() {
+        let tracks = vec![TrackMix::default(); 4];
+        let notes = vec![
+            NoteEvent { start_beat: 0.0, end_beat: 2.0, pitch: 60, vel: 100, track: 0 },
+            NoteEvent { start_beat: 0.0, end_beat: 2.0, pitch: 64, vel: 95, track: 1 },
+            NoteEvent { start_beat: 0.25, end_beat: 2.0, pitch: 67, vel: 90, track: 2 },
+            NoteEvent { start_beat: 0.5, end_beat: 2.0, pitch: 72, vel: 85, track: 3 },
+        ];
+        let make_commands = || {
+            let mut cmds = vec![
+                Command::SetTempoMap(Box::default()),
+                Command::SetSong(Box::new(Song::new(notes.clone(), tracks.clone()))),
+            ];
+            for track in 0u16..4 {
+                let fx = Fx::new(FxKind::ChannelEq, [0.0; MAX_FX_PARAMS], false, 48_000.0);
+                cmds.push(Command::SetInserts {
+                    track,
+                    chain: Box::new(Chain::new(vec![fx])),
+                });
+            }
+            cmds.push(Command::SetPosition { beat: 0.0 });
+            cmds.push(Command::Play);
+            cmds
+        };
+
+        let frames = 8_192;
+        let (offline, engine) = run(48_000, make_commands(), frames);
+        assert_eq!(engine.offline_parallel_workers(), default_parallel_workers());
+        assert!(offline.iter().any(|s| *s != 0.0));
+
+        let (mut tx, rx) = RingBuffer::<Command>::new(1024);
+        let (trash_tx, _trash_rx) = RingBuffer::new(64);
+        let mut core = EngineCore::new(48_000, rx, trash_tx, Arc::new(Shared::new()));
+        core.set_offline(true);
+        assert_eq!(core.parallel_workers(), 0);
+        for c in make_commands() {
+            assert!(tx.push(c).is_ok());
+        }
+        let mut single = vec![0f32; frames * 2];
+        for block in single.chunks_mut(BLOCK * 2) {
+            core.process(block);
+        }
+        assert!(
+            offline
+                .iter()
+                .zip(&single)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "auto-enabled parallel strip offline render must be bit-identical to single-threaded"
         );
     }
 }

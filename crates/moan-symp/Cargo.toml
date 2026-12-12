@@ -9,3 +9,8 @@ description = "Bridge connecting Project SYMP (55 pure-Rust instruments + 11 stu
 prowave-engine = { path = "../prowave-engine" }
 symp-model = { path = "../symp-model" }
 symp-dsp = { path = "../symp-dsp" }
+symp-halcyon = { path = "../symp-halcyon" }
+symp-freyja = { path = "../symp-freyja", features = ["symp"] }
+symp-mutable = { path = "../symp-mutable" }
+symp-riptide = { path = "../riptide/engine" }
+symp-hexafm = { path = "../hexafm/engine" }

@@ -1,0 +1,15 @@
+[package]
+name = "symp-riptide-presets"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP Riptide presets module (Rust port of Surge XT code, GPL-3.0-or-later)"
+
+[features]
+default = ["std", "embedded"]
+std = ["symp-riptide-core/std"]
+# Compile the bank files in data/ into the crate (about 56 MB).
+embedded = []
+
+[dependencies]
+symp-riptide-core = { path = "../core", default-features = false }

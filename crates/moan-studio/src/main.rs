@@ -206,6 +206,8 @@ pub struct UiState {
     pub bounce_join_cmd: bool,
     /// File > Bounce picked this frame; run by `App` (which owns the engine).
     pub bounce_cmd: bool,
+    /// Inspector > Freeze / Unfreeze button clicked for this track index.
+    pub freeze_track_cmd: Option<usize>,
     /// A bounce is running (greys the Bounce entry).
     pub bouncing: bool,
     /// File > Import > Other Projects… picked this frame (a GarageBand or Logic Pro bundle).
@@ -331,6 +333,7 @@ impl UiState {
             bounce_region_cmd: false,
             bounce_join_cmd: false,
             bounce_cmd: false,
+            freeze_track_cmd: None,
             bouncing: false,
             open_band_cmd: false,
             logicx_report: None,
@@ -393,6 +396,8 @@ struct App {
     bounce: Option<bounce::Bounce>,
     /// The regions a region bounce will replace when it ends: (track, regions).
     region_bounce: Option<(usize, Vec<usize>)>,
+    /// The track index a freeze bounce will freeze when it ends.
+    freeze_bounce: Option<usize>,
     /// The `.prowave` file the project was opened from or last saved to.
     path: Option<std::path::PathBuf>,
     /// Content at the last open/save, to detect unsaved changes (see `file_commands`).
@@ -439,6 +444,7 @@ impl App {
         }
         if self.bounce.is_some()
             || self.region_bounce.is_some()
+            || self.freeze_bounce.is_some()
             || self.ui.rec.active()
             || self.ui.audio_rec.active()
         {
@@ -919,6 +925,93 @@ impl App {
         self.ui.status = Some(i18n::trf("Bounced {} in place", &[&name]));
     }
 
+    /// Toggles Track Freeze on `track`: unfreezes immediately if frozen, or starts an offline
+    /// freeze bounce-in-place if unfrozen.
+    fn toggle_freeze_track(&mut self, track: usize) {
+        let Some(t) = self.project.tracks.get(track) else {
+            return;
+        };
+        if t.frozen {
+            let name = t.name.clone();
+            self.project.tracks[track].unfreeze();
+            self.project.song_rev += 1;
+            self.history.record(&self.project);
+            self.ui.status = Some(format!("Unfroze {name}"));
+            return;
+        }
+        if self.bounce.is_some() || t.regions.is_empty() {
+            return;
+        }
+        let name = t.name.clone();
+        let mode = t.freeze_mode;
+        let end_beat = t
+            .regions
+            .iter()
+            .map(|r| self.project.region_end_beats(r))
+            .fold(0.0, f64::max);
+        if end_beat <= 0.0 {
+            return;
+        }
+        let dir = project_io::bounces_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.ui.status = Some(format!("{}: {e}", dir.display()));
+            return;
+        }
+        let path = bounce::free_path(&dir, &format!("freeze-{}", file_name(&name)));
+        let engine = self.sync.as_mut().map(|s| &mut s.engine);
+        match bounce::Bounce::start_freeze(
+            engine,
+            &self.project,
+            track,
+            0.0,
+            end_beat,
+            path,
+            mode,
+        ) {
+            Ok(running) => {
+                self.freeze_bounce = Some(track);
+                self.begun_bounce(running, None);
+            }
+            Err(e) => self.ui.status = Some(e),
+        }
+    }
+
+    /// Replaces `track`'s regions with the finished freeze WAV while caching its pre-freeze state.
+    fn apply_freeze_bounce(&mut self, track: usize, path: &std::path::Path, ctx: &egui::Context) {
+        let Ok(file) = prowave_engine::AudioFile::open(path) else {
+            self.ui.status = Some(format!("{}: cannot open the freeze audio", path.display()));
+            return;
+        };
+        let audio = crate::import::audio_region(file, ctx);
+        let Some(t) = self.project.tracks.get(track) else {
+            return;
+        };
+        let end_beat = t
+            .regions
+            .iter()
+            .map(|r| self.project.region_end_beats(r))
+            .fold(0.0, f64::max);
+        let len_bars = self.project.beats_to_bar(end_beat).max(1e-9) as f32;
+        let name = t.name.clone();
+        let frozen_region = crate::model::Region {
+            name: format!("{name} (Frozen)"),
+            start_bar: 1.0,
+            len_bars,
+            notes: Vec::new(),
+            controls: Vec::new(),
+            folder: None,
+            generated: None,
+            audio: Some(audio),
+            params: crate::model::RegionParams::default(),
+        };
+        if let Some(t) = self.project.tracks.get_mut(track) {
+            t.apply_freeze(path.to_path_buf(), frozen_region);
+        }
+        self.project.song_rev += 1;
+        self.history.record(&self.project);
+        self.ui.status = Some(format!("Froze {name}"));
+    }
+
     /// Runs a bounce once a frame: gathers the engine's frames and stops at the end beat (or
     /// when the transport stops, which cancels it).
     fn run_bounce(&mut self, ctx: &egui::Context) {
@@ -945,10 +1038,20 @@ impl App {
         let engine = self.sync.as_mut().map(|s| &mut s.engine);
         let result = running.finish(engine, &mut self.project, reached_end);
         let placed = self.region_bounce.take();
+        let frozen_track = self.freeze_bounce.take();
         match result {
             Ok(Some(done)) => {
                 self.ui.status = Some(i18n::trf("Bounced to {}", &[&done.path.display()]));
-                if let Some((track, regions)) = placed {
+                if let Some(track) = frozen_track {
+                    if done.placeable {
+                        self.apply_freeze_bounce(track, &done.path, ctx);
+                    } else {
+                        self.ui.status = Some(format!(
+                            "Freeze cancelled: {} changed during offline render",
+                            done.path.display()
+                        ));
+                    }
+                } else if let Some((track, regions)) = placed {
                     if done.placeable {
                         self.place_bounce(track, regions, &done.path, ctx);
                     } else {
@@ -1197,11 +1300,17 @@ impl App {
         }
         let p = &mut self.project;
         let s = &mut self.ui;
-        let track = s.rec.target().map_or(p.selected_track, |(t, _)| t);
+        let track = s
+            .rec
+            .target()
+            .map(|(t, _)| t)
+            .or_else(|| recorder::record_track(p))
+            .unwrap_or(p.selected_track);
         let plays = p
             .tracks
             .get(track)
             .is_some_and(|t| t.kind != model::TrackKind::Audio);
+        let track_u16 = track.min(usize::from(u16::MAX)) as u16;
         for note in &input {
             if !plays {
                 break;
@@ -1210,30 +1319,38 @@ impl App {
                 recorder::LiveNote::On { pitch, vel } => piano_roll::Audition::On {
                     pitch,
                     vel,
-                    track: track.min(usize::from(u16::MAX)) as u16,
+                    track: track_u16,
                 },
                 recorder::LiveNote::Off { pitch } => piano_roll::Audition::Off { pitch },
-                // Bend and modulation reach a SoundFont or an external instrument as they are
-                // played (and are recorded).
+                // Bend, modulation, sustain pedal, and channel pressure reach SYMP, SoundFont,
+                // or external instruments live as they are played (and are recorded).
                 recorder::LiveNote::Bend { val } => piano_roll::Audition::Control {
-                    track: track.min(usize::from(u16::MAX)) as u16,
+                    track: track_u16,
                     number: prowave_engine::PITCH_BEND_CONTROL,
                     value: val,
                 },
                 recorder::LiveNote::Modulation { val } => piano_roll::Audition::Control {
-                    track: track.min(usize::from(u16::MAX)) as u16,
+                    track: track_u16,
                     number: recorder::MODULATION_WHEEL,
                     value: u16::from(val),
                 },
-                // The engine has no sustain pedal or pressure for the keys yet: they are only
-                // recorded.
-                recorder::LiveNote::Sustain { .. } | recorder::LiveNote::Pressure { .. } => {
-                    continue
-                }
+                recorder::LiveNote::Sustain { val } => piano_roll::Audition::Control {
+                    track: track_u16,
+                    number: recorder::SUSTAIN,
+                    value: u16::from(val),
+                },
+                recorder::LiveNote::Pressure { val } => piano_roll::Audition::Control {
+                    track: track_u16,
+                    number: model::CHANNEL_PRESSURE,
+                    value: u16::from(val),
+                },
             });
         }
-        // Record on an audio track is the audio recorder's (see `record_audio`).
-        let midi = if s.rec.active() || !audio_rec::takes_over(p) {
+        // Record on an audio track is the audio recorder's (see `record_audio`), unless an
+        // instrument track is armed or selected: then the keyboard is recorded on it as well.
+        // (Before, any armed audio track kept the notes being played from being recorded.)
+        let midi = if s.rec.active() || !audio_rec::takes_over(p) || recorder::has_chosen_track(p)
+        {
             recorder::update(&mut s.rec, p, &input)
         } else {
             recorder::Outcome::Nothing
@@ -1611,6 +1728,9 @@ impl eframe::App for App {
         }
         if std::mem::take(&mut self.ui.bounce_join_cmd) {
             self.bounce_and_join();
+        }
+        if let Some(track) = self.ui.freeze_track_cmd.take() {
+            self.toggle_freeze_track(track);
         }
         if std::mem::take(&mut self.ui.open_band_cmd) {
             self.import_band(&ctx);
@@ -2199,6 +2319,7 @@ fn main() -> eframe::Result {
                 sync,
                 bounce: None,
                 region_bounce: None,
+                freeze_bounce: None,
                 path: None,
                 last_title: "Moan Studio".into(),
                 native_menu: None,
@@ -2207,7 +2328,7 @@ fn main() -> eframe::Result {
                 shot: shot_out.clone().map(bench::Screenshot::new),
                 shot_exit: shot_exit.clone(),
                 frames_since_record: 0,
-                midi: (!measuring).then(midi_in::MidiIn::new),
+                midi: (!measuring).then(|| midi_in::MidiIn::new(cc.egui_ctx.clone())),
                 midi_out,
                 mtc_in: (!measuring).then(|| mtc_in::MtcIn::new(cc.egui_ctx.clone())),
                 clock_in: clock_in::ClockIn::default(),

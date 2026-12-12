@@ -1,0 +1,13 @@
+[package]
+name = "symp-riptide-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP Riptide core: parameter model, shared tables, DSP basic blocks and module traits (Rust port of Surge XT / sst-basic-blocks, GPL-3.0-or-later)"
+
+[features]
+default = ["std"]
+std = ["symp-dsp/std"]
+
+[dependencies]
+symp-dsp = { path = "../../symp-dsp", default-features = false }

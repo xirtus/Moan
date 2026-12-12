@@ -152,6 +152,8 @@ pub fn build_canvas_json(project: &Project, sample_rate_hz: u32) -> serde_json::
                 "color": color_hex(t.color),
                 "indent": t.indent,
                 "summing_stack": t.summing_stack,
+                "freeze_mode": t.freeze_mode.as_str(),
+                "frozen": t.frozen,
                 "routing": format_routing(t),
                 "output_bus": t.output,
                 "aux_bus": t.aux_bus,

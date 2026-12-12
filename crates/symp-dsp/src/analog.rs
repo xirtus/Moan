@@ -70,7 +70,8 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
     }
 }
 
-/// Second-order integrated PolyBLAMP residual for band-limited triangle corners.
+/// Second-order integrated 2-point PolyBLAMP residual for a unit slope change
+/// (`Δs = +1` per unit phase; Esqueda et al. 2016, coefficient `1/6`).
 #[inline]
 fn poly_blamp(t: f32, dt: f32) -> f32 {
     if dt <= 1e-7 {
@@ -78,10 +79,10 @@ fn poly_blamp(t: f32, dt: f32) -> f32 {
     }
     if t < dt {
         let u = t / dt - 1.0;
-        -0.333_333_34 * u * u * u * dt
+        -(1.0 / 6.0) * u * u * u * dt
     } else if t > 1.0 - dt {
         let u = (t - 1.0) / dt + 1.0;
-        0.333_333_34 * u * u * u * dt
+        (1.0 / 6.0) * u * u * u * dt
     } else {
         0.0
     }
@@ -1032,14 +1033,15 @@ impl TransistorLadder {
 
     #[inline]
     fn stage_sat(x: f32) -> f32 {
-        // Thermal voltage scaling (~1.35) preserves linear headroom while
-        // saturating smoothly on high drive and self-oscillation.
-        const VT: f32 = 1.35;
+        // Thermal voltage scaling (~2.0) models the bottom differential pair of the
+        // transistor ladder: preserves linear headroom for resonant self-oscillation
+        // while smoothly bounding high drive and oscillation amplitude.
+        const VT: f32 = 2.0;
         VT * (x / VT).tanh()
     }
 
     /// Process one sample through the 4-pole nonlinear ZDF transistor ladder.
-    /// `resonance` in `0.0..=1.0` (self-oscillation threshold ~0.95).
+    /// `resonance` in `0.0..=1.0` (self-oscillation threshold ~0.88..0.92).
     #[inline]
     pub fn process(&mut self, input: f32, cutoff_hz: f32, resonance: f32, sample_rate: f32) -> f32 {
         self.denormal_flip = -self.denormal_flip;
@@ -1051,24 +1053,23 @@ impl TransistorLadder {
         let g3 = g2 * big_g;
         let g4 = g2 * g2;
 
-        // Resonance feedback gain (0..4.15; self-oscillation above 4.0)
-        let k = resonance.clamp(0.0, 1.0) * 4.15;
+        // Resonance feedback gain (0..4.55; self-oscillation above 4.0 for res >= ~0.90)
+        let r = resonance.clamp(0.0, 1.0);
+        let k = r * 4.55;
 
-        // Exact TPT zero-delay feedback state sum with soft thermal saturation
+        // Exact TPT zero-delay feedback state sum (states are already bounded by input pair tanh)
         let s_sum = one_minus_g
             * (g3 * self.s[0] + g2 * self.s[1] + big_g * self.s[2] + self.s[3]);
-        let s_sat = Self::stage_sat(s_sum);
 
-        // Authentic bass-compensated resonance restores low-end fundamental under high Q
-        // (at DC, H(0) = (1 + 0.80*k) / (1 + k) >= -1.5 dB even near self-oscillation).
-        let x_comp = input * (1.0 + 0.80 * k) + self.denormal_flip;
-        let u = (x_comp - k * s_sat) / (1.0 + k * g4);
+        // Tamed bass-compensated resonance (~0.70*k) applied symmetrically before differential-pair
+        // saturation: preserves low-end passband within ~2 dB at high Q without +11 dB bass boom.
+        let x_comp = input * (1.0 + 0.70 * k) + self.denormal_flip;
+        let u = (x_comp - k * s_sum) / (1.0 + k * g4);
 
-        // 4 cascaded TPT 1-pole stages with per-stage transistor thermal tanh saturation
-        let mut sig = u;
+        // Nonlinear bottom differential pair (Q1/Q2) + 4 cascaded TPT 1-pole ladder stages
+        let mut sig = Self::stage_sat(u);
         for st in &mut self.s {
-            let sat_in = Self::stage_sat(sig);
-            let v = (sat_in - *st) * big_g;
+            let v = (sig - *st) * big_g;
             let y = v + *st;
             *st = y + v;
             sig = y;
@@ -1351,9 +1352,9 @@ impl SympMonoDEngine {
                 );
                 let noise = self.rng.next_bipolar() * self.preset.noise_level;
 
-                // CP3-style mixer with headphone-out-to-ext-in feedback overload + ADAA1 tanh
-                let raw_mix =
-                    (o1 + o2 + o3 + noise) * 0.42 + self.fb_prev * self.preset.feedback_overload;
+                // CP3-style mixer with inverting headphone-out-to-ext-in feedback overload + ADAA1 tanh
+                let raw_mix = (o1 + o2 + o3 + noise) * 0.42
+                    - self.fb_prev * self.preset.feedback_overload * 0.20;
                 let drive = self.preset.mixer_drive.clamp(0.5, 6.0);
                 let driven = self.mixer_sat.process(raw_mix * drive) / drive.sqrt();
 
@@ -3228,5 +3229,80 @@ mod tests {
         assert!(parse_poly5_syx(&bad_op).is_err());
         let oversized = vec![0x00; 5000];
         assert!(parse_poly5_syx(&oversized).is_err());
+    }
+
+    #[test]
+    fn blamp_triangle_reduces_aliasing_vs_naive() {
+        // Use 2017 Hz at 48 kHz (near 2 kHz, non-divisor of 48 kHz so aliased partials
+        // sit at distinct bins from the true odd harmonics).
+        let sr = 48_000.0_f32;
+        let freq = 2017.0_f32;
+        let dt = freq / sr;
+        let n = 4096usize;
+
+        let mut naive_buf = vec![0.0_f32; n];
+        let mut blamp_buf = vec![0.0_f32; n];
+        let mut p = 0.0_f32;
+        for i in 0..n {
+            naive_buf[i] = if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p };
+            blamp_buf[i] = blamp_triangle(p, dt);
+            p += dt;
+            if p >= 1.0 {
+                p -= 1.0;
+            }
+        }
+
+        // Measure non-harmonic (aliased) energy using a 4-term Blackman-Harris windowed DFT
+        // (sidelobes < -92 dB so fundamental leakage cannot mask the PolyBLAMP residual).
+        // Returns (full_band_alias_power, audible_band_alias_power_below_18khz).
+        let measure_alias_power = |buf: &[f32]| -> (f64, f64) {
+            let mut full_power = 0.0_f64;
+            let mut audible_power = 0.0_f64;
+            let mut harm_bins = [0usize; 16];
+            let mut n_harms = 0usize;
+            let mut h = 1usize;
+            while (h as f32) * freq < sr * 0.5 && n_harms < harm_bins.len() {
+                harm_bins[n_harms] = ((h as f32) * freq * n as f32 / sr).round() as usize;
+                n_harms += 1;
+                h += 2;
+            }
+            let audible_max_bin = (18_000.0_f32 * n as f32 / sr).round() as usize;
+            for k in 1..(n / 2) {
+                let is_harm = harm_bins[..n_harms].iter().any(|&hb| k.abs_diff(hb) <= 6);
+                if is_harm {
+                    continue;
+                }
+                let mut re = 0.0_f64;
+                let mut im = 0.0_f64;
+                let w_step = core::f64::consts::TAU * k as f64 / n as f64;
+                for (i, &s) in buf.iter().enumerate() {
+                    let xw = core::f64::consts::TAU * i as f64 / n as f64;
+                    let win = 0.35875
+                        - 0.48829 * xw.cos()
+                        + 0.14128 * (2.0 * xw).cos()
+                        - 0.01168 * (3.0 * xw).cos();
+                    let x = s as f64 * win;
+                    let ang = w_step * i as f64;
+                    re += x * ang.cos();
+                    im -= x * ang.sin();
+                }
+                let pwr = re * re + im * im;
+                full_power += pwr;
+                if k <= audible_max_bin {
+                    audible_power += pwr;
+                }
+            }
+            (full_power, audible_power)
+        };
+
+        let (naive_full, naive_aud) = measure_alias_power(&naive_buf);
+        let (blamp_full, blamp_aud) = measure_alias_power(&blamp_buf);
+        let full_supp_db = 10.0 * (naive_full / blamp_full.max(1e-30)).log10();
+        let aud_supp_db = 10.0 * (naive_aud / blamp_aud.max(1e-30)).log10();
+        assert!(
+            full_supp_db > 12.0 && aud_supp_db > 15.0,
+            "PolyBLAMP triangle should suppress aliasing (>12 dB full-band, >15 dB <18 kHz), \
+             got full={full_supp_db:.2} dB, audible={aud_supp_db:.2} dB"
+        );
     }
 }

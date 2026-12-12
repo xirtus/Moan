@@ -27,6 +27,7 @@ use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKin
 use crate::freyja_presets::{FREYJA_FACTORY_PRESETS, FREYJA_FACTORY_PRESET_COUNT};
 use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
+use crate::simd_core::VoiceSleepGate;
 use crate::smoother::Smoother;
 
 pub const FREYJA_MAX_VOICES: usize = 16;
@@ -833,6 +834,7 @@ struct VoiceFilter {
     svf: CytomicSvf,
     formant_a: CytomicSvf,
     formant_b: CytomicSvf,
+    formant_c: CytomicSvf,
     comb_buf: [f32; COMB_BUF_LEN],
     comb_idx: usize,
     comb_lp: f32,
@@ -846,6 +848,7 @@ impl VoiceFilter {
             svf: CytomicSvf::new(),
             formant_a: CytomicSvf::new(),
             formant_b: CytomicSvf::new(),
+            formant_c: CytomicSvf::new(),
             comb_buf: [0.0; COMB_BUF_LEN],
             comb_idx: 0,
             comb_lp: 0.0,
@@ -858,10 +861,20 @@ impl VoiceFilter {
         self.svf.clear();
         self.formant_a.clear();
         self.formant_b.clear();
+        self.formant_c.clear();
         self.comb_buf.fill(0.0);
         self.comb_idx = 0;
         self.comb_lp = 0.0;
         self.ring_phase = 0.0;
+    }
+
+    /// Unconditionally stable TPT trapezoidal 1-pole integrator (`cap_g = g / (1 + g)`).
+    #[inline]
+    fn tpt_stage(u: f32, s: &mut f32, cap_g: f32) -> f32 {
+        let v = (u - *s) * cap_g;
+        let y = v + *s;
+        *s = y + v;
+        y
     }
 
     #[inline]
@@ -880,38 +893,67 @@ impl VoiceFilter {
             x
         };
         let fc = cutoff_hz.clamp(25.0, sr * 0.43);
-        let r = reso.clamp(0.0, 0.96);
+        let r = reso.clamp(0.0, 0.98);
 
         match spec.mode {
             FreyjaFilterMode::Bypass => xin,
             FreyjaFilterMode::Ladder24 => {
-                let g = (1.0 - (-TAU * fc / sr).exp()).clamp(0.001, 0.82);
-                let fb = r * 3.6;
-                let u = fast_tanh(xin - fb * self.ladder[3]);
-                self.ladder[0] += g * (u - self.ladder[0]);
-                self.ladder[1] += g * (self.ladder[0] - self.ladder[1]);
-                self.ladder[2] += g * (self.ladder[1] - self.ladder[2]);
-                self.ladder[3] += g * (self.ladder[2] - self.ladder[3]);
-                self.ladder[3] * (1.0 + r * 0.65)
+                // 4-pole ZDF/TPT ladder with algebraic zero-delay feedback & thermal saturation
+                let g = (PI * fc / sr).tan().clamp(1e-4, 8.0);
+                let cap_g = g / (1.0 + g);
+                let one_m_g = 1.0 - cap_g;
+                let g2 = cap_g * cap_g;
+                let g3 = g2 * cap_g;
+                let g4 = g2 * g2;
+                let k = r * 3.92;
+                let s_sum = one_m_g
+                    * (g3 * self.ladder[0]
+                        + g2 * self.ladder[1]
+                        + cap_g * self.ladder[2]
+                        + self.ladder[3]);
+                let u = fast_tanh((xin - k * s_sum) / (1.0 + k * g4));
+                let y0 = Self::tpt_stage(u, &mut self.ladder[0], cap_g);
+                let y1 = Self::tpt_stage(y0, &mut self.ladder[1], cap_g);
+                let y2 = Self::tpt_stage(y1, &mut self.ladder[2], cap_g);
+                let y3 = Self::tpt_stage(y2, &mut self.ladder[3], cap_g);
+                y3 * (1.0 + r * 0.65)
             }
             FreyjaFilterMode::Ladder12 => {
-                let g = (1.0 - (-TAU * fc / sr).exp()).clamp(0.001, 0.85);
-                let fb = r * 2.4;
-                let u = fast_tanh(xin - fb * self.ladder[1]);
-                self.ladder[0] += g * (u - self.ladder[0]);
-                self.ladder[1] += g * (self.ladder[0] - self.ladder[1]);
-                self.ladder[1] * (1.0 + r * 0.4)
+                // 2-pole ZDF/TPT ladder with algebraic zero-delay feedback & thermal saturation
+                let g = (PI * fc / sr).tan().clamp(1e-4, 8.0);
+                let cap_g = g / (1.0 + g);
+                let one_m_g = 1.0 - cap_g;
+                let g2 = cap_g * cap_g;
+                let k = r * 3.5;
+                let s_sum = one_m_g * (cap_g * self.ladder[0] + self.ladder[1]);
+                let u = fast_tanh((xin - k * s_sum) / (1.0 + k * g2));
+                let y0 = Self::tpt_stage(u, &mut self.ladder[0], cap_g);
+                let y1 = Self::tpt_stage(y0, &mut self.ladder[1], cap_g);
+                y1 * (1.0 + r * 0.5)
             }
             FreyjaFilterMode::DiodeLadder => {
-                // Asymmetric diode-style 4-pole ladder with tighter feedback
-                let g = (1.0 - (-TAU * fc / sr).exp()).clamp(0.001, 0.80);
-                let fb = r * 3.85;
-                let u = fast_tanh((xin - fb * self.ladder[3]) * 1.25 + 0.05) - 0.05;
-                self.ladder[0] += g * (u - self.ladder[0]);
-                self.ladder[1] += g * (fast_tanh(self.ladder[0]) - self.ladder[1]);
-                self.ladder[2] += g * (self.ladder[1] - self.ladder[2]);
-                self.ladder[3] += g * (self.ladder[2] - self.ladder[3]);
-                self.ladder[3] * (1.0 + r * 0.8)
+                // Asymmetric diode-style 4-pole ZDF/TPT ladder with zero-DC-offset thermal drive
+                const BIAS: f32 = 0.05;
+                const BIAS_TANH: f32 = 0.049_958_374;
+                let g = (PI * fc / sr).tan().clamp(1e-4, 8.0);
+                let cap_g = g / (1.0 + g);
+                let one_m_g = 1.0 - cap_g;
+                let g2 = cap_g * cap_g;
+                let g3 = g2 * cap_g;
+                let g4 = g2 * g2;
+                let k = r * 3.92;
+                let s_sum = one_m_g
+                    * (g3 * self.ladder[0]
+                        + g2 * self.ladder[1]
+                        + cap_g * self.ladder[2]
+                        + self.ladder[3]);
+                let u_lin = (xin - k * s_sum) / (1.0 + k * g4);
+                let u = fast_tanh(u_lin * 1.25 + BIAS) - BIAS_TANH;
+                let y0 = Self::tpt_stage(u, &mut self.ladder[0], cap_g);
+                let y1 = Self::tpt_stage(fast_tanh(y0), &mut self.ladder[1], cap_g);
+                let y2 = Self::tpt_stage(y1, &mut self.ladder[2], cap_g);
+                let y3 = Self::tpt_stage(y2, &mut self.ladder[3], cap_g);
+                y3 * (1.0 + r * 0.8)
             }
             FreyjaFilterMode::SvkLowpass => {
                 let q = 0.707 + r * 10.0;
@@ -926,19 +968,23 @@ impl VoiceFilter {
                 self.svf.process(xin, fc, q, SvfMode::Hp12, sr)
             }
             FreyjaFilterMode::Formant => {
-                // Vowel A / E / I / O / U dual-formant morph
+                // Vowel A / E / I / O / U 3-band formant morph (F1, F2, F3)
                 const F1: [f32; 5] = [730.0, 530.0, 270.0, 570.0, 300.0];
                 const F2: [f32; 5] = [1090.0, 1840.0, 2290.0, 840.0, 870.0];
+                const F3: [f32; 5] = [2440.0, 2480.0, 3010.0, 2410.0, 2240.0];
                 let vp = spec.vowel_pos.clamp(0.0, 1.0) * 4.0;
                 let idx = (vp.floor() as usize).min(3);
                 let frac = vp - idx as f32;
                 let shift = (fc / 1000.0).clamp(0.35, 3.0);
-                let f1 = (F1[idx] + frac * (F1[idx + 1] - F1[idx])) * shift;
-                let f2 = (F2[idx] + frac * (F2[idx + 1] - F2[idx])) * shift;
+                let max_f = sr * 0.43;
+                let f1 = ((F1[idx] + frac * (F1[idx + 1] - F1[idx])) * shift).clamp(80.0, max_f);
+                let f2 = ((F2[idx] + frac * (F2[idx + 1] - F2[idx])) * shift).clamp(80.0, max_f);
+                let f3 = ((F3[idx] + frac * (F3[idx + 1] - F3[idx])) * shift).clamp(80.0, max_f);
                 let q = 3.0 + r * 8.0;
                 let b1 = self.formant_a.process(xin, f1, q, SvfMode::Bp12, sr);
                 let b2 = self.formant_b.process(xin, f2, q, SvfMode::Bp12, sr);
-                (b1 + 0.75 * b2) * 1.8
+                let b3 = self.formant_c.process(xin, f3, q * 1.15, SvfMode::Bp12, sr);
+                (b1 + 0.72 * b2 + 0.45 * b3) * 1.65
             }
             FreyjaFilterMode::Comb => {
                 let delay_samps = (sr / fc.max(60.0)).clamp(2.0, (COMB_BUF_LEN - 4) as f32);
@@ -948,7 +994,10 @@ impl VoiceFilter {
                 let i1 = self.comb_idx.wrapping_sub(fl as usize + 1) & COMB_BUF_MASK;
                 let delayed =
                     self.comb_buf[i0] + frac * (self.comb_buf[i1] - self.comb_buf[i0]);
-                self.comb_lp = 0.7 * delayed + 0.3 * self.comb_lp;
+                // Sample-rate-invariant 1-pole HF damping (~9.2 kHz cutoff)
+                let damp_hz = 9200.0_f32.min(sr * 0.45);
+                let lp_a = (-TAU * damp_hz / sr).exp().clamp(0.0, 0.999);
+                self.comb_lp = (1.0 - lp_a) * delayed + lp_a * self.comb_lp;
                 let fb = (r * 0.88).clamp(0.0, 0.88);
                 let v = fast_tanh(xin + fb * self.comb_lp);
                 self.comb_buf[self.comb_idx] = v;
@@ -972,6 +1021,7 @@ impl VoiceFilter {
 #[derive(Clone)]
 struct FreyjaVoice {
     active: bool,
+    sleep_gate: VoiceSleepGate,
     note: u8,
     velocity: f32,
     age: u64,
@@ -989,8 +1039,11 @@ struct FreyjaVoice {
 
 impl FreyjaVoice {
     fn new(voice_idx: usize) -> Self {
+        let mut sleep_gate = VoiceSleepGate::from_hold_ms(20.0, 48_000.0);
+        sleep_gate.sleep_now();
         Self {
             active: false,
+            sleep_gate,
             note: 60,
             velocity: 0.0,
             age: 0,
@@ -1007,8 +1060,17 @@ impl FreyjaVoice {
         }
     }
 
+    fn set_sample_rate(&mut self, sr: f32) {
+        let was_asleep = self.sleep_gate.is_asleep();
+        self.sleep_gate = VoiceSleepGate::from_hold_ms(20.0, sr);
+        if was_asleep {
+            self.sleep_gate.sleep_now();
+        }
+    }
+
     fn reset(&mut self, voice_idx: usize) {
         self.active = false;
+        self.sleep_gate.sleep_now();
         self.velocity = 0.0;
         self.age = 0;
         for (i, osc) in self.oscs.iter_mut().enumerate() {
@@ -1035,8 +1097,9 @@ impl FreyjaVoice {
         glide: f32,
         voice_idx: usize,
     ) {
-        let was_active = self.active;
+        let was_active = self.active && !self.sleep_gate.is_asleep();
         self.active = true;
+        self.sleep_gate.wake();
         self.note = note;
         self.velocity = velocity.clamp(0.05, 1.0);
         self.age = age;
@@ -1513,8 +1576,20 @@ impl SympFreyjaEngine {
             dc_l: SrDcBlocker::new(sr, 15.0),
             dc_r: SrDcBlocker::new(sr, 15.0),
         };
+        for v in engine.voices.iter_mut() {
+            v.set_sample_rate(sr);
+        }
         engine.reset();
         engine
+    }
+
+    /// Number of voices currently awake and rendering audio.
+    #[inline]
+    pub fn active_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|v| v.active && !v.sleep_gate.is_asleep())
+            .count()
     }
 
     /// Load an arbitrary `FreyjaPreset` (e.g. from `parse_odin_patch_bytes`). Zero-allocation.
@@ -1534,7 +1609,7 @@ impl SympFreyjaEngine {
 
     fn alloc_voice(&mut self) -> usize {
         for (i, v) in self.voices.iter().enumerate() {
-            if !v.active {
+            if !v.active || v.sleep_gate.is_asleep() {
                 return i;
             }
         }
@@ -1689,12 +1764,14 @@ impl SympFreyjaEngine {
         let mut sum_r = 0.0_f32;
 
         for voice in self.voices.iter_mut() {
-            if !voice.active {
+            if !voice.active || voice.sleep_gate.is_asleep() {
+                voice.active = false;
                 continue;
             }
             let e1 = voice.envs[0].next(&self.preset.envs[0], sr);
             if !voice.envs[0].is_active() {
                 voice.active = false;
+                voice.sleep_gate.sleep_now();
                 continue;
             }
             let e2 = voice.envs[1].next(&self.preset.envs[1], sr);
@@ -1820,10 +1897,21 @@ impl SympFreyjaEngine {
             }
 
             let amp = e1 * (0.35 + 0.65 * voice.velocity) * (1.0 + amp_mod).clamp(0.0, 2.0) * unison_scale;
+            let out_sample = v_sig * amp;
+            if voice.envs[0].stage == 1 {
+                voice.sleep_gate.wake();
+            } else if voice.envs[0].stage == 4 || e1 <= 1e-4 {
+                if !voice.sleep_gate.update_sample(out_sample) {
+                    voice.active = false;
+                    continue;
+                }
+            } else if out_sample.abs() > voice.sleep_gate.threshold() {
+                voice.sleep_gate.wake();
+            }
             let pan = (self.preset.amp_pan + voice.pan_offset + pan_mod).clamp(-1.0, 1.0);
             let angle = (pan + 1.0) * 0.25 * PI;
-            sum_l += v_sig * amp * angle.cos();
-            sum_r += v_sig * amp * angle.sin();
+            sum_l += out_sample * angle.cos();
+            sum_r += out_sample * angle.sin();
         }
 
         let mut l = sum_l * 0.48;
@@ -2086,6 +2174,9 @@ impl SympInstrument for SympFreyjaEngine {
 
     fn set_sample_rate(&mut self, sr: f32) {
         self.sample_rate = sr.max(8000.0);
+        for v in self.voices.iter_mut() {
+            v.set_sample_rate(self.sample_rate);
+        }
         self.fil1_cut_smooth.set_time_ms(8.0, self.sample_rate);
         self.fil2_cut_smooth.set_time_ms(8.0, self.sample_rate);
         self.xy_x_smooth.set_time_ms(10.0, self.sample_rate);
@@ -2730,5 +2821,183 @@ mod tests {
         assert!(rms48 > 1e-3 && rms96 > 1e-3, "Expected audible output: rms48={rms48}, rms96={rms96}");
         let ratio = (rms48 / rms96).max(rms96 / rms48);
         assert!(ratio < 2.0, "Sample rate RMS diverged too far: rms48={rms48}, rms96={rms96}");
+    }
+
+    #[test]
+    fn zdf_ladders_stable_at_extreme_cutoff_and_max_resonance() {
+        let modes = [
+            FreyjaFilterMode::Ladder24,
+            FreyjaFilterMode::Ladder12,
+            FreyjaFilterMode::DiodeLadder,
+        ];
+        let sample_rates = [48_000.0_f32, 96_000.0_f32];
+
+        for mode in modes {
+            for sr in sample_rates {
+                let mut filt = VoiceFilter::new();
+                let mut spec = FreyjaFilterSpec::default_lp();
+                spec.mode = mode;
+                spec.cutoff_hz = 18_000.0;
+                spec.reso = 0.98;
+                spec.saturation = 0.85;
+
+                let mut peak = 0.0_f32;
+                let mut energy = 0.0_f32;
+                // Drive with impulse + high-amplitude multi-tone + silence tail
+                let total = (sr * 0.08) as usize;
+                for n in 0..total {
+                    let x = if n == 0 {
+                        1.0
+                    } else if n < total / 2 {
+                        let t = n as f32 / sr;
+                        0.7 * (TAU * 440.0 * t).sin() + 0.5 * (TAU * 7300.0 * t).sin()
+                    } else {
+                        0.0
+                    };
+                    let y = filt.process(x, &spec, 18_000.0, 0.98, sr);
+                    assert!(
+                        y.is_finite(),
+                        "Non-finite output for {mode:?} at sr={sr}, n={n}: y={y}"
+                    );
+                    assert!(
+                        y.abs() <= 4.0,
+                        "Unbounded output for {mode:?} at sr={sr}, n={n}: y={y}"
+                    );
+                    peak = peak.max(y.abs());
+                    energy += y * y;
+                }
+                assert!(
+                    peak > 0.05 && energy > 1e-2,
+                    "Expected audible response for {mode:?} at sr={sr}: peak={peak}"
+                );
+                // Verify silence tail does not blow up
+                let tail_y = filt.process(0.0, &spec, 18_000.0, 0.98, sr);
+                assert!(
+                    tail_y.is_finite() && tail_y.abs() < 2.0,
+                    "Silence tail unstable for {mode:?} at sr={sr}: tail_y={tail_y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn comb_damping_sample_rate_invariant_48k_vs_96k() {
+        let mut spec = FreyjaFilterSpec::default_lp();
+        spec.mode = FreyjaFilterMode::Comb;
+        spec.cutoff_hz = 440.0;
+        spec.reso = 0.85;
+        spec.saturation = 0.0;
+
+        let run_comb_rms = |sr: f32| -> (f32, f32) {
+            let mut filt = VoiceFilter::new();
+            let dur_s = 0.06_f32;
+            let total = (sr * dur_s) as usize;
+            let mid = total / 2;
+            let mut early_e = 0.0_f32;
+            let mut late_e = 0.0_f32;
+            // Excite with a band-limited 2 ms burst so both 48k and 96k receive identical energy
+            let burst_len = (sr * 0.002) as usize;
+            for n in 0..total {
+                let x = if n < burst_len {
+                    let t = n as f32 / sr;
+                    let win = 0.5 * (1.0 - (TAU * n as f32 / burst_len as f32).cos());
+                    win * (0.5 * (TAU * 1200.0 * t).sin() + 0.5 * (TAU * 5500.0 * t).sin())
+                } else {
+                    0.0
+                };
+                let y = filt.process(x, &spec, 440.0, 0.85, sr);
+                assert!(y.is_finite() && y.abs() <= 2.5, "Comb unstable at sr={sr}: y={y}");
+                if n >= burst_len && n < mid {
+                    early_e += y * y;
+                } else if n >= mid {
+                    late_e += y * y;
+                }
+            }
+            let early_rms = (early_e / (mid - burst_len) as f32).sqrt();
+            let late_rms = (late_e / (total - mid) as f32).sqrt();
+            (early_rms, late_rms)
+        };
+
+        let (e48, l48) = run_comb_rms(48_000.0);
+        let (e96, l96) = run_comb_rms(96_000.0);
+        assert!(e48 > 1e-3 && e96 > 1e-3, "Expected comb ring: e48={e48}, e96={e96}");
+        assert!(l48 > 1e-4 && l96 > 1e-4, "Expected comb tail: l48={l48}, l96={l96}");
+
+        // Compare late/early decay ratio between 48 kHz and 96 kHz (sample-rate invariance)
+        let decay48 = l48 / e48;
+        let decay96 = l96 / e96;
+        let ratio = (decay48 / decay96).max(decay96 / decay48);
+        assert!(
+            ratio < 1.25,
+            "Comb damping diverged between 48k and 96k: decay48={decay48:.4}, decay96={decay96:.4}, ratio={ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn formant_three_band_vowel_morph_finite_and_distinct() {
+        for sr in [48_000.0_f32, 96_000.0_f32] {
+            let mut rms_by_vowel = [0.0_f32; 5];
+            for (v_idx, &vp) in [0.0_f32, 0.25, 0.5, 0.75, 1.0].iter().enumerate() {
+                let mut filt = VoiceFilter::new();
+                let mut spec = FreyjaFilterSpec::default_lp();
+                spec.mode = FreyjaFilterMode::Formant;
+                spec.vowel_pos = vp;
+                spec.cutoff_hz = 1000.0;
+                spec.reso = 0.5;
+                let mut e = 0.0_f32;
+                let n_samps = (sr * 0.02) as usize;
+                for n in 0..n_samps {
+                    let t = n as f32 / sr;
+                    // Rich harmonic source (saw-like sum up to 3.5 kHz) to excite F1, F2, F3
+                    let x = 0.4 * (TAU * 300.0 * t).sin()
+                        + 0.35 * (TAU * 1200.0 * t).sin()
+                        + 0.35 * (TAU * 2500.0 * t).sin();
+                    let y = filt.process(x, &spec, 1000.0, 0.5, sr);
+                    assert!(y.is_finite() && y.abs() < 6.0);
+                    e += y * y;
+                }
+                rms_by_vowel[v_idx] = (e / n_samps as f32).sqrt();
+                assert!(rms_by_vowel[v_idx] > 0.05);
+            }
+            // Different vowels must yield measurably different responses
+            let min_r = rms_by_vowel.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_r = rms_by_vowel.iter().copied().fold(0.0_f32, f32::max);
+            assert!(max_r > min_r * 1.05, "Formant vowels too similar at sr={sr}: {rms_by_vowel:?}");
+        }
+    }
+
+    #[test]
+    fn voice_sleep_gate_puts_silent_voices_to_sleep() {
+        let mut engine = Box::new(SympFreyjaEngine::new(48_000.0));
+        let mut preset = FreyjaPreset::init();
+        preset.envs[0] = FreyjaEnvSpec::new(0.002, 0.02, 0.0, 0.01); // Zero-sustain pluck
+        preset.reverb_on = false;
+        preset.delay_on = false;
+        engine.load_custom_preset(preset);
+
+        assert_eq!(engine.active_voice_count(), 0);
+
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 60,
+                velocity: 0.9,
+            },
+        }];
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+        engine.process(&note_on, &mut l, &mut r);
+        assert_eq!(engine.active_voice_count(), 1);
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected audible attack");
+
+        // Render ~250 ms without NoteOff; zero-sustain pluck must decay and sleep automatically
+        for _ in 0..48 {
+            engine.process(&[], &mut l, &mut r);
+        }
+        assert_eq!(
+            engine.active_voice_count(),
+            0,
+            "Zero-sustain voice should be gated asleep after decay"
+        );
     }
 }

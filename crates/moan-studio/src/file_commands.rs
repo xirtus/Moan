@@ -566,6 +566,7 @@ mod tests {
             sync: None,
             bounce: None,
             region_bounce: None,
+            freeze_bounce: None,
             path: None,
             last_title: "Moan Studio".into(),
             native_menu: None,

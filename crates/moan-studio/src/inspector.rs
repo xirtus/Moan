@@ -877,29 +877,126 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
             false,
         );
         y += ROW_H;
-        if audio {
-            label(&g, left, y, tr("Freeze Mode:"), false);
-            popup(
+        let freezable = p.tracks[ti].is_freezable();
+        if freezable {
+            let is_frozen = p.tracks[ti].frozen;
+            let freeze_mode = p.tracks[ti].freeze_mode;
+            label(&g, left, y, tr("Freeze Mode:"), !is_frozen);
+            if let Some(resp) = popup(
                 ui,
                 &g,
                 Rect::from_min_size(pos2(vx, y + 2.0), vec2(vw, ROW_H - 4.0)),
                 "freeze",
-                tr("Pre Fader"),
-                false,
-            );
+                tr(freeze_mode.label()),
+                !is_frozen,
+            ) {
+                egui::Popup::menu(&resp).show(|ui| {
+                    for mode in crate::model::FreezeMode::ALL {
+                        if ui
+                            .selectable_label(freeze_mode == mode, tr(mode.label()))
+                            .clicked()
+                        {
+                            p.tracks[ti].freeze_mode = mode;
+                            ui.close();
+                        }
+                    }
+                });
+            }
             y += ROW_H;
+
+            let can_toggle_freeze = !s.bouncing && (is_frozen || !p.tracks[ti].regions.is_empty());
+            label(&g, left, y, "Freeze:", can_toggle_freeze);
+            let btn_r = Rect::from_min_size(pos2(vx, y + 2.0), vec2(vw, ROW_H - 4.0));
+            let fill = if is_frozen {
+                Color32::from_rgb(0x1e, 0x5c, 0x8a)
+            } else if can_toggle_freeze {
+                Color32::from_gray(0x3a)
+            } else {
+                Color32::from_gray(0x28)
+            };
+            let stroke = if is_frozen {
+                Color32::from_rgb(0x4c, 0xb0, 0xf0)
+            } else {
+                Color32::from_gray(0x52)
+            };
+            g.rect_filled(btn_r, 3.0, fill);
+            g.rect_stroke(btn_r, 3.0, Stroke::new(1.0, stroke), StrokeKind::Inside);
+            g.text(
+                btn_r.center(),
+                Align2::CENTER_CENTER,
+                if is_frozen { "Unfreeze" } else { "Freeze" },
+                FontId::proportional(10.5),
+                if can_toggle_freeze {
+                    Color32::WHITE
+                } else {
+                    TEXT_DIM
+                },
+            );
+            if can_toggle_freeze
+                && ui
+                    .interact(btn_r, id("freeze_toggle"), Sense::click())
+                    .clicked()
+            {
+                s.freeze_track_cmd = Some(ti);
+            }
+            y += ROW_H;
+        }
+        if audio {
             label(&g, left, y, tr("Q-Reference:"), false);
             checkbox(ui, &g, pos2(vx, y), "qref", true, false);
             y += ROW_H;
-            label(&g, left, y, tr("Flex Mode:"), false);
-            popup(
+            let has_audio_regions = p.tracks[ti].regions.iter().any(|r| r.audio.is_some());
+            let current_flex = p.tracks[ti]
+                .regions
+                .iter()
+                .find_map(|r| r.audio.as_ref().and_then(|a| a.flex.as_ref()).map(|f| f.mode));
+            let flex_text = current_flex
+                .map(crate::flex_edit::mode_label)
+                .unwrap_or_else(|| tr("Off"));
+            label(&g, left, y, tr("Flex Mode:"), has_audio_regions);
+            if let Some(resp) = popup(
                 ui,
                 &g,
                 Rect::from_min_size(pos2(vx, y + 2.0), vec2(vw, ROW_H - 4.0)),
                 "flex",
-                tr("Off"),
-                false,
-            );
+                flex_text,
+                has_audio_regions,
+            ) {
+                egui::Popup::menu(&resp).show(|ui| {
+                    if ui
+                        .selectable_label(current_flex.is_none(), tr("Off"))
+                        .clicked()
+                    {
+                        let n = p.tracks[ti].regions.len();
+                        for ri in 0..n {
+                            crate::flex_edit::remove(p, ti, ri, ui.ctx());
+                        }
+                        ui.close();
+                    }
+                    for mode in [
+                        prowave_engine::FlexMode::Slicing,
+                        prowave_engine::FlexMode::Rhythmic,
+                        prowave_engine::FlexMode::Monophonic,
+                        prowave_engine::FlexMode::Polyphonic,
+                        prowave_engine::FlexMode::Speed,
+                        prowave_engine::FlexMode::Tempophone,
+                    ] {
+                        if ui
+                            .selectable_label(
+                                current_flex == Some(mode),
+                                crate::flex_edit::mode_label(mode),
+                            )
+                            .clicked()
+                        {
+                            let n = p.tracks[ti].regions.len();
+                            for ri in 0..n {
+                                crate::flex_edit::set_mode(p, ti, ri, mode);
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            }
             y += ROW_H;
         } else {
             let external = p.tracks[ti].kind == TrackKind::ExternalMidi;
@@ -1511,5 +1608,29 @@ mod tests {
                 "drawing the rows changes nothing"
             );
         }
+    }
+
+    #[test]
+    fn inspector_freeze_controls_render_for_unfrozen_and_frozen_tracks() {
+        let mut p = Project::demo();
+        p.selected_track = 0;
+        let mut s = UiState::new();
+        s.inspector.region_open = false;
+        s.inspector.track_open = true;
+        let mut h = crate::ui_test::Harness::new(260.0, 900.0);
+        for _ in 0..2 {
+            h.frame(vec![], |ui| {
+                show(ui, &mut p, &mut s, &Meters::default());
+            });
+        }
+        assert_eq!(p.tracks[0].freeze_mode, crate::model::FreezeMode::PreFader);
+        assert!(!p.tracks[0].frozen);
+
+        p.tracks[0].freeze_mode = crate::model::FreezeMode::SourceOnly;
+        p.tracks[0].frozen = true;
+        h.frame(vec![], |ui| {
+            show(ui, &mut p, &mut s, &Meters::default());
+        });
+        assert!(p.tracks[0].frozen);
     }
 }

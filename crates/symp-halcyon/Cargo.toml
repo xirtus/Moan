@@ -1,0 +1,13 @@
+[package]
+name = "symp-halcyon"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SYMP Halcyon: pure-Rust two-DCO, 24 dB/oct polysynth with stereo BBD chorus and 59-byte tone SysEx import (clean-room, behaviour-only design)"
+
+[dependencies]
+symp-model = { path = "../symp-model" }
+
+[features]
+default = ["std"]
+std = ["symp-model/std"]

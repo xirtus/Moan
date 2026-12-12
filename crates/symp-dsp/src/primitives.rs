@@ -7,6 +7,7 @@
 //! - Unconditionally stable Cytomic/Simper TPT ZDF-SVF (`CytomicSvf`)
 //! - Band-limited `PolyBlepOsc` and sample-rate-scaled Modulated All-Pass `PlateReverb`
 
+use alloc::{boxed::Box, vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
@@ -217,13 +218,21 @@ impl PolyBlepOsc {
 }
 
 /// Sample-rate-invariant Modulated All-Pass Plate Reverb (Dattorro-style figure-8 tank).
-/// Fixed power-of-two ring buffers (zero heap allocations, supports up to 192 kHz cleanly).
+/// Fixed power-of-two ring buffers heap-allocated once at construction (zero stack bloat,
+/// 100% zero-allocation inside `process()`, supports up to 192 kHz cleanly).
 const PLATE_BUF: usize = 16384; // > 85 ms even at 192 kHz
 const PLATE_MASK: usize = PLATE_BUF - 1;
 
+fn alloc_plate_buf() -> Box<[f32; PLATE_BUF]> {
+    vec![0.0_f32; PLATE_BUF]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
 #[derive(Clone)]
 struct PlateAllpass {
-    buf: [f32; PLATE_BUF],
+    buf: Box<[f32; PLATE_BUF]>,
     idx: usize,
     delay: usize,
 }
@@ -231,7 +240,7 @@ struct PlateAllpass {
 impl PlateAllpass {
     fn new(delay_samples: usize) -> Self {
         Self {
-            buf: [0.0; PLATE_BUF],
+            buf: alloc_plate_buf(),
             idx: 0,
             delay: delay_samples.clamp(4, PLATE_BUF - 8),
         }
@@ -259,14 +268,14 @@ impl PlateAllpass {
 
 #[derive(Clone)]
 struct PlateDelay {
-    buf: [f32; PLATE_BUF],
+    buf: Box<[f32; PLATE_BUF]>,
     idx: usize,
 }
 
 impl PlateDelay {
     fn new() -> Self {
         Self {
-            buf: [0.0; PLATE_BUF],
+            buf: alloc_plate_buf(),
             idx: 0,
         }
     }
@@ -401,5 +410,28 @@ impl PlateReverb {
         let out_r = 0.55 * self.tank_d_r.read_linear(self.tank_len_r * 0.29)
             + 0.45 * self.tank_d_l.read_linear(self.tank_len_l * 0.71);
         (out_l, out_r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plate_reverb_is_heap_backed_and_small_on_stack() {
+        assert!(
+            core::mem::size_of::<PlateReverb>() < 512,
+            "PlateReverb should be small on stack (boxed delay buffers), got {} bytes",
+            core::mem::size_of::<PlateReverb>()
+        );
+        let mut rev = PlateReverb::new(48_000.0);
+        let mut energy = 0.0_f32;
+        for i in 0..4096 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let (l, r) = rev.process(x, x, 0.7, 0.3);
+            assert!(l.is_finite() && r.is_finite());
+            energy += l * l + r * r;
+        }
+        assert!(energy > 1e-3, "PlateReverb impulse response too quiet: {energy}");
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "symp-riptide-fx-chow"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP Riptide fx-chow module (Rust port of Surge XT code, GPL-3.0-or-later)"
+
+[features]
+default = ["std"]
+std = ["symp-riptide-core/std"]
+
+[dependencies]
+symp-riptide-core = { path = "../core", default-features = false }

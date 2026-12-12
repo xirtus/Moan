@@ -33,7 +33,181 @@ const PANEL_BG: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x20);
 const TOOLBAR_BG: Color32 = Color32::from_rgb(0x21, 0x21, 0x25);
 const ROW_WHITE: Color32 = Color32::from_rgb(0x18, 0x18, 0x1c);
 const ROW_BLACK: Color32 = Color32::from_rgb(0x12, 0x12, 0x15);
+const ROW_SCALE_ROOT: Color32 = Color32::from_rgb(0x24, 0x2b, 0x38);
+const ROW_SCALE_IN_WHITE: Color32 = Color32::from_rgb(0x1e, 0x21, 0x2a);
+const ROW_SCALE_IN_BLACK: Color32 = Color32::from_rgb(0x19, 0x1b, 0x23);
+const ROW_SCALE_OUT: Color32 = Color32::from_rgb(0x10, 0x10, 0x13);
 const NOTE_SEL: Color32 = Color32::from_rgb(0xff, 0xd8, 0x7a);
+
+/// Musical scales supported by Piano Roll scale highlighting and scale lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scale {
+    Major,
+    Minor,
+    Dorian,
+    Mixolydian,
+    MajorPentatonic,
+    MinorPentatonic,
+    Chromatic,
+}
+
+impl Scale {
+    /// Maps an index into `note_edit::MODES` to a `Scale`.
+    pub fn from_mode_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Major,
+            1 => Self::Minor,
+            2 => Self::Dorian,
+            3 => Self::Mixolydian,
+            4 => Self::MajorPentatonic,
+            5 => Self::MinorPentatonic,
+            6 => Self::Chromatic,
+            _ => Self::Major,
+        }
+    }
+
+    /// Semitone offsets from the root (0..12) that belong to this scale.
+    pub fn offsets(self) -> &'static [u8] {
+        let idx = match self {
+            Self::Major => 0,
+            Self::Minor => 1,
+            Self::Dorian => 2,
+            Self::Mixolydian => 3,
+            Self::MajorPentatonic => 4,
+            Self::MinorPentatonic => 5,
+            Self::Chromatic => 6,
+        };
+        MODES[idx].1
+    }
+
+    /// Returns true if `pitch` belongs to this scale rooted at `root` (0..12).
+    pub fn contains(self, pitch: u8, root: u8) -> bool {
+        let pc = (pitch as i32 - (root % 12) as i32).rem_euclid(12) as u8;
+        self.offsets().contains(&pc)
+    }
+}
+
+/// Snaps `pitch` (0..=127) to the nearest pitch in `scale` rooted at `root` (0..12),
+/// resolving equidistant ties downward.
+pub fn snap_pitch_to_scale(pitch: u8, root: u8, scale: Scale) -> u8 {
+    note_edit::scale_snap(pitch.min(127), root % 12, scale.offsets())
+}
+
+/// Steps `pitch` by one scale degree up (`dir > 0`) or down (`dir < 0`) within `scale`,
+/// staying inside `0..=127`.
+fn step_pitch_in_scale(pitch: u8, dir: i32, root: u8, scale: Scale) -> u8 {
+    let mut p = pitch as i32;
+    let step = dir.signum();
+    if step == 0 {
+        return pitch;
+    }
+    loop {
+        p += step;
+        if !(0..=127).contains(&p) {
+            return pitch;
+        }
+        if scale.contains(p as u8, root) {
+            return p as u8;
+        }
+    }
+}
+
+/// Parses a project key name such as `"Cmaj"`, `"Ebmin"`, `"F#maj"`, or `"Cbmaj"` into
+/// `(root_pitch_class, Scale)`. Falls back to `(0, Scale::Major)` (C major).
+pub fn parse_project_key(key: &str) -> (u8, Scale) {
+    let (root_str, scale) = if let Some(r) = key.strip_suffix("min") {
+        (r, Scale::Minor)
+    } else if let Some(r) = key.strip_suffix("maj") {
+        (r, Scale::Major)
+    } else {
+        (key, Scale::Major)
+    };
+    let mut chars = root_str.chars();
+    let base: i32 = match chars.next() {
+        Some('C' | 'c') => 0,
+        Some('D' | 'd') => 2,
+        Some('E' | 'e') => 4,
+        Some('F' | 'f') => 5,
+        Some('G' | 'g') => 7,
+        Some('A' | 'a') => 9,
+        Some('B' | 'b') => 11,
+        _ => return (0, Scale::Major),
+    };
+    let acc: i32 = match chars.next() {
+        Some('#') => 1,
+        Some('b') => -1,
+        _ => 0,
+    };
+    ((base + acc).rem_euclid(12) as u8, scale)
+}
+
+/// A non-interactive ghost note from another visible, unmuted MIDI track, positioned in beats
+/// relative to the active region's start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GhostNote {
+    pub start: f32,
+    pub len: f32,
+    pub pitch: u8,
+    pub color: Color32,
+}
+
+/// Collects MIDI notes from other visible, unmuted MIDI/instrument tracks whose time span
+/// overlaps the active region `(active_track, active_region)`. Returned `start` values are
+/// relative to the active region's start beat.
+pub fn collect_ghost_notes(
+    p: &Project,
+    active_track: usize,
+    active_region: usize,
+) -> Vec<GhostNote> {
+    let Some(active) = p
+        .tracks
+        .get(active_track)
+        .and_then(|t| t.regions.get(active_region))
+    else {
+        return Vec::new();
+    };
+    let win_start = p.region_start_beats(active);
+    let win_end = p.region_end_beats(active);
+    if win_end <= win_start {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (ti, track) in p.tracks.iter().enumerate() {
+        if ti == active_track || track.mute || p.hidden_by_fold(ti) {
+            continue;
+        }
+        if !matches!(
+            track.kind,
+            TrackKind::Instrument | TrackKind::Drummer | TrackKind::ExternalMidi
+        ) {
+            continue;
+        }
+        for region in &track.regions {
+            if region.params.mute {
+                continue;
+            }
+            let r_start = p.region_start_beats(region);
+            let r_end = p.region_end_beats(region);
+            if r_end <= win_start || r_start >= win_end {
+                continue;
+            }
+            let transpose = region.params.transpose as i32;
+            for n in &region.notes {
+                let abs_start = r_start + n.start as f64;
+                let abs_end = abs_start + n.len as f64;
+                if abs_end > win_start && abs_start < win_end {
+                    out.push(GhostNote {
+                        start: (abs_start - win_start) as f32,
+                        len: n.len,
+                        pitch: (n.pitch as i32 + transpose).clamp(0, 127) as u8,
+                        color: track.color,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
 /// Logic's velocity colours for a note: green when soft, yellow, then red when hard.
 pub(crate) fn velocity_color(vel: u8) -> Color32 {
     let t = (vel as f32 / 127.0).clamp(0.0, 1.0);
@@ -102,6 +276,10 @@ enum Drag {
     },
 }
 
+/// Alias for `PianoView` used by callers referring to the Piano Roll view state.
+#[allow(dead_code)]
+pub type PianoRollView = PianoView;
+
 pub struct PianoView {
     tool: Tool,
     /// Pitch currently sounding because of the mouse (key press or note edit).
@@ -122,11 +300,29 @@ pub struct PianoView {
     swing: f32,
     scale_root: Option<u8>,
     scale_mode: usize,
+    /// Tint in-scale vs out-of-scale pitch rows using the active key/scale.
+    pub scale_highlight: bool,
+    /// Snap newly drawn and vertically dragged notes to the active scale.
+    pub scale_lock: bool,
+    /// Overlay non-interactive ghost notes from sibling MIDI tracks.
+    pub ghost_notes: bool,
     new_velocity: u8,
     drag: Drag,
     centered_for: Option<(usize, usize)>,
     /// Edits waiting for the mouse to be released before the engine song is rebuilt.
     dirty: bool,
+}
+
+impl PianoView {
+    /// Active `(root, scale)` for scale highlighting and scale lock: uses the Piano Roll
+    /// inspector's Scale Quantize setting when enabled, otherwise falls back to `project_key`.
+    pub fn active_scale(&self, project_key: &str) -> (u8, Scale) {
+        if let Some(root) = self.scale_root {
+            (root % 12, Scale::from_mode_index(self.scale_mode))
+        } else {
+            parse_project_key(project_key)
+        }
+    }
 }
 
 impl Default for PianoView {
@@ -147,6 +343,9 @@ impl Default for PianoView {
             swing: 0.0,
             scale_root: None,
             scale_mode: 0,
+            scale_highlight: true,
+            scale_lock: false,
+            ghost_notes: true,
             new_velocity: 100,
             drag: Drag::None,
             centered_for: None,
@@ -434,6 +633,22 @@ fn toolbar(
             v.fit = true;
             ui.close();
         }
+        ui.separator();
+        if ui
+            .selectable_label(v.scale_highlight, "Scale Highlighting")
+            .clicked()
+        {
+            v.scale_highlight = !v.scale_highlight;
+            ui.close();
+        }
+        if ui.selectable_label(v.scale_lock, "Scale Lock").clicked() {
+            v.scale_lock = !v.scale_lock;
+            ui.close();
+        }
+        if ui.selectable_label(v.ghost_notes, "Ghost Notes").clicked() {
+            v.ghost_notes = !v.ghost_notes;
+            ui.close();
+        }
         todo_item(ui, tr("Note Colors"));
     });
 
@@ -510,13 +725,81 @@ fn toolbar(
             }
         }
     });
+    let snap_label = tr("Snap:");
+    let snap_label_w = g
+        .layout_no_wrap(snap_label.into(), FontId::proportional(12.5), TEXT_DIM)
+        .size()
+        .x;
     g.text(
         pos2(snap_r.left() - 6.0, cy),
         Align2::RIGHT_CENTER,
-        tr("Snap:"),
+        snap_label,
         FontId::proportional(12.5),
         TEXT_DIM,
     );
+
+    // Scale Highlight, Scale Lock, and Ghost Notes toggles.
+    let mut tx = x + 64.0;
+    let snap_limit = snap_r.left() - snap_label_w - 14.0;
+    if tx + 10.0 < snap_limit {
+        g.line_segment(
+            [pos2(tx, cy - 8.0), pos2(tx, cy + 8.0)],
+            Stroke::new(1.0, Color32::from_gray(0x34)),
+        );
+        tx += 8.0;
+        let pill_font = FontId::proportional(11.5);
+        for (key, label, tip, flag) in [
+            (
+                "scale_hl",
+                "Scale",
+                "Highlight in-scale pitch rows",
+                &mut v.scale_highlight,
+            ),
+            (
+                "scale_lock",
+                "Lock",
+                "Snap drawn and dragged notes to the active scale",
+                &mut v.scale_lock,
+            ),
+            (
+                "ghost_notes",
+                "Ghosts",
+                "Show ghost notes from other visible MIDI tracks",
+                &mut v.ghost_notes,
+            ),
+        ] {
+            let tw = g
+                .layout_no_wrap(label.into(), pill_font.clone(), TEXT)
+                .size()
+                .x;
+            let w = (tw + 14.0).max(44.0);
+            let r = Rect::from_min_size(pos2(tx, cy - 10.0), vec2(w, 20.0));
+            if r.right() > snap_limit {
+                break;
+            }
+            let resp = ui
+                .interact(r, uid(key), Sense::click())
+                .on_hover_text(tip);
+            if *flag {
+                g.rect_filled(r, 4.0, BLUE);
+            } else if resp.hovered() {
+                g.rect_filled(r, 4.0, Color32::from_white_alpha(18));
+            } else {
+                g.rect_filled(r, 4.0, BTN_BG);
+            }
+            g.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                pill_font.clone(),
+                if *flag { Color32::WHITE } else { TEXT },
+            );
+            if resp.clicked() {
+                *flag = !*flag;
+            }
+            tx += w + 4.0;
+        }
+    }
 }
 
 fn small_q(ui: &Ui, g: &Painter, r: Rect, key: &str, enabled: bool) -> bool {
@@ -818,6 +1101,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
     );
 
     // ---- Grid background
+    let (active_root, active_scale) = v.active_scale(p.key);
     let gg = ui.painter_at(grid);
     gg.rect_filled(grid, 0.0, ROW_WHITE);
     let top_pitch = pitch_at(grid.top());
@@ -825,15 +1109,26 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
     for pitch in bottom_pitch..=top_pitch {
         let y = y_of(pitch);
         let row = Rect::from_min_size(pos2(grid.left(), y), vec2(grid.width(), key_h));
-        gg.rect_filled(
-            row,
-            0.0,
-            if is_black(pitch) {
-                ROW_BLACK
+        let row_color = if v.scale_highlight {
+            let in_scale = active_scale.contains(pitch as u8, active_root);
+            let is_root = (pitch - active_root as i32).rem_euclid(12) == 0;
+            if is_root {
+                ROW_SCALE_ROOT
+            } else if in_scale {
+                if is_black(pitch) {
+                    ROW_SCALE_IN_BLACK
+                } else {
+                    ROW_SCALE_IN_WHITE
+                }
             } else {
-                ROW_WHITE
-            },
-        );
+                ROW_SCALE_OUT
+            }
+        } else if is_black(pitch) {
+            ROW_BLACK
+        } else {
+            ROW_WHITE
+        };
+        gg.rect_filled(row, 0.0, row_color);
         if pitch % 12 == 0 {
             gg.line_segment(
                 [row.left_bottom(), row.right_bottom()],
@@ -979,10 +1274,15 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
                 }
                 None if v.tool == Tool::Pencil && beat >= 0.0 => {
                     let start = (beat / step).floor() * step;
+                    let pitch_u8 = if v.scale_lock {
+                        snap_pitch_to_scale(pitch as u8, active_root, active_scale)
+                    } else {
+                        pitch as u8
+                    };
                     notes.push(Note {
                         start,
                         len: step.max(0.0625),
-                        pitch: pitch as u8,
+                        pitch: pitch_u8,
                         vel: v.new_velocity,
                     });
                     let index = notes.len() - 1;
@@ -991,7 +1291,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
                     audition(
                         &mut s.audition,
                         &mut v.held,
-                        Some(pitch as u8),
+                        Some(pitch_u8),
                         v.new_velocity,
                         track_u8,
                     );
@@ -1020,7 +1320,12 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
                     let dp = pitch - anchor_pitch;
                     for &(i, start, pc) in orig {
                         notes[i].start = (start + delta).max(0.0);
-                        notes[i].pitch = (pc as i32 + dp).clamp(0, 127) as u8;
+                        let raw = (pc as i32 + dp).clamp(0, 127) as u8;
+                        notes[i].pitch = if v.scale_lock {
+                            snap_pitch_to_scale(raw, active_root, active_scale)
+                        } else {
+                            raw
+                        };
                     }
                 }
                 Drag::Resize { anchor_beat, orig } => {
@@ -1046,7 +1351,12 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
             } = &v.drag
             {
                 let first = orig.first().map(|o| o.2 as i32).unwrap_or(0);
-                let now_pitch = (first + pitch - anchor_pitch).clamp(0, 127) as u8;
+                let raw = (first + pitch - anchor_pitch).clamp(0, 127) as u8;
+                let now_pitch = if v.scale_lock {
+                    snap_pitch_to_scale(raw, active_root, active_scale)
+                } else {
+                    raw
+                };
                 audition(&mut s.audition, &mut v.held, Some(now_pitch), 100, track_u8);
             }
         }
@@ -1086,17 +1396,22 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
                     let (beat, pitch) = (beat_at(pt.x), pitch_at(pt.y));
                     if beat >= 0.0 {
                         let start = (beat / step).floor() * step;
+                        let pitch_u8 = if v.scale_lock {
+                            snap_pitch_to_scale(pitch as u8, active_root, active_scale)
+                        } else {
+                            pitch as u8
+                        };
                         notes.push(Note {
                             start,
                             len: step.max(0.0625),
-                            pitch: pitch as u8,
+                            pitch: pitch_u8,
                             vel: v.new_velocity,
                         });
                         v.selected = vec![notes.len() - 1];
                         audition(
                             &mut s.audition,
                             &mut v.held,
-                            Some(pitch as u8),
+                            Some(pitch_u8),
                             v.new_velocity,
                             track_u8,
                         );
@@ -1181,7 +1496,18 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
         let dt = (right as i32 - left as i32) as f32 * step;
         if (dp != 0 || dt != 0.0) && !v.selected.is_empty() {
             for &i in &v.selected {
-                notes[i].pitch = (notes[i].pitch as i32 + dp).clamp(0, 127) as u8;
+                if dp != 0 {
+                    notes[i].pitch = if v.scale_lock && dp.abs() == 1 {
+                        step_pitch_in_scale(notes[i].pitch, dp, active_root, active_scale)
+                    } else {
+                        let raw = (notes[i].pitch as i32 + dp).clamp(0, 127) as u8;
+                        if v.scale_lock {
+                            snap_pitch_to_scale(raw, active_root, active_scale)
+                        } else {
+                            raw
+                        }
+                    };
+                }
                 notes[i].start = (notes[i].start + dt).max(0.0);
             }
             v.dirty = true;
@@ -1509,6 +1835,26 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
             );
         }
     }
+    // Ghost notes from other visible, unmuted MIDI tracks (drawn behind active notes).
+    if v.ghost_notes {
+        for gn in collect_ghost_notes(p, ti, ri) {
+            let r = Rect::from_min_size(
+                pos2(x_of(gn.start), y_of(gn.pitch as i32) + 1.0),
+                vec2((gn.len * beat_px).max(3.0), key_h - 2.0),
+            );
+            if r.right() < grid.left()
+                || r.left() > grid.right()
+                || r.bottom() < grid.top()
+                || r.top() > grid.bottom()
+            {
+                continue;
+            }
+            let fill = Color32::from_rgba_unmultiplied(gn.color.r(), gn.color.g(), gn.color.b(), 26);
+            let edge = Color32::from_rgba_unmultiplied(gn.color.r(), gn.color.g(), gn.color.b(), 96);
+            gg.rect_filled(r, 1.5, fill);
+            gg.rect_stroke(r, 1.5, Stroke::new(1.0, edge), StrokeKind::Inside);
+        }
+    }
     for (i, n) in notes.iter().enumerate() {
         let r = Rect::from_min_size(
             pos2(x_of(n.start), y_of(n.pitch as i32) + 1.0),
@@ -1748,5 +2094,165 @@ mod tests {
         // Nothing to scroll, or no size yet.
         assert_eq!(thumb_len(400.0, 0.0, 0.0), 400.0);
         assert_eq!(thumb_len(400.0, f32::NAN, 200.0), 400.0);
+    }
+
+    #[test]
+    fn snap_pitch_to_scale_major_minor_and_pentatonic() {
+        // C Major: {C, D, E, F, G, A, B}
+        assert_eq!(snap_pitch_to_scale(60, 0, Scale::Major), 60); // C stays C
+        assert_eq!(snap_pitch_to_scale(61, 0, Scale::Major), 60); // C# -> C (tie goes down)
+        assert_eq!(snap_pitch_to_scale(63, 0, Scale::Major), 62); // D# -> D
+        assert_eq!(snap_pitch_to_scale(66, 0, Scale::Major), 65); // F# -> F
+        assert_eq!(snap_pitch_to_scale(70, 0, Scale::Major), 69); // A# -> A
+
+        // A Minor (root 9): {A, B, C, D, E, F, G}
+        assert_eq!(snap_pitch_to_scale(69, 9, Scale::Minor), 69); // A stays A
+        assert_eq!(snap_pitch_to_scale(68, 9, Scale::Minor), 67); // G# -> G
+        assert_eq!(snap_pitch_to_scale(60, 9, Scale::Minor), 60); // C stays C
+        assert_eq!(snap_pitch_to_scale(61, 9, Scale::Minor), 60); // C# -> C
+
+        // C Minor Pentatonic: {C, D#, F, G, A#}
+        assert_eq!(snap_pitch_to_scale(60, 0, Scale::MinorPentatonic), 60); // C
+        assert_eq!(snap_pitch_to_scale(61, 0, Scale::MinorPentatonic), 60); // C# -> C (dist 1 vs 2)
+        assert_eq!(snap_pitch_to_scale(62, 0, Scale::MinorPentatonic), 63); // D -> D# (dist 1 vs 2)
+        assert_eq!(snap_pitch_to_scale(64, 0, Scale::MinorPentatonic), 63); // E -> D# (tie goes down)
+        assert_eq!(snap_pitch_to_scale(66, 0, Scale::MinorPentatonic), 65); // F# -> F
+
+        // C Major Pentatonic: {C, D, E, G, A}
+        assert_eq!(snap_pitch_to_scale(65, 0, Scale::MajorPentatonic), 64); // F -> E (dist 1 vs 2)
+        assert_eq!(snap_pitch_to_scale(66, 0, Scale::MajorPentatonic), 67); // F# -> G (dist 1 vs 2)
+        assert_eq!(snap_pitch_to_scale(71, 0, Scale::MajorPentatonic), 72); // B -> C (dist 1 vs 2)
+
+        // Clamping at MIDI boundaries.
+        assert_eq!(snap_pitch_to_scale(0, 0, Scale::Major), 0);
+        assert_eq!(snap_pitch_to_scale(127, 0, Scale::Major), 127);
+    }
+
+    #[test]
+    fn parse_project_key_handles_sharps_flats_and_modes() {
+        assert_eq!(parse_project_key("Cmaj"), (0, Scale::Major));
+        assert_eq!(parse_project_key("Amin"), (9, Scale::Minor));
+        assert_eq!(parse_project_key("F#maj"), (6, Scale::Major));
+        assert_eq!(parse_project_key("Ebmin"), (3, Scale::Minor));
+        assert_eq!(parse_project_key("Cbmaj"), (11, Scale::Major));
+    }
+
+    #[test]
+    fn collect_ghost_notes_gathers_sibling_overlap_and_excludes_muted_and_active() {
+        use crate::model::{Region, RegionParams, Track};
+
+        let mut p = Project::empty();
+        p.tracks.clear();
+
+        let make_region = |start_bar: f32, len_bars: f32, notes: Vec<Note>, mute: bool| Region {
+            name: "R".into(),
+            start_bar,
+            len_bars,
+            notes,
+            controls: Vec::new(),
+            folder: None,
+            audio: None,
+            params: RegionParams {
+                mute,
+                ..Default::default()
+            },
+            generated: None,
+        };
+
+        // Track 0 (active): bar 2..4 (beats 4..12 in 4/4)
+        let mut active_track = Track::new("Lead", TrackKind::Instrument);
+        active_track.regions.push(make_region(
+            2.0,
+            2.0,
+            vec![Note {
+                start: 0.0,
+                len: 1.0,
+                pitch: 72,
+                vel: 100,
+            }],
+            false,
+        ));
+
+        // Track 1 (visible sibling): one overlapping note, one non-overlapping note
+        let mut sibling_track = Track::new("Chords", TrackKind::Instrument);
+        sibling_track.color = Color32::from_rgb(80, 160, 240);
+        sibling_track.regions.push(make_region(
+            1.0,
+            4.0,
+            vec![
+                // Beat 1..2 (before active window 4..12) -> excluded
+                Note {
+                    start: 1.0,
+                    len: 1.0,
+                    pitch: 48,
+                    vel: 90,
+                },
+                // Beat 6..8 (inside active window 4..12) -> included at rel start 2.0
+                Note {
+                    start: 6.0,
+                    len: 2.0,
+                    pitch: 60,
+                    vel: 90,
+                },
+                // Beat 12..13 (starts right at window end) -> excluded
+                Note {
+                    start: 12.0,
+                    len: 1.0,
+                    pitch: 64,
+                    vel: 90,
+                },
+            ],
+            false,
+        ));
+        // A muted region on the same visible sibling track -> excluded
+        sibling_track.regions.push(make_region(
+            2.0,
+            2.0,
+            vec![Note {
+                start: 1.0,
+                len: 1.0,
+                pitch: 67,
+                vel: 90,
+            }],
+            true,
+        ));
+
+        // Track 2 (muted sibling) -> excluded
+        let mut muted_track = Track::new("Muted Bass", TrackKind::Instrument);
+        muted_track.mute = true;
+        muted_track.regions.push(make_region(
+            2.0,
+            2.0,
+            vec![Note {
+                start: 0.0,
+                len: 2.0,
+                pitch: 36,
+                vel: 100,
+            }],
+            false,
+        ));
+
+        // Track 3 (audio track) -> excluded
+        let mut audio_track = Track::new("Audio", TrackKind::Audio);
+        audio_track.regions.push(make_region(
+            2.0,
+            2.0,
+            vec![Note {
+                start: 0.0,
+                len: 1.0,
+                pitch: 55,
+                vel: 100,
+            }],
+            false,
+        ));
+
+        p.tracks = vec![active_track, sibling_track, muted_track, audio_track];
+
+        let ghosts = collect_ghost_notes(&p, 0, 0);
+        assert_eq!(ghosts.len(), 1);
+        assert_eq!(ghosts[0].pitch, 60);
+        assert!((ghosts[0].start - 2.0).abs() < 1e-6);
+        assert!((ghosts[0].len - 2.0).abs() < 1e-6);
+        assert_eq!(ghosts[0].color, Color32::from_rgb(80, 160, 240));
     }
 }

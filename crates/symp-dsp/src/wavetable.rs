@@ -20,6 +20,7 @@ use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKin
 
 use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
+use crate::simd_core::VoiceSleepGate;
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
 
@@ -614,9 +615,10 @@ impl Wavetable {
                 re.fill(0.0);
                 im.fill(0.0);
                 for h in 1..=max_h {
-                    // Sine phase (imaginary bin) + gentle Gibbs window near top harmonic of mip
-                    let roll = if h * 4 > max_h * 3 {
-                        let t = (h as f32 - 0.75 * max_h as f32) / (0.25 * max_h as f32).max(1.0);
+                    // Sine phase (imaginary bin) + tight 6% cosine Gibbs rolloff near top harmonic
+                    let roll_start = 0.94 * max_h as f32;
+                    let roll = if max_h > 2 && (h as f32) > roll_start {
+                        let t = (h as f32 - roll_start) / (0.06 * max_h as f32).max(1.0);
                         0.5 * (1.0 + (core::f32::consts::PI * t.clamp(0.0, 1.0)).cos())
                     } else {
                         1.0
@@ -644,12 +646,21 @@ impl Wavetable {
     fn sample_mip_frame(&self, mip: usize, frame: usize, phase: f32) -> f32 {
         let p = (phase - phase.floor()) * WT_SIZE as f32;
         let i0 = (p as usize) & WT_MASK;
+        let im1 = i0.wrapping_sub(1) & WT_MASK;
         let i1 = (i0 + 1) & WT_MASK;
-        let frac = p - p.floor();
+        let i2 = (i0 + 2) & WT_MASK;
+        let t = p - p.floor();
         let base = ((mip * WT_FRAMES) + frame) * WT_SIZE;
-        let s0 = self.data[base + i0];
-        let s1 = self.data[base + i1];
-        s0 + frac * (s1 - s0)
+        let y0 = self.data[base + im1];
+        let y1 = self.data[base + i0];
+        let y2 = self.data[base + i1];
+        let y3 = self.data[base + i2];
+        // 4-point Catmull-Rom / Hermite cubic interpolation
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * t + c2) * t + c1) * t + c0
     }
 
     /// Band-limited read with continuous frame morphing AND crossfaded mip-level transitions.
@@ -657,13 +668,12 @@ impl Wavetable {
     #[inline]
     pub fn read(&self, phase: f32, pos_norm: f32, dt: f32) -> f32 {
         // Strict Nyquist guard: `max_h(mip) = 512 >> mip`.
-        // To guarantee `max_h(m0) * dt <= 0.475`, require `m0 = ceil(log2(512 * dt / 0.475))`
-        // and crossfade smoothly across the top 25% of each octave band into `m0 + 1`.
-        let raw_mip = (512.0 * dt.max(1e-6) / 0.475).log2();
-        let ideal_mip = (raw_mip + 0.35).clamp(0.0, (WT_MIPS - 1) as f32);
-        let m0 = ideal_mip.ceil().min((WT_MIPS - 1) as f32) as usize;
+        // Adding +1.0 ensures `max_h(m0) * dt <= 0.475` for all `m0 = floor(raw_mip)`,
+        // while `m_frac = raw_mip - m0` smoothly traverses `0.0 -> 1.0` across each octave.
+        let raw_mip = ((512.0 * dt.max(1e-6) / 0.475).log2() + 1.0).clamp(0.0, (WT_MIPS - 1) as f32);
+        let m0 = raw_mip.floor() as usize;
         let m1 = (m0 + 1).min(WT_MIPS - 1);
-        let m_frac = (ideal_mip - (m0 as f32 - 0.35)).clamp(0.0, 1.0);
+        let m_frac = raw_mip - m0 as f32;
 
         let f_pos = pos_norm.clamp(0.0, 1.0) * (WT_FRAMES - 1) as f32;
         let f0 = f_pos as usize;
@@ -755,6 +765,7 @@ impl Adsr {
 #[derive(Clone)]
 struct WtVoice {
     active: bool,
+    sleep_gate: VoiceSleepGate,
     note: u8,
     age: u64,
     velocity: f32,
@@ -773,8 +784,11 @@ struct WtVoice {
 
 impl WtVoice {
     fn new(sample_rate: f32) -> Self {
+        let mut sleep_gate = VoiceSleepGate::from_hold_ms(20.0, sample_rate);
+        sleep_gate.sleep_now();
         Self {
             active: false,
+            sleep_gate,
             note: 60,
             age: 0,
             velocity: 0.8,
@@ -793,12 +807,18 @@ impl WtVoice {
     }
 
     fn set_sample_rate(&mut self, sample_rate: f32) {
+        let was_asleep = self.sleep_gate.is_asleep();
+        self.sleep_gate = VoiceSleepGate::from_hold_ms(20.0, sample_rate);
+        if was_asleep {
+            self.sleep_gate.sleep_now();
+        }
         self.dc_l.set_sample_rate(sample_rate, 15.0);
         self.dc_r.set_sample_rate(sample_rate, 15.0);
     }
 
     fn reset(&mut self) {
         self.active = false;
+        self.sleep_gate.sleep_now();
         self.phase_a.fill(0.0);
         self.phase_b.fill(0.0);
         self.sub_osc.reset();
@@ -814,6 +834,7 @@ impl WtVoice {
 
     fn note_on(&mut self, note: u8, velocity: f32, age: u64, rng: &mut DetRng) {
         self.active = true;
+        self.sleep_gate.wake();
         self.note = note;
         self.velocity = velocity.clamp(0.05, 1.0);
         self.age = age;
@@ -1037,6 +1058,13 @@ impl SympWaveEngine {
         self.drive_smoother.set_target(clamped);
     }
 
+    pub fn active_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|v| v.active && !v.sleep_gate.is_asleep())
+            .count()
+    }
+
     pub fn load_wave_preset(&mut self, preset: WavePreset) {
         self.preset = preset;
         self.cutoff_smoother.reset(preset.cutoff_hz);
@@ -1050,13 +1078,15 @@ impl SympWaveEngine {
         match mode {
             WarpMode::None => (phase, 1.0),
             WarpMode::Bend => {
-                // Smooth symmetric phase bend (no discontinuity, stays band-limited)
+                // Smooth symmetric phase bend (no discontinuity, stays band-limited).
+                // Peak phase derivative: d/dp [p + 0.18 * amt * sin(2*pi*p)] <= 1 + 0.18*2*pi*amt (~1.131*amt).
                 let p = phase + 0.18 * amt * (phase * TAU).sin();
-                (p, 1.0 + 0.35 * amt)
+                (p, 1.0 + 1.15 * amt)
             }
             WarpMode::Asym => {
+                // Peak phase derivative: d/dp [p^(1 + 1.5*amt)] <= 1 + 1.5*amt at p = 1.
                 let p = phase.powf(1.0 + 1.5 * amt);
-                (p, 1.0 + 0.5 * amt)
+                (p, 1.0 + 1.50 * amt)
             }
             WarpMode::WindowedSync => {
                 let ratio = 1.0 + 3.0 * amt;
@@ -1066,7 +1096,7 @@ impl SympWaveEngine {
             }
             WarpMode::FmFromB => {
                 let p = phase + 0.22 * amt * mod_sig;
-                (p, 1.0 + 0.5 * amt)
+                (p, 1.0 + 2.5 * amt)
             }
         }
     }
@@ -1080,7 +1110,7 @@ impl SympWaveEngine {
                 let mut slot = 0usize;
                 let mut oldest_age = u64::MAX;
                 for (i, v) in self.voices.iter().enumerate() {
-                    if !v.active {
+                    if !v.active || v.sleep_gate.is_asleep() {
                         slot = i;
                         break;
                     }
@@ -1145,13 +1175,15 @@ impl SympWaveEngine {
             let mut mix_r = 0.0_f32;
 
             for v in &mut self.voices {
-                if !v.active {
+                if !v.active || v.sleep_gate.is_asleep() {
+                    v.active = false;
                     continue;
                 }
                 let amp = v.amp_env.next(self.preset.amp_adsr, self.sample_rate);
                 let menv = v.mod_env.next(self.preset.mod_adsr, self.sample_rate);
                 if !v.amp_env.is_active() {
                     v.active = false;
+                    v.sleep_gate.sleep_now();
                     continue;
                 }
 
@@ -1218,8 +1250,21 @@ impl SympWaveEngine {
                 let dr = v.dc_r.process(v.drive_r.process(fr * drive) / drive.sqrt());
 
                 let g = amp * v.velocity * 0.42;
-                mix_l += dl * g;
-                mix_r += dr * g;
+                let vl_out = dl * g;
+                let vr_out = dr * g;
+                let voice_peak = vl_out.abs().max(vr_out.abs());
+                if v.amp_env.stage == 1 {
+                    v.sleep_gate.wake();
+                } else if v.amp_env.stage == 4 || amp <= 1e-4 {
+                    if !v.sleep_gate.update_sample(voice_peak) {
+                        v.active = false;
+                        continue;
+                    }
+                } else if voice_peak > v.sleep_gate.threshold() {
+                    v.sleep_gate.wake();
+                }
+                mix_l += vl_out;
+                mix_r += vr_out;
             }
 
             let (fx_l, fx_r) = self.fx.process(
@@ -1397,5 +1442,167 @@ impl SympInstrument for SympWaveEngine {
     fn reset(&mut self) { SympWaveEngine::reset(self); }
     fn process(&mut self, events: &[SympEvent], out_l: &mut [f32], out_r: &mut [f32]) {
         SympWaveEngine::process(self, events, out_l, out_r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wavetable_mip_transition_is_smooth_across_octave_boundary() {
+        let wt = Wavetable::build(WaveTableKind::Prime);
+        // Compute dt corresponding to raw_mip = 2.99 and raw_mip = 3.01:
+        // raw_mip = log2(512 * dt / 0.475) + 1.0  =>  dt = 0.475 * 2^(raw_mip - 1.0) / 512.0
+        let dt_for_mip = |raw_mip: f32| -> f32 { 0.475 * (raw_mip - 1.0).exp2() / 512.0 };
+        let dt_below = dt_for_mip(2.99);
+        let dt_at = dt_for_mip(3.00);
+        let dt_above = dt_for_mip(3.01);
+
+        let mut max_diff_below = 0.0_f32;
+        let mut max_diff_above = 0.0_f32;
+        let mut max_diff_span = 0.0_f32;
+        for i in 0..256 {
+            let phase = i as f32 / 256.0;
+            let a = wt.read(phase, 0.0, dt_below);
+            let b = wt.read(phase, 0.0, dt_at);
+            let c = wt.read(phase, 0.0, dt_above);
+            max_diff_below = max_diff_below.max((b - a).abs());
+            max_diff_above = max_diff_above.max((c - b).abs());
+            max_diff_span = max_diff_span.max((c - a).abs());
+        }
+        assert!(
+            max_diff_below < 0.01 && max_diff_above < 0.01 && max_diff_span < 0.015,
+            "Discontinuous timbre jump across raw_mip 2.99 -> 3.00 -> 3.01: \
+             below={max_diff_below:.5}, above={max_diff_above:.5}, span={max_diff_span:.5}"
+        );
+    }
+
+    #[test]
+    fn voice_sleep_gate_sleeps_after_decay_and_wakes_on_note_on() {
+        let mut preset = WavePreset::crystal_pluck();
+        preset.amp_adsr = [0.002, 0.02, 0.0, 0.01]; // Zero-sustain pluck
+        preset.chorus_mix = 0.0;
+        preset.delay_mix = 0.0;
+        preset.plate_mix = 0.0;
+
+        let mut engine = Box::new(SympWaveEngine::new(48_000.0, preset));
+        assert_eq!(engine.active_voice_count(), 0);
+
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 60,
+                velocity: 0.9,
+            },
+        }];
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+
+        // Trigger note: wakes immediately and produces audible output
+        engine.process(&note_on, &mut l, &mut r);
+        assert_eq!(engine.active_voice_count(), 1);
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected audible attack");
+
+        // Render ~250 ms without NoteOff: zero-sustain pluck must decay and sleep automatically
+        for _ in 0..48 {
+            engine.process(&[], &mut l, &mut r);
+        }
+        assert_eq!(
+            engine.active_voice_count(),
+            0,
+            "Zero-sustain voice should be gated asleep after decay"
+        );
+
+        // Update sample rate while asleep, then trigger a new note to verify immediate wake
+        engine.set_sample_rate(96_000.0);
+        assert_eq!(engine.active_voice_count(), 0);
+        engine.process(&note_on, &mut l, &mut r);
+        assert_eq!(engine.active_voice_count(), 1);
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected immediate wake on NoteOn");
+    }
+
+    #[test]
+    fn warp_phase_bend_and_asym_high_note_alias_controlled_zero_alloc() {
+        // Verify peak-derivative upper bounds returned by warp_phase at amt = 0.8
+        let amt = 0.8_f32;
+        let (_, bend_mul) = SympWaveEngine::warp_phase(0.25, WarpMode::Bend, amt, 0.0);
+        let (_, asym_mul) = SympWaveEngine::warp_phase(0.25, WarpMode::Asym, amt, 0.0);
+        let (_, sync_mul) = SympWaveEngine::warp_phase(0.25, WarpMode::WindowedSync, amt, 0.0);
+        let (_, fm_mul) = SympWaveEngine::warp_phase(0.25, WarpMode::FmFromB, amt, 1.0);
+        assert!((bend_mul - (1.0 + 1.15 * amt)).abs() < 1e-6);
+        assert!((asym_mul - (1.0 + 1.50 * amt)).abs() < 1e-6);
+        assert!((sync_mul - (1.0 + 3.0 * amt)).abs() < 1e-6);
+        assert!((fm_mul - (1.0 + 2.5 * amt)).abs() < 1e-6);
+
+        // Render high note C6 (MIDI 84, ~1046.5 Hz) with Bend and Asym at amt = 0.8
+        for (label, mode) in [("Bend", WarpMode::Bend), ("Asym", WarpMode::Asym)] {
+            let mut preset = WavePreset::cyber_lead();
+            preset.table_a = WaveTableKind::Prime;
+            preset.pos_a = 0.0; // Saw-rich frame
+            preset.level_a = 1.0;
+            preset.level_b = 0.0;
+            preset.sub_level = 0.0;
+            preset.unison_count = 1;
+            preset.warp_mode = mode;
+            preset.warp_amount = amt;
+            preset.cutoff_hz = 18_000.0;
+            preset.resonance = 0.707;
+            preset.env_to_cutoff = 0.0;
+            preset.drive = 1.0;
+            preset.chorus_mix = 0.0;
+            preset.delay_mix = 0.0;
+            preset.plate_mix = 0.0;
+            preset.amp_adsr = [0.001, 0.05, 1.0, 0.05];
+
+            let mut engine = Box::new(SympWaveEngine::new(48_000.0, preset));
+            let note_on = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn {
+                    note: 84, // C6
+                    velocity: 0.9,
+                },
+            }];
+            let mut l = [0.0_f32; 512];
+            let mut r = [0.0_f32; 512];
+
+            crate::tests::assert_zero_allocs(label, || {
+                engine.process(&note_on, &mut l, &mut r);
+                for _ in 0..8 {
+                    engine.process(&[], &mut l, &mut r);
+                }
+            });
+
+            let mut peak = 0.0_f32;
+            let mut sum_sq = 0.0_f32;
+            let mut diff_sq = 0.0_f32;
+            for i in 0..l.len() {
+                assert!(
+                    l[i].is_finite() && r[i].is_finite(),
+                    "{label} C6 produced non-finite audio at sample {i}"
+                );
+                peak = peak.max(l[i].abs()).max(r[i].abs());
+                sum_sq += l[i] * l[i];
+                if i > 0 {
+                    let d = l[i] - l[i - 1];
+                    diff_sq += d * d;
+                }
+            }
+            let rms = (sum_sq / l.len() as f32).sqrt();
+            let hf_ratio = (diff_sq / sum_sq.max(1e-9)).sqrt();
+            assert!(
+                peak <= 1.0,
+                "{label} C6 exceeded amplitude bound 1.0: peak={peak}"
+            );
+            assert!(
+                rms > 0.02,
+                "{label} C6 signal too quiet: rms={rms}"
+            );
+            // Alias-controlled check: sample-to-sample derivative RMS stays bounded (no Nyquist hash)
+            assert!(
+                hf_ratio < 1.25,
+                "{label} C6 excessive high-frequency/aliasing energy: hf_ratio={hf_ratio:.4}"
+            );
+        }
     }
 }

@@ -1,0 +1,213 @@
+{
+  "schema_version": 1,
+  "purpose": "Curated manifest of clean, sanctioned public-domain / CC0 / CC-BY / MIT reference synth banks, single-cycle waveforms, and hardware audio captures for calibrating SYMP Mono-D (Moog), Poly-5 Pro (Prophet-5/6), Halcyon (JX-8P), and HexaFM 6 (DX7).",
+  "archive_org": {
+    "hardware_audio_captures": [
+      {
+        "identifier": "20181111_PR",
+        "url": "https://archive.org/details/20181111_PR",
+        "title": "20181111 Dave Smith Prophet 6 sound samples",
+        "license": "https://creativecommons.org/licenses/by/4.0/",
+        "targets": ["SympPoly5ProEngine"],
+        "notes": "Direct Dave Smith / Sequential Prophet-6 hardware sound samples (CC-BY 4.0)."
+      },
+      {
+        "identifier": "20190511_PR_GM",
+        "url": "https://archive.org/details/20190511_PR_GM",
+        "title": "20190511 Dave Smith Prophet 6 / Moog Grandmother sound samples",
+        "license": "https://creativecommons.org/licenses/by/4.0/",
+        "targets": ["SympPoly5ProEngine", "SympMonoDEngine"],
+        "notes": "Paired Prophet-6 + Moog Grandmother hardware captures (CC-BY 4.0)."
+      },
+      {
+        "identifier": "20190511_PR_GM_2",
+        "url": "https://archive.org/details/20190511_PR_GM_2",
+        "title": "20190511_2 Dave Smith Prophet 6 / Moog Grandmother sound samples",
+        "license": "https://creativecommons.org/licenses/by/4.0/",
+        "targets": ["SympPoly5ProEngine", "SympMonoDEngine"],
+        "notes": "Second session of Prophet-6 + Moog Grandmother hardware captures (CC-BY 4.0)."
+      },
+      {
+        "identifier": "20190807_PR_GM",
+        "url": "https://archive.org/details/20190807_PR_GM",
+        "title": "20190807 Dave Smith Prophet 6 / Moog Grandmother sound samples",
+        "license": "https://creativecommons.org/licenses/by/4.0/",
+        "targets": ["SympPoly5ProEngine", "SympMonoDEngine"],
+        "notes": "August 2019 Prophet-6 + Moog Grandmother hardware captures (CC-BY 4.0)."
+      },
+      {
+        "identifier": "ElSintetizadorDeStirItUp",
+        "url": "https://archive.org/details/ElSintetizadorDeStirItUp",
+        "title": "Stir It Up de Bob Marley and The Wailers; su sintetizador",
+        "license": "http://creativecommons.org/publicdomain/zero/1.0/",
+        "targets": ["SympMonoDEngine"],
+        "notes": "CC0 1.0 Minimoog lead timbre reference."
+      },
+      {
+        "identifier": "starland-1991-soundfonts.-7z",
+        "url": "https://archive.org/details/starland-1991-soundfonts.-7z",
+        "title": "Starland 1991 Soundfonts",
+        "license": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "targets": ["Fm6ProEngine", "SympHalcyonEngine"],
+        "notes": "CC0 1.0 early-90s FM / poly synth soundfonts."
+      },
+      {
+        "identifier": "HGFSoundsUcStereosf2",
+        "url": "https://archive.org/details/HGFSoundsUcStereosf2",
+        "title": "H G F Sounds Uc StereoSF2",
+        "license": "http://creativecommons.org/licenses/by/3.0/",
+        "targets": ["SympMonoDEngine", "SympPoly5ProEngine"],
+        "notes": "CC-BY 3.0 stereo synth SF2 reference library."
+      }
+    ],
+    "hardware_manuals_and_schematics": [
+      {
+        "identifier": "moog_MINIMOOG-D_SERVICE_MANUAL",
+        "url": "https://archive.org/details/moog_MINIMOOG-D_SERVICE_MANUAL",
+        "title": "Moog: MINIMOOG D SERVICE MANUAL",
+        "targets": ["SympMonoDEngine"]
+      },
+      {
+        "identifier": "Moog_MiniMoog_Schematics",
+        "url": "https://archive.org/details/Moog_MiniMoog_Schematics",
+        "title": "Moog MiniMoog Schematics",
+        "targets": ["SympMonoDEngine"]
+      }
+    ]
+  },
+  "github_cc0_and_open_repos": [
+    {
+      "name": "publicsamples/Single-Cycle-Waveforms",
+      "url": "https://github.com/publicsamples/Single-Cycle-Waveforms",
+      "license": "Public Domain (publicsamples org)",
+      "targets": ["SympMonoDEngine", "SympPoly5ProEngine"],
+      "verified_counts": {
+        "total_wavs": 2914,
+        "moog_wavs": 64,
+        "ms20_wavs": 256,
+        "cs30_wavs": 319,
+        "ax80_wavs": 144,
+        "mc202_wavs": 64,
+        "microbrute_wavs": 64,
+        "wt_slices_wavs": 1929
+      }
+    },
+    {
+      "name": "publicsamples/Misc-Synth-Samples",
+      "url": "https://github.com/publicsamples/Misc-Synth-Samples",
+      "license": "Public Domain (publicsamples org)",
+      "targets": ["SympPoly5ProEngine", "SympMonoDEngine"],
+      "notes": "Multi-sampled vintage patches including SCI Prophet 2000 and Concertmate MG-1 in WAV/SFZ."
+    },
+    {
+      "name": "publicsamples/DSI-Tetra",
+      "url": "https://github.com/publicsamples/DSI-Tetra",
+      "license": "Public Domain (publicsamples org)",
+      "targets": ["SympPoly5ProEngine"],
+      "notes": "Curtis analog voice architecture (shared lineage with Prophet '08 / Prophet-5 Rev3)."
+    },
+    {
+      "name": "publicsamples/Sequential-MAX",
+      "url": "https://github.com/publicsamples/Sequential-MAX",
+      "license": "Public Domain (publicsamples org)",
+      "targets": ["SympPoly5ProEngine"]
+    },
+    {
+      "name": "publicsamples/Moog-Minitaur",
+      "url": "https://github.com/publicsamples/Moog-Minitaur",
+      "license": "Unlicense",
+      "targets": ["SympMonoDEngine"]
+    },
+    {
+      "name": "publicsamples/Roland-JX-8p",
+      "url": "https://github.com/publicsamples/Roland-JX-8p",
+      "license": "Public Domain (publicsamples org)",
+      "targets": ["SympHalcyonEngine"]
+    },
+    {
+      "name": "rcl9/Roland-JX8P-Synthesizer-Patch-Collection",
+      "url": "https://github.com/rcl9/Roland-JX8P-Synthesizer-Patch-Collection",
+      "license": "Public community SysEx archive",
+      "targets": ["SympHalcyonEngine"],
+      "verified_counts": {
+        "syx_files": 729,
+        "imported_and_played_tones": 1801,
+        "silent_tones": 0,
+        "hot_tones_over_1_6": 0
+      }
+    },
+    {
+      "name": "aisynth/diffmoog",
+      "url": "https://github.com/aisynth/diffmoog",
+      "license": "MIT",
+      "targets": ["SympMonoDEngine"],
+      "notes": "Differentiable Moog ladder/oscillator synthesis pipeline (create_data.py generates 50k+ labeled WAV + params_dataset.csv pairs)."
+    },
+    {
+      "name": "PtrMan CC0 Sound Library Index",
+      "url": "https://gist.github.com/PtrMan/b3ff012785ad9e93f7db1a0f031fc2b2",
+      "license": "CC0 index",
+      "targets": ["SympMonoDEngine", "SympPoly5ProEngine", "SympHalcyonEngine"]
+    }
+  ],
+  "sysex_reference_banks": [
+    {
+      "name": "Sequential Prophet-6 Factory Programs v1.01",
+      "url": "https://sequential.com/wp-content/uploads/2015/07/P6-Factory-Programs-ReadMe.zip",
+      "targets": ["SympPoly5ProEngine"],
+      "verified_format": {
+        "file": "P6_Programs_v1.01.syx",
+        "messages": 500,
+        "bytes_per_message": 1178,
+        "header": "F0 01 2D 02 <bank> <program>",
+        "packed_payload_bytes": 1171,
+        "unpacked_bytes": 1024,
+        "notes": "Uses identical Sequential 7-to-8 MS-bit packing as poly5_sysex.rs, but model ID is 0x2D (Prophet-6) vs 0x31/0x32 (Prophet-5/10 Rev4)."
+      }
+    },
+    {
+      "name": "Sequential Prophet-6 Old Men of MIDI (OMOM) Sounds",
+      "url": "https://sequential.com/wp-content/uploads/2015/09/Prophet6_OMOM_Sounds.zip",
+      "targets": ["SympPoly5ProEngine"],
+      "verified_format": {
+        "file": "P6_OMOM_All_Sounds.syx",
+        "messages": 270,
+        "bytes_per_message": 1178,
+        "header": "F0 01 2D 02 <bank> <program>",
+        "packed_payload_bytes": 1171,
+        "unpacked_bytes": 1024
+      }
+    },
+    {
+      "name": "Local HexaFM DX7 SysEx Banks",
+      "path": "crates/hexafm/engine/banks/",
+      "targets": ["Fm6ProEngine"],
+      "verified_counts": {
+        "syx_files": 33,
+        "patches_per_bank": 32,
+        "total_patches": 1056,
+        "files": ["Dexed_01.syx", "SynprezFM_01.syx .. SynprezFM_32.syx"]
+      }
+    }
+  ],
+  "freesound_api_v2_templates": {
+    "docs": "https://freesound.org/docs/api/",
+    "endpoint": "https://freesound.org/apiv2/search/text/",
+    "queries": [
+      {
+        "target": "SympMonoDEngine",
+        "params": {
+          "query": "moog",
+          "filter": "license:\"Creative Commons 0\" type:wav duration:[0.05 TO 5.0] samplerate:48000"
+        }
+      },
+      {
+        "target": "SympPoly5ProEngine",
+        "params": {
+          "query": "prophet",
+          "filter": "license:\"Creative Commons 0\" type:wav duration:[0.05 TO 5.0] samplerate:48000"
+        }
+      }
+    ]
+  }
+}

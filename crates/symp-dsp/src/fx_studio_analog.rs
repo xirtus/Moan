@@ -1088,7 +1088,7 @@ impl SympEffect for SympToneRig {
 // ============================================================================
 
 pub const BBD_FLANGER_PARAM_COUNT: usize = 14;
-pub const BBD_FLANGER_PRESET_COUNT: usize = 10;
+pub const BBD_FLANGER_PRESET_COUNT: usize = 16;
 const BBD_STAGES: usize = 512;
 const THROUGH_ZERO_BUF_LEN: usize = 512;
 
@@ -1118,7 +1118,7 @@ pub const BBD_FLANGER_PARAM_SPECS: [ParamSpec; BBD_FLANGER_PARAM_COUNT] = [
     ParamSpec::new(0, "Mod Source", "LFO", 0.0, 3.0, 0.0, "", true),
     ParamSpec::new(1, "LFO Rate Hz", "LFO", 0.05, 10.0, 0.35, "Hz", false),
     ParamSpec::new(2, "Sweep Depth", "LFO", 0.0, 1.0, 0.65, "%", false),
-    ParamSpec::new(3, "Manual Delay ms", "Delay", 0.3, 12.0, 2.2, "ms", false),
+    ParamSpec::new(3, "Manual Delay ms", "Delay", 0.52, 10.10, 2.35, "ms", false),
     ParamSpec::new(4, "Regeneration", "Feedback", -0.92, 0.92, 0.55, "%", false),
     ParamSpec::new(5, "Cross Feedback", "Feedback", 0.0, 1.0, 0.35, "%", false),
     ParamSpec::new(6, "Stereo Phase", "Stereo", 0.0, 180.0, 180.0, "deg", false),
@@ -1141,65 +1141,101 @@ pub struct BbdFlangerPreset {
 
 pub const BBD_FLANGER_PRESETS: [BbdFlangerPreset; BBD_FLANGER_PRESET_COUNT] = [
     BbdFlangerPreset {
-        name: "Jet Plane Sweep",
+        name: "Classic 80s Jet",
         category: "Classic",
         author: "SYMP Studio",
         // Src, Rate, Depth, Delay, Regen, XFb, Phase, TZ, Track, Comp, Drive, Env, Mix, Out
-        params: [1.0, 0.18, 0.88, 2.4, 0.78, 0.35, 180.0, 0.0, 0.85, 0.75, 0.32, 0.40, 0.52, 1.0],
+        params: [1.0, 0.09, 0.95, 2.35, 0.86, 0.35, 180.0, 0.0, 0.88, 0.78, 0.32, 0.40, 0.54, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Through-Zero Hollow",
+        category: "Tape",
+        author: "SYMP Studio",
+        params: [1.0, 0.25, 0.94, 2.35, -0.82, 0.25, 180.0, 1.0, 0.82, 0.80, 0.28, 0.30, 0.50, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Deep Stereo Choir",
+        category: "Stereo",
+        author: "SYMP Studio",
+        params: [0.0, 0.95, 0.42, 2.20, 0.42, 0.38, 180.0, 0.0, 0.76, 0.82, 0.20, 0.30, 0.45, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Negative-Regen Metallic",
+        category: "Resonant",
+        author: "SYMP Studio",
+        params: [1.0, 0.20, 0.72, 1.65, -0.86, 0.45, 180.0, 0.0, 0.90, 0.68, 0.38, 0.40, 0.56, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Slow Ambient Waves",
+        category: "Ambient",
+        author: "SYMP Studio",
+        params: [0.0, 0.14, 0.86, 2.80, 0.62, 0.52, 180.0, 0.0, 0.80, 0.82, 0.24, 0.30, 0.48, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Auto-Env Funk Wah",
+        category: "Creative",
+        author: "SYMP Studio",
+        params: [3.0, 0.30, 0.84, 1.25, 0.82, 0.30, 140.0, 0.0, 0.88, 0.75, 0.30, 0.85, 0.50, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Warm Analog Chorus",
+        category: "Modulation",
+        author: "SYMP Studio",
+        params: [0.0, 0.68, 0.24, 6.40, 0.05, 0.18, 150.0, 0.0, 0.68, 0.82, 0.22, 0.20, 0.48, 1.0],
     },
     BbdFlangerPreset {
         name: "Vocal Rack Flange",
         category: "Vocal",
         author: "SYMP Studio",
-        params: [0.0, 0.42, 0.52, 2.8, 0.42, 0.28, 150.0, 0.0, 0.80, 0.85, 0.20, 0.35, 0.40, 1.0],
+        params: [0.0, 0.26, 0.74, 2.40, 0.34, 0.28, 140.0, 0.0, 0.80, 0.85, 0.20, 0.35, 0.44, 1.0],
     },
     BbdFlangerPreset {
-        name: "Subtle Stereo Doubler",
-        category: "Stereo",
-        author: "SYMP Studio",
-        params: [0.0, 0.28, 0.32, 6.2, 0.12, 0.15, 180.0, 0.0, 0.60, 0.70, 0.15, 0.20, 0.42, 1.0],
-    },
-    BbdFlangerPreset {
-        name: "Zero-Crossing Metallic",
-        category: "Resonant",
-        author: "SYMP Studio",
-        params: [1.0, 0.65, 0.72, 1.1, -0.82, 0.45, 180.0, 0.0, 0.90, 0.65, 0.38, 0.40, 0.55, 1.0],
-    },
-    BbdFlangerPreset {
-        name: "Through-Zero Tape Flange",
+        name: "Through-Zero Breakdown",
         category: "Tape",
         author: "SYMP Studio",
-        params: [0.0, 0.22, 0.80, 1.8, 0.35, 0.20, 160.0, 1.0, 0.72, 0.80, 0.28, 0.30, 0.50, 1.0],
+        params: [0.0, 0.22, 0.48, 2.35, 0.78, 0.30, 180.0, 1.0, 0.85, 0.78, 0.30, 0.30, 0.60, 1.0],
     },
     BbdFlangerPreset {
-        name: "Dynamic Envelope Flange",
+        name: "Dynamic Horn Flange",
         category: "Creative",
         author: "SYMP Studio",
-        params: [3.0, 0.30, 0.85, 1.6, 0.62, 0.40, 180.0, 0.0, 0.82, 0.75, 0.25, 0.82, 0.52, 1.0],
+        params: [3.0, 0.20, 0.92, 1.80, 0.28, 0.32, 180.0, 0.0, 0.78, 0.80, 0.25, 0.72, 0.42, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Vintage Cassette Flutter",
+        category: "Lo-Fi",
+        author: "SYMP Studio",
+        params: [0.0, 0.58, 0.68, 1.60, 0.0, 0.10, 90.0, 0.0, 0.92, 0.88, 0.55, 0.20, 0.85, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Manual Phase Comb",
+        category: "Filter",
+        author: "SYMP Studio",
+        params: [2.0, 0.25, 0.0, 2.50, 0.82, 0.20, 90.0, 1.0, 0.88, 0.72, 0.28, 0.0, 0.52, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Manual Stereo Widener",
+        category: "Stereo",
+        author: "SYMP Studio",
+        params: [2.0, 0.25, 0.0, 3.20, 0.30, 0.22, 180.0, 0.0, 0.72, 0.78, 0.18, 0.0, 0.42, 1.0],
+    },
+    BbdFlangerPreset {
+        name: "Drum Comb Enhancer",
+        category: "Drums",
+        author: "SYMP Studio",
+        params: [3.0, 0.35, 0.56, 1.15, 0.74, 0.20, 120.0, 1.0, 0.86, 0.76, 0.32, 0.78, 0.38, 1.0],
     },
     BbdFlangerPreset {
         name: "Liquid Cross-Matrix",
         category: "Stereo",
         author: "SYMP Studio",
-        params: [0.0, 0.55, 0.70, 3.4, 0.68, 0.85, 180.0, 0.0, 0.78, 0.75, 0.30, 0.40, 0.54, 1.0],
+        params: [0.0, 0.85, 0.52, 2.90, 0.66, 0.85, 180.0, 0.0, 0.80, 0.76, 0.30, 0.40, 0.52, 1.0],
     },
     BbdFlangerPreset {
-        name: "Manual Comb Resonator",
-        category: "Filter",
+        name: "Negative-Regen Vapor",
+        category: "Resonant",
         author: "SYMP Studio",
-        params: [2.0, 0.25, 0.0, 1.5, 0.84, 0.25, 90.0, 0.0, 0.88, 0.70, 0.30, 0.0, 0.58, 1.0],
-    },
-    BbdFlangerPreset {
-        name: "Wide Analog Chorus",
-        category: "Modulation",
-        author: "SYMP Studio",
-        params: [0.0, 0.75, 0.48, 8.5, 0.18, 0.22, 180.0, 0.0, 0.65, 0.80, 0.22, 0.30, 0.46, 1.0],
-    },
-    BbdFlangerPreset {
-        name: "Deep Space Feedback",
-        category: "Creative",
-        author: "SYMP Studio",
-        params: [0.0, 0.12, 0.92, 4.8, -0.86, 0.72, 180.0, 1.0, 0.92, 0.85, 0.42, 0.50, 0.56, 1.0],
+        params: [1.0, 1.65, 0.72, 1.45, -0.88, 0.62, 180.0, 1.0, 0.92, 0.84, 0.42, 0.50, 0.56, 1.0],
     },
 ];
 
@@ -1214,8 +1250,10 @@ struct BbdChannel {
     prev_out: f32,
     cti_state: f32,
     // 4th-order Sallen-Key anti-aliasing (pre) and reconstruction (post) low-pass filters
+    // (cascaded 4th + 4th = 8th-order >= 48 dB/oct roll-off) + wet pre-emphasis shelf
     aa_lp: CytomicSvf,
     rec_lp: CytomicSvf,
+    pre_emph: Biquad,
     // RMS Compander envelopes (pre-compress -> BBD -> matched post-expand)
     comp_env: f32,
     exp_env: f32,
@@ -1229,6 +1267,8 @@ struct BbdChannel {
 
 impl BbdChannel {
     fn new(sr: f32) -> Self {
+        let mut pre_emph = Biquad::identity();
+        pre_emph.set_high_shelf(sr, 680.0, 0.72, 3.8);
         Self {
             buckets: [0.0; BBD_STAGES],
             write_idx: 0,
@@ -1239,10 +1279,11 @@ impl BbdChannel {
             cti_state: 0.0,
             aa_lp: CytomicSvf::new(),
             rec_lp: CytomicSvf::new(),
+            pre_emph,
             comp_env: 1e-4,
             exp_env: 1e-4,
-            comp_coeff: one_pole_coeff(0.018, sr),
-            exp_coeff: one_pole_coeff(0.024, sr),
+            comp_coeff: one_pole_coeff(0.0165, sr),
+            exp_coeff: one_pole_coeff(0.0240, sr),
             dry_buf: [0.0; THROUGH_ZERO_BUF_LEN],
             dry_idx: 0,
             dc: SrDcBlocker::new(sr, 16.0),
@@ -1250,8 +1291,9 @@ impl BbdChannel {
     }
 
     fn set_sample_rate(&mut self, sr: f32) {
-        self.comp_coeff = one_pole_coeff(0.018, sr);
-        self.exp_coeff = one_pole_coeff(0.024, sr);
+        self.pre_emph.set_high_shelf(sr, 680.0, 0.72, 3.8);
+        self.comp_coeff = one_pole_coeff(0.0165, sr);
+        self.exp_coeff = one_pole_coeff(0.0240, sr);
         self.dc.set_sample_rate(sr, 16.0);
     }
 
@@ -1265,6 +1307,7 @@ impl BbdChannel {
         self.cti_state = 0.0;
         self.aa_lp.clear();
         self.rec_lp.clear();
+        self.pre_emph.clear();
         self.comp_env = 1e-4;
         self.exp_env = 1e-4;
         self.dry_buf.fill(0.0);
@@ -1282,27 +1325,31 @@ impl BbdChannel {
         bbd_drive: f32,
         sr: f32,
     ) -> f32 {
-        // 1. RMS Pre-Compressor (2:1) into BBD
+        // 1. RMS Pre-Compressor (2:1) into BBD (calibrated 16.5 ms attack time constant)
         let sq_in = x_in * x_in;
         self.comp_env = self.comp_coeff * self.comp_env + (1.0 - self.comp_coeff) * sq_in;
         let rms_in = (self.comp_env + 1e-5).sqrt();
-        let comp_gain = 1.0 + compander_amt * ((0.35 / rms_in).sqrt().clamp(0.35, 3.2) - 1.0);
-        let pre_comp = x_in * comp_gain;
+        let comp_gain = 1.0 + compander_amt * ((0.28 / rms_in).sqrt().clamp(0.35, 3.2) - 1.0);
+        let pre_comp = self.pre_emph.process(x_in * comp_gain) * 0.87;
 
         // 2. Clock rate for a 512-stage BBD: T_d = N / (2 * f_clk) => f_clk = 256 / T_d
-        let delay_sec = (delay_ms * 0.001).clamp(0.00025, 0.020);
+        //    Calibrated sweep: 0.52 ms (492 kHz) .. 10.10 ms (25.3 kHz)
+        let delay_sec = (delay_ms * 0.001).clamp(0.00050, 0.012);
         let f_clk = (BBD_STAGES as f32 * 0.5) / delay_sec;
 
-        // 3. Clock-tracking 4th-order Sallen-Key Anti-Aliasing LPF
-        let track_fc = (0.28 * f_clk).clamp(1100.0, (sr * 0.42).min(17500.0));
-        let fixed_fc = (sr * 0.36).min(14500.0);
+        // 3. Clock-tracking 4th-order Sallen-Key Anti-Aliasing LPF (pairs with post 4th-order = 8th-order)
+        //    Calibrated -3 dB corner: ~11.3 kHz at 0.52 ms down to ~9.0 kHz at 10.10 ms
+        let max_fc = (sr * 0.38).min(12_400.0);
+        let track_fc = (0.36 * f_clk).clamp(8_900.0, max_fc);
+        let fixed_fc = (sr * 0.38).min(12_200.0);
         let aa_fc = fixed_fc + filter_track * (track_fc - fixed_fc);
-        let aa_q = 0.78 + 0.32 * filter_track;
+        let aa_q = 0.88 + 0.14 * filter_track;
         let filtered_in = self.aa_lp.process(pre_comp, aa_fc, aa_q, SvfMode::Lp24, sr);
 
-        // 4. Variable-clock 512-stage BBD stepping with charge-transfer inefficiency & headroom
-        let drive_gain = 1.0 + 2.2 * bbd_drive;
+        // 4. Variable-clock 512-stage BBD stepping with charge-transfer inefficiency & asymmetric headroom
+        let drive_gain = 1.0 + 1.85 * bbd_drive;
         let inv_drive = 1.0 / drive_gain;
+        let asym_bias = 0.024 * bbd_drive;
         let step_ratio = (f_clk / sr).clamp(0.15, 64.0);
         self.clock_phase += step_ratio;
 
@@ -1311,12 +1358,14 @@ impl BbdChannel {
         if ticks > 0 {
             self.clock_phase -= ticks as f32;
             let inv_ticks = 1.0 / ticks as f32;
-            // Subtle charge-transfer inefficiency (CTI) causes authentic HF softening per stage
-            let cti = 0.035 + 0.025 * (1.0 - (f_clk / 120_000.0).clamp(0.0, 1.0));
+            // Charge-transfer inefficiency (CTI) softens HF gracefully as clock slows toward 25 kHz
+            let cti = 0.018 + 0.032 * (1.0 - (f_clk / 120_000.0).clamp(0.0, 1.0));
             for t in 1..=ticks {
                 let frac = t as f32 * inv_ticks;
                 let sample_at_tick = self.last_in + frac * (filtered_in - self.last_in);
-                let sat = (sample_at_tick * drive_gain).tanh() * inv_drive;
+                let driven = sample_at_tick * drive_gain;
+                let asym = driven + asym_bias * driven * driven;
+                let sat = asym.tanh() * inv_drive;
                 self.cti_state = (1.0 - cti) * sat + cti * self.cti_state;
 
                 // Read oldest bucket before overwriting
@@ -1332,14 +1381,15 @@ impl BbdChannel {
         // while preserving sample-and-hold BBD character.
         let bbd_raw = self.prev_out + self.clock_phase.clamp(0.0, 1.0) * (self.last_out - self.prev_out);
 
-        // 5. Clock-tracking 4th-order Sallen-Key Reconstruction LPF
+        // 5. Clock-tracking 4th-order Sallen-Key Reconstruction LPF (completes 8th-order response)
         let rec_out = self.rec_lp.process(bbd_raw, aa_fc, aa_q, SvfMode::Lp24, sr);
 
-        // 6. Matched RMS Post-Expander (1:2) restoring dynamics with authentic subtle breathing
+        // 6. Matched RMS Post-Expander (1:2) restoring dynamics (calibrated 24 ms release time constant)
         let sq_out = rec_out * rec_out;
         self.exp_env = self.exp_coeff * self.exp_env + (1.0 - self.exp_coeff) * sq_out;
         let rms_out = (self.exp_env + 1e-5).sqrt();
-        let exp_gain = 1.0 + compander_amt * ((rms_out / 0.35).clamp(0.32, 2.8) - 1.0);
+        let exp_ratio = (rms_out / 0.28).clamp(0.32, 2.8).powf(0.94);
+        let exp_gain = 1.0 + compander_amt * (exp_ratio - 1.0);
         self.dc.process(rec_out * exp_gain)
     }
 
@@ -1499,7 +1549,9 @@ impl SympEffect for SympBbdFlanger {
         let out_gain = self.params[13];
 
         let phase_inc = rate_hz / self.sr;
-        let tz_dry_samples = (base_ms * 0.001 * self.sr).clamp(4.0, (THROUGH_ZERO_BUF_LEN - 4) as f32);
+        // Compensate 8th-order Sallen-Key group delay (~0.11 ms) for accurate through-zero alignment
+        let tz_dry_samples = ((base_ms + 0.11) * 0.001 * self.sr)
+            .clamp(4.0, (THROUGH_ZERO_BUF_LEN - 4) as f32);
 
         for i in 0..n {
             let dry_l = l[i];
@@ -1531,10 +1583,10 @@ impl SympEffect for SympBbdFlanger {
                 self.lfo_phase -= 1.0;
             }
 
-            // Exponential-like delay sweep (musical logarithmic comb movement)
-            let span = depth * 0.82;
-            let delay_l = (base_ms * (2.0_f32).powf(mod_l * span)).clamp(0.3, 16.0);
-            let delay_r = (base_ms * (2.0_f32).powf(mod_r * span)).clamp(0.3, 16.0);
+            // Exponential delay sweep calibrated to 19:1 BBD clock ratio (~0.52 ms .. 10.10 ms)
+            let span = depth * 2.05;
+            let delay_l = (base_ms * (2.0_f32).powf(mod_l * span)).clamp(0.52, 10.10);
+            let delay_r = (base_ms * (2.0_f32).powf(mod_r * span)).clamp(0.52, 10.10);
 
             // Cross-channel regeneration matrix (soft-limited for runaway safety)
             let fb_to_l = regen * ((1.0 - cross_fb) * self.fb_l + cross_fb * self.fb_r);
@@ -1560,8 +1612,9 @@ impl SympEffect for SympBbdFlanger {
                 dry_r
             };
 
-            // In through-zero mode, invert wet polarity slightly when regen < 0 for deep null
-            let wet_pol = if through_zero && regen < 0.0 { -1.0 } else { 1.0 };
+            // Align wet polarity with regeneration sign so feedback poles reinforce comb peaks
+            // while opposing phases produce deep comb cancellation notches (and deep through-zero null).
+            let wet_pol = if regen < 0.0 { -1.0 } else { 1.0 };
             let out_l = (ref_l * (1.0 - mix) + wet_pol * wet_l * mix) * out_gain;
             let out_r = (ref_r * (1.0 - mix) + wet_pol * wet_r * mix) * out_gain;
 
@@ -2422,6 +2475,115 @@ mod tests {
         assert!(
             side_ratio > 0.08,
             "Expected wide stereo decorrelation from opposing BBD sweeps, got side_ratio={side_ratio}"
+        );
+    }
+
+    #[test]
+    fn bbd_flanger_calibrated_filter_comb_and_harmonics() {
+        let sr = 48_000.0_f32;
+
+        // Helper: measure steady-state sine gain (dB) through SympBbdFlanger
+        let measure_sine = |flanger: &mut SympBbdFlanger, freq_hz: f32, amp: f32| -> (f32, f32, f32) {
+            flanger.reset();
+            let settle = 12_000usize;
+            let meas = 8_192usize;
+            let total = settle + meas;
+            let mut l = vec![0.0_f32; total];
+            let mut r = vec![0.0_f32; total];
+            let w = TAU * freq_hz / sr;
+            for i in 0..total {
+                let s = amp * (w * i as f32).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            flanger.process_stereo(&mut l, &mut r);
+
+            let harmonic_mag = |mult: f32| -> f32 {
+                let mut re = 0.0_f32;
+                let mut im = 0.0_f32;
+                let mut wsum = 0.0_f32;
+                for i in 0..meas {
+                    let win = 0.5 * (1.0 - (TAU * i as f32 / meas as f32).cos());
+                    let y = l[settle + i];
+                    let ph = w * mult * (settle + i) as f32;
+                    re += win * y * ph.sin();
+                    im += win * y * ph.cos();
+                    wsum += win;
+                }
+                (2.0 * (re * re + im * im).sqrt() / wsum).max(1e-9)
+            };
+            let h1 = harmonic_mag(1.0);
+            let h2 = harmonic_mag(2.0);
+            let h3 = harmonic_mag(3.0);
+            (lin_to_db(h1 / amp), lin_to_db(h2 / h1), lin_to_db(h3 / h1))
+        };
+
+        // 1. Verify 8th-order Sallen-Key wet LPF at min delay (0.56 ms) & max delay (9.81 ms)
+        let mut fl = SympBbdFlanger::new(sr);
+        fl.set_param(0, 2.0); // Manual
+        fl.set_param(2, 0.0); // Depth 0
+        fl.set_param(4, 0.0); // Regen 0
+        fl.set_param(8, 1.0); // Filter Track 100%
+        fl.set_param(9, 0.7); // Compander
+        fl.set_param(10, 0.25); // Drive
+        fl.set_param(12, 1.0); // 100% Wet
+
+        fl.set_param(3, 0.56);
+        let (g4k_min, _, _) = measure_sine(&mut fl, 4_000.0, 0.25);
+        let (g11k_min, _, _) = measure_sine(&mut fl, 11_000.0, 0.25);
+        let (g18k_min, _, _) = measure_sine(&mut fl, 18_000.0, 0.25);
+
+        fl.set_param(3, 9.81);
+        let (g4k_max, _, _) = measure_sine(&mut fl, 4_000.0, 0.25);
+        let (g9k_max, _, _) = measure_sine(&mut fl, 9_000.0, 0.25);
+        let (g18k_max, _, _) = measure_sine(&mut fl, 18_000.0, 0.25);
+
+        // Passband near 11 kHz at min delay should be gently rolling off; 18 kHz deeply attenuated
+        assert!(
+            g11k_min - g4k_min > -6.0 && g11k_min - g4k_min < 2.0,
+            "Min-delay 11 kHz rel 4 kHz out of range: {:.2} dB",
+            g11k_min - g4k_min
+        );
+        assert!(
+            g18k_min - g4k_min < -28.0,
+            "Min-delay 18 kHz 8th-order stopband too shallow: {:.2} dB",
+            g18k_min - g4k_min
+        );
+        assert!(
+            g9k_max - g4k_max < g11k_min - g4k_min + 2.0 && g18k_max - g4k_max < -32.0,
+            "Max-delay 8th-order roll-off mismatch: 9k={:.2} dB, 18k={:.2} dB",
+            g9k_max - g4k_max,
+            g18k_max - g4k_max
+        );
+
+        // 2. Verify BBD saturation produces both even (H2) and odd (H3) harmonics at -6 dBFS
+        fl.set_param(3, 0.71);
+        let (_, h2_dbc, h3_dbc) = measure_sine(&mut fl, 1_000.0, 0.5);
+        assert!(
+            h2_dbc > -65.0 && h2_dbc < -25.0,
+            "Expected authentic asymmetric H2 in [-65, -25] dBc, got {h2_dbc:.1} dBc"
+        );
+        assert!(
+            h3_dbc > -45.0 && h3_dbc < -12.0,
+            "Expected authentic odd H3 in [-45, -12] dBc, got {h3_dbc:.1} dBc"
+        );
+
+        // 3. Verify deep comb notch & resonant peak at Manual=2.39 ms, Mix=0.5, Regen=0.80
+        fl.set_param(3, 2.39);
+        fl.set_param(4, 0.80);
+        fl.set_param(12, 0.50);
+        let mut min_db = 100.0_f32;
+        let mut max_db = -100.0_f32;
+        for step in 0..130 {
+            let f = 200.0 + step as f32 * 10.0;
+            let (g, _, _) = measure_sine(&mut fl, f, 0.20);
+            min_db = min_db.min(g);
+            max_db = max_db.max(g);
+        }
+        let comb_span = max_db - min_db;
+        assert!(
+            comb_span > 18.0,
+            "Expected deep resonant comb peak-to-notch span > 18 dB, got {comb_span:.2} dB (max={max_db:.2}, min={min_db:.2})"
         );
     }
 

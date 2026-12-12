@@ -36,6 +36,7 @@ use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKin
 use crate::primitives::{Adaa1Tanh, SrDcBlocker};
 use crate::rng::DetRng;
 use crate::semimod_presets::{MONOLITH_PRESETS, MONOLITH_PRESET_COUNT};
+use crate::simd_core::VoiceSleepGate;
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
 
@@ -498,66 +499,127 @@ impl SnappyAdsr {
     }
 }
 
-/// 24 dB/oct Nonlinear ZDF Transistor Ladder supporting both LP24 and pole-mixed HP24.
+/// 24 dB/oct transistor ladder after Huovilainen's nonlinear Moog model (DAFx-04: "Non-linear
+/// digital implementation of the Moog ladder filter"): every stage is a tanh-limited one-pole
+/// (tanh(in) - tanh(out)), resonance feeds back from the fourth stage through a half-sample
+/// delay, with the paper's cutoff/resonance tuning polynomials, run at 2x the host rate.
+/// Only light passband compensation, so the bass still thins out as resonance rises, as on the hardware.
+/// Returns low-pass and pole-mixed 24 dB high-pass.
 #[derive(Debug, Clone, Copy)]
 struct LadderFilter24 {
-    s: [f32; 4],
+    stage: [f32; 4],
+    stage_tanh: [f32; 3],
+    delay: [f32; 6],
+    last_in: f32,
     denormal_flip: f32,
 }
 
 impl LadderFilter24 {
+    /// Signal level (in our +/-1 units) where a ladder stage starts to bend, ~ 2 Vt.
+    const THERMAL: f32 = 1.0 / 1.25;
+    const MAKEUP: f32 = 1.45;
+
     const fn new() -> Self {
         Self {
-            s: [0.0; 4],
+            stage: [0.0; 4],
+            stage_tanh: [0.0; 3],
+            delay: [0.0; 6],
+            last_in: 0.0,
             denormal_flip: 1e-20,
         }
     }
 
     fn reset(&mut self) {
-        self.s = [0.0; 4];
-        self.denormal_flip = 1e-20;
+        *self = Self::new();
     }
 
     #[inline]
-    fn stage_sat(x: f32) -> f32 {
-        const VT: f32 = 1.35;
-        VT * (x / VT).tanh()
+    fn tanh_fast(x: f32) -> f32 {
+        if x > 4.97 {
+            return 1.0;
+        }
+        if x < -4.97 {
+            return -1.0;
+        }
+        let x2 = x * x;
+        let a = (((x2 + 378.0) * x2 + 17325.0) * x2 + 135135.0) * x;
+        let b = ((28.0 * x2 + 3150.0) * x2 + 62370.0) * x2 + 135135.0;
+        a / b
     }
 
-    /// Process one sample; returns `(lp24, hp24)`.
+    /// Process one sample; returns `(lp24, hp24)`. `resonance` 0..1 (self-oscillates near 1).
     #[inline]
     fn process_both(&mut self, input: f32, cutoff_hz: f32, resonance: f32, sample_rate: f32) -> (f32, f32) {
         self.denormal_flip = -self.denormal_flip;
-        let fc = cutoff_hz.clamp(22.0, sample_rate * 0.42);
-        let g = (PI * fc / sample_rate).tan();
-        let big_g = g / (1.0 + g);
-        let one_minus_g = 1.0 - big_g;
-        let g2 = big_g * big_g;
-        let g3 = g2 * big_g;
-        let g4 = g2 * g2;
+        // Tuning polynomials take cutoff relative to the host rate; the stages run at 2x.
+        let fc = (cutoff_hz.clamp(20.0, sample_rate * 0.45) / sample_rate).min(0.45);
+        let f = fc * 0.5;
+        let fc2 = fc * fc;
+        let fc3 = fc2 * fc;
+        let fcr = 1.8730 * fc3 + 0.4955 * fc2 - 0.6490 * fc + 0.9988;
+        let acr = -3.9364 * fc2 + 1.8409 * fc + 0.9968;
+        let t = Self::THERMAL;
+        let tune = (1.0 - (-2.0 * PI * f * fcr).exp()) / t;
+        let res_quad = 4.0 * resonance.clamp(0.0, 1.05) * acr;
 
-        // Resonance feedback gain (0..4.12; smooth self-oscillation above ~0.95)
-        let k = resonance.clamp(0.0, 1.0) * 4.12;
-        let s_sum = one_minus_g * (g3 * self.s[0] + g2 * self.s[1] + big_g * self.s[2] + self.s[3]);
-
-        // Bass-preserving compensation restores passband weight under high resonance
-        let x_comp = input * (1.0 + 0.40 * k) + self.denormal_flip;
-        let u = (x_comp - k * s_sum) / (1.0 + k * g4);
-
-        let mut y = [0.0_f32; 4];
-        let mut sig = u;
-        for i in 0..4 {
-            let sat_in = Self::stage_sat(sig);
-            let v = (sat_in - self.s[i]) * big_g;
-            let out = v + self.s[i];
-            self.s[i] = out + v;
-            y[i] = out;
-            sig = out;
+        let x_prev = self.last_in;
+        self.last_in = input;
+        let mut u_last = 0.0;
+        for k in 0..2 {
+            // Linear interpolation is the 2x upsampler; the two outputs are averaged on the way down.
+            let x = if k == 0 { 0.5 * (x_prev + input) } else { input } + self.denormal_flip;
+            let u = x - res_quad * self.delay[5];
+            u_last = u;
+            self.stage[0] = self.delay[0] + tune * (Self::tanh_fast(u * t) - self.stage_tanh[0]);
+            self.delay[0] = self.stage[0];
+            for j in 1..4 {
+                let inp = self.stage[j - 1];
+                self.stage_tanh[j - 1] = Self::tanh_fast(inp * t);
+                let fb = if j != 3 {
+                    self.stage_tanh[j]
+                } else {
+                    Self::tanh_fast(self.delay[j] * t)
+                };
+                self.stage[j] = self.delay[j] + tune * (self.stage_tanh[j - 1] - fb);
+                self.delay[j] = self.stage[j];
+            }
+            self.delay[5] = (self.stage[3] + self.delay[4]) * 0.5;
+            self.delay[4] = self.stage[3];
         }
-        let lp24 = y[3];
-        // Classic 4-pole ladder pole-mixing 24 dB/oct high-pass: u - 4*y1 + 6*y2 - 4*y3 + y4
-        let hp24 = u - 4.0 * y[0] + 6.0 * y[1] - 4.0 * y[2] + y[3];
+        // Make-up gain keeps preset levels where they were with the previous filter; the mild
+        // resonance term only softens (does not remove) the ladder's bass loss.
+        let makeup = Self::MAKEUP * (1.0 + 0.45 * resonance.clamp(0.0, 1.0));
+        let lp24 = self.delay[5] * makeup;
+        let y = self.stage;
+        // Pole-mixing 24 dB/oct high-pass: u - 4*y1 + 6*y2 - 4*y3 + y4
+        let hp24 = (u_last - 4.0 * y[0] + 6.0 * y[1] - 4.0 * y[2] + y[3]) * makeup;
         (lp24, hp24)
+    }
+}
+
+/// Slow analog VCO drift: a smoothed random walk of a few cents plus faint per-cycle jitter.
+#[derive(Debug, Clone, Copy)]
+struct VcoDrift {
+    walk: f32,
+    target: f32,
+    timer: f32,
+}
+
+impl VcoDrift {
+    const fn new() -> Self {
+        Self { walk: 0.0, target: 0.0, timer: 0.0 }
+    }
+
+    /// Returns a pitch offset in semitones (about +/-0.04 at most).
+    #[inline]
+    fn next(&mut self, rng: &mut DetRng, sample_rate: f32) -> f32 {
+        self.timer -= 1.0 / sample_rate;
+        if self.timer <= 0.0 {
+            self.timer = 0.6 + 1.8 * (0.5 + 0.5 * rng.next_bipolar());
+            self.target = 0.035 * rng.next_bipolar();
+        }
+        self.walk += exp_coeff(0.9, sample_rate) * (self.target - self.walk);
+        self.walk + 0.0015 * rng.next_bipolar()
     }
 }
 
@@ -927,9 +989,11 @@ pub struct SympMonolithEngine {
     pitch_bend_semi: f32,
     mod_wheel: f32,
     gate: bool,
+    sleep_gate: VoiceSleepGate,
 
     // Oscillators & audio-rate state
     osc_phase: [f32; 4],
+    drift: [VcoDrift; 4],
     last_osc: [f32; 4],
     last_f1_out: f32,
 
@@ -975,6 +1039,8 @@ impl SympMonolithEngine {
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(8000.0);
         let preset = MONOLITH_PRESETS[0];
+        let mut sleep_gate = VoiceSleepGate::from_hold_ms(20.0, sr);
+        sleep_gate.sleep_now();
         let mut engine = Self {
             sample_rate: sr,
             preset_index: 0,
@@ -996,7 +1062,9 @@ impl SympMonolithEngine {
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
             gate: false,
+            sleep_gate,
             osc_phase: [0.0; 4],
+            drift: [VcoDrift::new(); 4],
             last_osc: [0.0; 4],
             last_f1_out: 0.0,
             rng: DetRng::new(0x51A0_0417_9E37_79B9),
@@ -1032,6 +1100,12 @@ impl SympMonolithEngine {
     /// Access current active preset state.
     pub fn preset(&self) -> &MonolithPreset {
         &self.preset
+    }
+
+    /// Returns `true` when the voice DSP path is silence-gated asleep.
+    #[inline]
+    pub fn is_voice_asleep(&self) -> bool {
+        self.sleep_gate.is_asleep()
     }
 
     /// Load a custom preset struct directly into Scene A (zero allocation).
@@ -1186,6 +1260,7 @@ impl SympMonolithEngine {
 
                 self.velocity = velocity.clamp(0.05, 1.0);
                 self.gate = true;
+                self.sleep_gate.wake();
                 self.update_paraphonic_targets();
 
                 if was_empty && self.preset.glide_ms < 2.0 {
@@ -1254,6 +1329,7 @@ impl SympMonolithEngine {
         self.seq_cur_pitch = self.preset.seq_pitch[s];
         self.seq_cur_vel = self.preset.seq_vel[s].clamp(0.0, 1.0);
         if self.seq_cur_vel > 0.01 {
+            self.sleep_gate.wake();
             self.seq_pitch_env = 1.0;
             self.filter_env.trigger();
             self.amp_env.trigger();
@@ -1267,265 +1343,289 @@ impl SympMonolithEngine {
     fn tick_sample(&mut self) -> (f32, f32) {
         let sr = self.sample_rate;
 
-        // 1. Advance 8-Step Analog Pitch/Velocity Percussion Sequencer
-        if self.preset.seq_enabled && self.gate {
-            let steps_per_sec = (self.preset.seq_bpm.clamp(40.0, 260.0) / 60.0) * 4.0;
-            self.seq_phase += steps_per_sec / sr;
-            if self.seq_phase >= 1.0 {
-                self.seq_phase -= 1.0;
-                self.seq_step = (self.seq_step + 1) & 7;
-                self.trigger_seq_step(self.seq_step);
-            }
-            // Release envelopes partway through each step for snappy analog percussion/acid gates
-            if self.seq_phase > 0.55 && self.seq_cur_vel > 0.01 {
-                self.filter_env.release();
-                self.amp_env.release();
-            }
-        }
-        // Decay percussion pitch-drop envelope
-        let pitch_dec_sec = (self.preset.seq_pitch_decay_ms * 0.001).max(0.003);
-        let pitch_c = exp_coeff(pitch_dec_sec * 0.45, sr);
-        self.seq_pitch_env += pitch_c * (0.0 - self.seq_pitch_env);
-
-        // 2. Envelopes & Audio-Rate LFO
-        let f_env = self.filter_env.next(self.preset.filter_adsr, sr);
-        let a_env = self.amp_env.next(self.preset.amp_adsr, sr);
-
-        let lfo_dt = (self.preset.lfo_rate_hz.clamp(0.05, 240.0) / sr).min(0.45);
-        self.lfo_phase += lfo_dt;
-        if self.lfo_phase >= 1.0 {
-            self.lfo_phase -= 1.0;
-            self.sh_value = self.rng.next_bipolar();
-        }
-        let lfo_val = match self.preset.lfo_wave {
-            LfoWave::Triangle => {
-                if self.lfo_phase < 0.5 {
-                    4.0 * self.lfo_phase - 1.0
-                } else {
-                    3.0 - 4.0 * self.lfo_phase
+        let (dry_l, dry_r, mod_delay_time, mod_delay_fbk, mod_spring_mix) = if self.sleep_gate.is_asleep() {
+            (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+        } else {
+            // 1. Advance 8-Step Analog Pitch/Velocity Percussion Sequencer
+            if self.preset.seq_enabled && self.gate {
+                let steps_per_sec = (self.preset.seq_bpm.clamp(40.0, 260.0) / 60.0) * 4.0;
+                self.seq_phase += steps_per_sec / sr;
+                if self.seq_phase >= 1.0 {
+                    self.seq_phase -= 1.0;
+                    self.seq_step = (self.seq_step + 1) & 7;
+                    self.trigger_seq_step(self.seq_step);
+                }
+                // Release envelopes partway through each step for snappy analog percussion/acid gates
+                if self.seq_phase > 0.55 && self.seq_cur_vel > 0.01 {
+                    self.filter_env.release();
+                    self.amp_env.release();
                 }
             }
-            LfoWave::Sawtooth => 2.0 * self.lfo_phase - 1.0,
-            LfoWave::Square => {
-                if self.lfo_phase < 0.5 {
-                    1.0
-                } else {
-                    -1.0
+            // Decay percussion pitch-drop envelope
+            let pitch_dec_sec = (self.preset.seq_pitch_decay_ms * 0.001).max(0.003);
+            let pitch_c = exp_coeff(pitch_dec_sec * 0.45, sr);
+            self.seq_pitch_env += pitch_c * (0.0 - self.seq_pitch_env);
+
+            // 2. Envelopes & Audio-Rate LFO
+            let f_env = self.filter_env.next(self.preset.filter_adsr, sr);
+            let a_env = self.amp_env.next(self.preset.amp_adsr, sr);
+
+            let lfo_dt = (self.preset.lfo_rate_hz.clamp(0.05, 240.0) / sr).min(0.45);
+            self.lfo_phase += lfo_dt;
+            if self.lfo_phase >= 1.0 {
+                self.lfo_phase -= 1.0;
+                self.sh_value = self.rng.next_bipolar();
+            }
+            let lfo_val = match self.preset.lfo_wave {
+                LfoWave::Triangle => {
+                    if self.lfo_phase < 0.5 {
+                        4.0 * self.lfo_phase - 1.0
+                    } else {
+                        3.0 - 4.0 * self.lfo_phase
+                    }
                 }
-            }
-            LfoWave::SampleHold => self.sh_value,
-        };
-
-        // Noise (white & sample-rate-invariant pink)
-        let white_noise = self.rng.next_bipolar();
-        let pink_noise = self.pink.process(white_noise, sr);
-        let noise_sig = white_noise * (1.0 - self.preset.noise_pink) + pink_noise * self.preset.noise_pink;
-
-        // 3. Evaluate Real-Time Patch-Cable Matrix ([PatchCable; 8], zero alloc)
-        let key_track_norm = ((self.voice_notes[0] - 60.0) / 36.0).clamp(-1.5, 1.5);
-        let mut mod_osc_pitch = [0.0_f32; 4]; // semitones
-        let mut mod_osc2_fm = 0.0_f32;
-        let mut mod_pwm = 0.0_f32;
-        let mut mod_cut1 = 0.0_f32; // octaves
-        let mut mod_cut2 = 0.0_f32; // octaves
-        let mut mod_res = 0.0_f32;
-        let mut mod_drive = 0.0_f32;
-        let mut mod_delay_time = 0.0_f32; // ms
-        let mut mod_delay_fbk = 0.0_f32;
-        let mut mod_spring_mix = 0.0_f32;
-        let mut mod_vca = 0.0_f32;
-        let mut mod_pan = 0.0_f32;
-
-        for cable in &self.preset.cables {
-            if cable.src == PatchSrc::None || cable.dst == PatchDst::None || cable.amount == 0.0 {
-                continue;
-            }
-            let src_val = match cable.src {
-                PatchSrc::None => 0.0,
-                PatchSrc::Osc1 => self.last_osc[0],
-                PatchSrc::Osc2 => self.last_osc[1],
-                PatchSrc::Osc3 => self.last_osc[2],
-                PatchSrc::Osc4 => self.last_osc[3],
-                PatchSrc::Lfo => lfo_val,
-                PatchSrc::SampleHold => self.sh_value,
-                PatchSrc::FilterEnv => f_env,
-                PatchSrc::AmpEnv => a_env,
-                PatchSrc::Noise => noise_sig,
-                PatchSrc::SeqPitch => self.seq_cur_pitch / 12.0,
-                PatchSrc::SeqVel => self.seq_cur_vel,
-                PatchSrc::KeyTrack => key_track_norm,
-                PatchSrc::Velocity => self.velocity,
-                PatchSrc::ModWheel => self.mod_wheel,
-                PatchSrc::Filter1Out => self.last_f1_out,
+                LfoWave::Sawtooth => 2.0 * self.lfo_phase - 1.0,
+                LfoWave::Square => {
+                    if self.lfo_phase < 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                LfoWave::SampleHold => self.sh_value,
             };
-            let v = src_val * cable.amount;
-            match cable.dst {
-                PatchDst::None => {}
-                PatchDst::Osc1Pitch => mod_osc_pitch[0] += v * 12.0,
-                PatchDst::Osc2Pitch => mod_osc_pitch[1] += v * 12.0,
-                PatchDst::Osc3Pitch => mod_osc_pitch[2] += v * 12.0,
-                PatchDst::Osc4Pitch => mod_osc_pitch[3] += v * 12.0,
-                PatchDst::Osc2Fm => mod_osc2_fm += v,
-                PatchDst::Pwm => mod_pwm += v * 0.42,
-                PatchDst::Cutoff1 => mod_cut1 += v * 4.0,
-                PatchDst::Cutoff2 => mod_cut2 += v * 4.0,
-                PatchDst::Resonance => mod_res += v * 0.55,
-                PatchDst::MixDrive => mod_drive += v * 0.75,
-                PatchDst::DelayTime => mod_delay_time += v * 90.0,
-                PatchDst::DelayFbk => mod_delay_fbk += v * 0.45,
-                PatchDst::SpringMix => mod_spring_mix += v * 0.50,
-                PatchDst::VcaAmp => mod_vca += v * 0.55,
-                PatchDst::Pan => mod_pan += v * 0.85,
-            }
-        }
 
-        // 4. 4 PolyBLEP/PolyBLAMP Oscillators (Paraphonic + Hard Sync + Audio-Rate FM)
-        const UNISON_SPREAD: [f32; 4] = [-0.14, -0.045, 0.045, 0.14];
-        let is_unison = self.preset.voice_mode == ParaphonicMode::Unison4;
-        let seq_offset = if self.preset.seq_enabled {
-            self.seq_cur_pitch + self.seq_pitch_env * self.preset.seq_pitch_env_semi
-        } else {
-            0.0
-        };
-        let pw = (self.preset.pwm_width + lfo_val * self.preset.lfo_to_pwm + mod_pwm).clamp(0.08, 0.92);
-        let lfo_pitch = lfo_val * (self.preset.lfo_to_pitch + self.mod_wheel * 0.35);
+            // Noise (white & sample-rate-invariant pink)
+            let white_noise = self.rng.next_bipolar();
+            let pink_noise = self.pink.process(white_noise, sr);
+            let noise_sig = white_noise * (1.0 - self.preset.noise_pink) + pink_noise * self.preset.noise_pink;
 
-        let mut osc_out = [0.0_f32; 4];
-        let mut osc1_wrapped = false;
-        let mut osc1_frac = 0.0_f32;
+            // 3. Evaluate Real-Time Patch-Cable Matrix ([PatchCable; 8], zero alloc)
+            let key_track_norm = ((self.voice_notes[0] - 60.0) / 36.0).clamp(-1.5, 1.5);
+            let mut mod_osc_pitch = [0.0_f32; 4]; // semitones
+            let mut mod_osc2_fm = 0.0_f32;
+            let mut mod_pwm = 0.0_f32;
+            let mut mod_cut1 = 0.0_f32; // octaves
+            let mut mod_cut2 = 0.0_f32; // octaves
+            let mut mod_res = 0.0_f32;
+            let mut mod_drive = 0.0_f32;
+            let mut mod_delay_time = 0.0_f32; // ms
+            let mut mod_delay_fbk = 0.0_f32;
+            let mut mod_spring_mix = 0.0_f32;
+            let mut mod_vca = 0.0_f32;
+            let mut mod_pan = 0.0_f32;
 
-        // Osc 1 first (master for Hard Sync & FM source for Osc 2)
-        {
-            let spec = self.preset.oscs[0];
-            let base_note = self.voice_smoothers[0].next();
-            let unison = if is_unison { UNISON_SPREAD[0] } else { 0.0 };
-            let note = base_note
-                + (spec.octave as f32) * 12.0
-                + spec.detune_semi
-                + unison
-                + self.pitch_bend_semi
-                + seq_offset
-                + lfo_pitch
-                + mod_osc_pitch[0];
-            let freq = midi_note_to_hz(note.clamp(8.0, 132.0)).clamp(12.0, sr * 0.44);
-            let dt = freq / sr;
-            self.osc_phase[0] += dt;
-            if self.osc_phase[0] >= 1.0 {
-                self.osc_phase[0] -= 1.0;
-                osc1_wrapped = true;
-                osc1_frac = (self.osc_phase[0] / dt.max(1e-7)).clamp(0.0, 1.0);
-            }
-            osc_out[0] = eval_wave(spec.wave, self.osc_phase[0], dt, pw);
-        }
-
-        // Osc 2..4
-        let fm_amt = (self.preset.fm_depth + mod_osc2_fm).clamp(0.0, 1.8);
-        for i in 1..4 {
-            let spec = self.preset.oscs[i];
-            let base_note = self.voice_smoothers[i].next();
-            let unison = if is_unison { UNISON_SPREAD[i] } else { 0.0 };
-            let note = base_note
-                + (spec.octave as f32) * 12.0
-                + spec.detune_semi
-                + unison
-                + self.pitch_bend_semi
-                + seq_offset
-                + lfo_pitch
-                + mod_osc_pitch[i];
-            let mut freq = midi_note_to_hz(note.clamp(8.0, 132.0));
-            if i == 1 && fm_amt > 1e-4 {
-                // Audio-rate linear FM from Osc 1 -> Osc 2
-                freq *= (1.0 + osc_out[0] * fm_amt * 2.6).clamp(0.1, 8.0);
-            }
-            let freq = freq.clamp(12.0, sr * 0.44);
-            let dt = freq / sr;
-            if spec.hard_sync && osc1_wrapped {
-                self.osc_phase[i] = (osc1_frac * dt) % 1.0;
-            } else {
-                self.osc_phase[i] += dt;
-                if self.osc_phase[i] >= 1.0 {
-                    self.osc_phase[i] -= 1.0;
+            for cable in &self.preset.cables {
+                if cable.src == PatchSrc::None || cable.dst == PatchDst::None || cable.amount == 0.0 {
+                    continue;
+                }
+                let src_val = match cable.src {
+                    PatchSrc::None => 0.0,
+                    PatchSrc::Osc1 => self.last_osc[0],
+                    PatchSrc::Osc2 => self.last_osc[1],
+                    PatchSrc::Osc3 => self.last_osc[2],
+                    PatchSrc::Osc4 => self.last_osc[3],
+                    PatchSrc::Lfo => lfo_val,
+                    PatchSrc::SampleHold => self.sh_value,
+                    PatchSrc::FilterEnv => f_env,
+                    PatchSrc::AmpEnv => a_env,
+                    PatchSrc::Noise => noise_sig,
+                    PatchSrc::SeqPitch => self.seq_cur_pitch / 12.0,
+                    PatchSrc::SeqVel => self.seq_cur_vel,
+                    PatchSrc::KeyTrack => key_track_norm,
+                    PatchSrc::Velocity => self.velocity,
+                    PatchSrc::ModWheel => self.mod_wheel,
+                    PatchSrc::Filter1Out => self.last_f1_out,
+                };
+                let v = src_val * cable.amount;
+                match cable.dst {
+                    PatchDst::None => {}
+                    PatchDst::Osc1Pitch => mod_osc_pitch[0] += v * 12.0,
+                    PatchDst::Osc2Pitch => mod_osc_pitch[1] += v * 12.0,
+                    PatchDst::Osc3Pitch => mod_osc_pitch[2] += v * 12.0,
+                    PatchDst::Osc4Pitch => mod_osc_pitch[3] += v * 12.0,
+                    PatchDst::Osc2Fm => mod_osc2_fm += v,
+                    PatchDst::Pwm => mod_pwm += v * 0.42,
+                    PatchDst::Cutoff1 => mod_cut1 += v * 4.0,
+                    PatchDst::Cutoff2 => mod_cut2 += v * 4.0,
+                    PatchDst::Resonance => mod_res += v * 0.55,
+                    PatchDst::MixDrive => mod_drive += v * 0.75,
+                    PatchDst::DelayTime => mod_delay_time += v * 90.0,
+                    PatchDst::DelayFbk => mod_delay_fbk += v * 0.45,
+                    PatchDst::SpringMix => mod_spring_mix += v * 0.50,
+                    PatchDst::VcaAmp => mod_vca += v * 0.55,
+                    PatchDst::Pan => mod_pan += v * 0.85,
                 }
             }
-            osc_out[i] = eval_wave(spec.wave, self.osc_phase[i], dt, pw);
-        }
-        self.last_osc = osc_out;
 
-        // 5. CP3-Style Discrete Overdrive Mixer (asymmetric transistor warmth + noise)
-        let mut mix = 0.0_f32;
-        for i in 0..4 {
-            mix += osc_out[i] * self.preset.oscs[i].level;
-        }
-        mix += noise_sig * self.preset.noise_level;
-        mix *= 0.42;
+            // 4. 4 PolyBLEP/PolyBLAMP Oscillators (Paraphonic + Hard Sync + Audio-Rate FM)
+            const UNISON_SPREAD: [f32; 4] = [-0.14, -0.045, 0.045, 0.14];
+            let is_unison = self.preset.voice_mode == ParaphonicMode::Unison4;
+            let seq_offset = if self.preset.seq_enabled {
+                self.seq_cur_pitch + self.seq_pitch_env * self.preset.seq_pitch_env_semi
+            } else {
+                0.0
+            };
+            let pw = (self.preset.pwm_width + lfo_val * self.preset.lfo_to_pwm + mod_pwm).clamp(0.08, 0.92);
+            let lfo_pitch = lfo_val * (self.preset.lfo_to_pitch + self.mod_wheel * 0.35);
 
-        let drive = (self.preset.mix_drive + mod_drive).clamp(0.0, 1.5);
-        let pre = mix * (1.0 + drive * 4.2);
-        // Subtle CP3-style asymmetric 2nd-harmonic nonlinearity before ADAA1 tanh
-        let asym = pre + 0.14 * drive * pre * pre;
-        let driven = self.mixer_dc.process(self.mixer_sat.process(asym));
-
-        // 6. Dual 24 dB/oct Transistor Ladder Filters
-        let base_cut = self.cutoff_smoother.next();
-        let spacing_semi = self.spacing_smoother.next();
-        let res1 = (self.res1_smoother.next() + mod_res).clamp(0.0, 0.995);
-        let res2 = (self.res2_smoother.next() + mod_res).clamp(0.0, 0.995);
-
-        let kbd_oct = ((self.voice_notes[0] - 60.0) / 12.0) * self.preset.key_track;
-        let env_oct = f_env * self.preset.filter_env_amt * 5.2;
-        let lfo_oct = lfo_val * self.preset.lfo_to_cutoff;
-
-        let cut1 = (base_cut * 2.0_f32.powf(kbd_oct + env_oct + lfo_oct + mod_cut1))
-            .clamp(24.0, sr * 0.42);
-        let cut2 = (base_cut
-            * 2.0_f32.powf(kbd_oct + env_oct + lfo_oct + spacing_semi / 12.0 + mod_cut2))
-            .clamp(24.0, sr * 0.42);
-
-        let (filt_l, filt_r) = match self.preset.filter_mode {
-            DualFilterMode::SeriesHpLp => {
-                // Filter 1 = 24 dB HPF at cut1 -> Filter 2 = 24 dB LPF at cut2
-                let (_lp1, hp1) = self.filter1.process_both(driven, cut1 * 0.45, res1 * 0.72, sr);
-                self.last_f1_out = hp1;
-                let (lp2, _hp2) = self.filter2.process_both(hp1, cut2, res2, sr);
-                (lp2, lp2)
+            let mut drift_semi = [0.0_f32; 4];
+            for (i, d) in self.drift.iter_mut().enumerate() {
+                drift_semi[i] = d.next(&mut self.rng, sr);
             }
-            DualFilterMode::StereoDualLp => {
-                // Dual Stereo 24 dB LPFs with Cutoff Spacing (and slight unison stereo feed)
-                let in_l = if is_unison {
-                    driven + 0.12 * (osc_out[0] - osc_out[3])
+            let mut osc_out = [0.0_f32; 4];
+            let mut osc1_wrapped = false;
+            let mut osc1_frac = 0.0_f32;
+
+            // Osc 1 first (master for Hard Sync & FM source for Osc 2)
+            {
+                let spec = self.preset.oscs[0];
+                let base_note = self.voice_smoothers[0].next();
+                let unison = if is_unison { UNISON_SPREAD[0] } else { 0.0 };
+                let note = base_note
+                    + (spec.octave as f32) * 12.0
+                    + spec.detune_semi
+                    + unison
+                    + self.pitch_bend_semi
+                    + seq_offset
+                    + lfo_pitch
+                    + drift_semi[0]
+                    + mod_osc_pitch[0];
+                let freq = midi_note_to_hz(note.clamp(8.0, 132.0)).clamp(12.0, sr * 0.44);
+                let dt = freq / sr;
+                self.osc_phase[0] += dt;
+                if self.osc_phase[0] >= 1.0 {
+                    self.osc_phase[0] -= 1.0;
+                    osc1_wrapped = true;
+                    osc1_frac = (self.osc_phase[0] / dt.max(1e-7)).clamp(0.0, 1.0);
+                }
+                osc_out[0] = eval_wave(spec.wave, self.osc_phase[0], dt, pw);
+            }
+
+            // Osc 2..4
+            let fm_amt = (self.preset.fm_depth + mod_osc2_fm).clamp(0.0, 1.8);
+            for i in 1..4 {
+                let spec = self.preset.oscs[i];
+                let base_note = self.voice_smoothers[i].next();
+                let unison = if is_unison { UNISON_SPREAD[i] } else { 0.0 };
+                let note = base_note
+                    + (spec.octave as f32) * 12.0
+                    + spec.detune_semi
+                    + unison
+                    + self.pitch_bend_semi
+                    + seq_offset
+                    + lfo_pitch
+                    + drift_semi[i]
+                    + mod_osc_pitch[i];
+                let mut freq = midi_note_to_hz(note.clamp(8.0, 132.0));
+                if i == 1 && fm_amt > 1e-4 {
+                    // Audio-rate linear FM from Osc 1 -> Osc 2
+                    freq *= (1.0 + osc_out[0] * fm_amt * 2.6).clamp(0.1, 8.0);
+                }
+                let freq = freq.clamp(12.0, sr * 0.44);
+                let dt = freq / sr;
+                if spec.hard_sync && osc1_wrapped {
+                    self.osc_phase[i] = (osc1_frac * dt) % 1.0;
                 } else {
-                    driven
-                };
-                let in_r = if is_unison {
-                    driven + 0.12 * (osc_out[3] - osc_out[0])
-                } else {
-                    driven
-                };
-                let (lp1, _) = self.filter1.process_both(in_l, cut1, res1, sr);
-                let (lp2, _) = self.filter2.process_both(in_r, cut2, res2, sr);
-                self.last_f1_out = lp1;
-                (lp1, lp2)
+                    self.osc_phase[i] += dt;
+                    if self.osc_phase[i] >= 1.0 {
+                        self.osc_phase[i] -= 1.0;
+                    }
+                }
+                osc_out[i] = eval_wave(spec.wave, self.osc_phase[i], dt, pw);
             }
-            DualFilterMode::Parallel => {
-                let (lp1, _) = self.filter1.process_both(driven, cut1, res1, sr);
-                let (lp2, _) = self.filter2.process_both(driven, cut2, res2, sr);
-                self.last_f1_out = lp1;
-                (0.74 * lp1 + 0.26 * lp2, 0.26 * lp1 + 0.74 * lp2)
-            }
-        };
+            self.last_osc = osc_out;
 
-        // 7. VCA & Stereo Panning
-        let vel_scale = if self.preset.seq_enabled {
-            (0.25 + 0.75 * self.seq_cur_vel) * (0.4 + 0.6 * self.velocity)
-        } else {
-            0.30 + 0.70 * self.velocity
+            // 5. CP3-Style Discrete Overdrive Mixer (asymmetric transistor warmth + noise)
+            let mut mix = 0.0_f32;
+            for i in 0..4 {
+                mix += osc_out[i] * self.preset.oscs[i].level;
+            }
+            mix += noise_sig * self.preset.noise_level;
+            mix *= 0.42;
+
+            let drive = (self.preset.mix_drive + mod_drive).clamp(0.0, 1.5);
+            let pre = mix * (1.0 + drive * 4.2);
+            // Subtle CP3-style asymmetric 2nd-harmonic nonlinearity before ADAA1 tanh
+            let asym = pre + 0.14 * drive * pre * pre;
+            let driven = self.mixer_dc.process(self.mixer_sat.process(asym));
+
+            // 6. Dual 24 dB/oct Transistor Ladder Filters
+            let base_cut = self.cutoff_smoother.next();
+            let spacing_semi = self.spacing_smoother.next();
+            let res1 = (self.res1_smoother.next() + mod_res).clamp(0.0, 0.995);
+            let res2 = (self.res2_smoother.next() + mod_res).clamp(0.0, 0.995);
+
+            let kbd_oct = ((self.voice_notes[0] - 60.0) / 12.0) * self.preset.key_track;
+            let env_oct = f_env * self.preset.filter_env_amt * 5.2;
+            let lfo_oct = lfo_val * self.preset.lfo_to_cutoff;
+
+            let cut1 = (base_cut * 2.0_f32.powf(kbd_oct + env_oct + lfo_oct + mod_cut1))
+                .clamp(24.0, sr * 0.42);
+            let cut2 = (base_cut
+                * 2.0_f32.powf(kbd_oct + env_oct + lfo_oct + spacing_semi / 12.0 + mod_cut2))
+                .clamp(24.0, sr * 0.42);
+
+            let (filt_l, filt_r) = match self.preset.filter_mode {
+                DualFilterMode::SeriesHpLp => {
+                    // Filter 1 = 24 dB HPF at cut1 -> Filter 2 = 24 dB LPF at cut2
+                    let (_lp1, hp1) = self.filter1.process_both(driven, cut1 * 0.45, res1 * 0.72, sr);
+                    self.last_f1_out = hp1;
+                    let (lp2, _hp2) = self.filter2.process_both(hp1, cut2, res2, sr);
+                    (lp2, lp2)
+                }
+                DualFilterMode::StereoDualLp => {
+                    // Dual Stereo 24 dB LPFs with Cutoff Spacing (and slight unison stereo feed)
+                    let in_l = if is_unison {
+                        driven + 0.12 * (osc_out[0] - osc_out[3])
+                    } else {
+                        driven
+                    };
+                    let in_r = if is_unison {
+                        driven + 0.12 * (osc_out[3] - osc_out[0])
+                    } else {
+                        driven
+                    };
+                    let (lp1, _) = self.filter1.process_both(in_l, cut1, res1, sr);
+                    let (lp2, _) = self.filter2.process_both(in_r, cut2, res2, sr);
+                    self.last_f1_out = lp1;
+                    (lp1, lp2)
+                }
+                DualFilterMode::Parallel => {
+                    let (lp1, _) = self.filter1.process_both(driven, cut1, res1, sr);
+                    let (lp2, _) = self.filter2.process_both(driven, cut2, res2, sr);
+                    self.last_f1_out = lp1;
+                    (0.74 * lp1 + 0.26 * lp2, 0.26 * lp1 + 0.74 * lp2)
+                }
+            };
+
+            // 7. VCA & Stereo Panning + Silence-Gating Detector
+            let vel_scale = if self.preset.seq_enabled {
+                (0.25 + 0.75 * self.seq_cur_vel) * (0.4 + 0.6 * self.velocity)
+            } else {
+                0.30 + 0.70 * self.velocity
+            };
+            let vca = (a_env * vel_scale * (1.0 + mod_vca).clamp(0.0, 1.8)).clamp(0.0, 2.0);
+            let pan = mod_pan.clamp(-0.95, 0.95);
+            let gain_l = (0.7071 * (1.0 - pan)).clamp(0.05, 1.35);
+            let gain_r = (0.7071 * (1.0 + pan)).clamp(0.05, 1.35);
+            let dry_l = filt_l * vca * gain_l;
+            let dry_r = filt_r * vca * gain_r;
+
+            let voice_peak = dry_l.abs().max(dry_r.abs());
+            if self.amp_env.stage == EnvStage::Attack || (self.preset.seq_enabled && self.gate) {
+                self.sleep_gate.wake();
+            } else if self.amp_env.stage == EnvStage::Idle
+                || self.amp_env.stage == EnvStage::Release
+                || a_env <= 1e-4
+            {
+                self.sleep_gate.update_sample(voice_peak);
+            } else if voice_peak > self.sleep_gate.threshold() {
+                self.sleep_gate.wake();
+            }
+
+            (dry_l, dry_r, mod_delay_time, mod_delay_fbk, mod_spring_mix)
         };
-        let vca = (a_env * vel_scale * (1.0 + mod_vca).clamp(0.0, 1.8)).clamp(0.0, 2.0);
-        let pan = mod_pan.clamp(-0.95, 0.95);
-        let gain_l = (0.7071 * (1.0 - pan)).clamp(0.05, 1.35);
-        let gain_r = (0.7071 * (1.0 + pan)).clamp(0.05, 1.35);
-        let dry_l = filt_l * vca * gain_l;
-        let dry_r = filt_r * vca * gain_r;
 
         // 8. Stereo Analog BBD Delay
         let bbd_mix = self.preset.bbd_mix.clamp(0.0, 0.85);
@@ -1730,6 +1830,11 @@ impl SympInstrument for SympMonolithEngine {
         self.out_dc_l.set_sample_rate(self.sample_rate, 10.0);
         self.out_dc_r.set_sample_rate(self.sample_rate, 10.0);
         self.bbd.set_sample_rate(self.sample_rate);
+        let was_asleep = self.sleep_gate.is_asleep();
+        self.sleep_gate = VoiceSleepGate::from_hold_ms(20.0, self.sample_rate);
+        if was_asleep {
+            self.sleep_gate.sleep_now();
+        }
     }
 
     fn reset(&mut self) {
@@ -1743,6 +1848,7 @@ impl SympInstrument for SympMonolithEngine {
         self.pitch_bend_semi = 0.0;
         self.mod_wheel = 0.0;
         self.gate = false;
+        self.sleep_gate.sleep_now();
         self.osc_phase = [0.0; 4];
         self.last_osc = [0.0; 4];
         self.last_f1_out = 0.0;
@@ -1751,6 +1857,7 @@ impl SympInstrument for SympMonolithEngine {
         self.mixer_sat.clear();
         self.mixer_dc.clear();
         self.filter1.reset();
+        self.drift = [VcoDrift::new(); 4];
         self.filter2.reset();
         self.cutoff_smoother.reset(self.preset.cutoff_hz.clamp(30.0, 18000.0));
         self.spacing_smoother.reset(self.preset.cutoff_spacing.clamp(-36.0, 36.0));
@@ -1913,6 +2020,27 @@ mod tests {
                 ratio < 1.35,
                 "Preset {idx} diverged between 48k (rms={rms48:.4}) and 96k (rms={rms96:.4}), ratio={ratio:.2}"
             );
+        }
+    }
+
+    #[test]
+    fn ladder_self_oscillates_at_cutoff_and_tracks_it() {
+        for &(sr, fc) in &[(48_000.0_f32, 440.0_f32), (48_000.0, 1760.0), (96_000.0, 880.0), (44_100.0, 220.0)] {
+            let mut f = LadderFilter24::new();
+            let n = (sr * 1.5) as usize;
+            let mut out = vec![0.0_f32; n];
+            for (i, o) in out.iter_mut().enumerate() {
+                let x = if i == 0 { 0.5 } else { 0.0 };
+                *o = f.process_both(x, fc, 1.02, sr).0;
+            }
+            // Count zero crossings over the last half second, once the oscillation has settled.
+            let tail = &out[n - (sr * 0.5) as usize..];
+            let peak = tail.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+            assert!(peak > 0.05 && peak < 3.0, "sr {sr} fc {fc}: self-oscillation level {peak}");
+            let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32;
+            let freq = crossings / 0.5;
+            let err = (freq / fc - 1.0).abs();
+            assert!(err < 0.06, "sr {sr}: rings at {freq} Hz for cutoff {fc}");
         }
     }
 
@@ -2126,5 +2254,68 @@ mod tests {
             assert!(sweep_l.iter().all(|s| s.is_finite() && s.abs() <= 1.05));
             assert!(sweep_r.iter().all(|s| s.is_finite() && s.abs() <= 1.05));
         }
+    }
+
+    #[test]
+    fn monolith_voice_sleep_gate_sleeps_when_idle_and_wakes_on_note_on() {
+        let mut eng = SympMonolithEngine::new(48_000.0);
+        let mut preset = *eng.preset();
+        preset.amp_adsr = [0.002, 0.02, 0.7, 0.012];
+        preset.bbd_mix = 0.0;
+        preset.spring_mix = 0.0;
+        preset.seq_enabled = false;
+        eng.set_custom_preset(preset);
+        eng.reset();
+
+        assert!(eng.is_voice_asleep(), "Engine should start asleep after reset()");
+
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+
+        // Idle process stays asleep with zero allocations and exact silence
+        crate::tests::assert_zero_allocs("monolith_idle_sleep", || {
+            eng.process(&[], &mut l, &mut r);
+        });
+        assert!(eng.is_voice_asleep());
+        assert!(l.iter().all(|&s| s == 0.0) && r.iter().all(|&s| s == 0.0));
+
+        // NoteOn wakes immediately and produces audible output
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 60,
+                velocity: 0.9,
+            },
+        }];
+        crate::tests::assert_zero_allocs("monolith_wake_note_on", || {
+            eng.process(&note_on, &mut l, &mut r);
+        });
+        assert!(!eng.is_voice_asleep(), "NoteOn must wake voice immediately");
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected audible attack after wake");
+
+        // NoteOff followed by ~200 ms of decay must put the voice back to sleep
+        let note_off = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOff { note: 60 },
+        }];
+        crate::tests::assert_zero_allocs("monolith_release_to_sleep", || {
+            eng.process(&note_off, &mut l, &mut r);
+            for _ in 0..40 {
+                eng.process(&[], &mut l, &mut r);
+            }
+        });
+        assert!(
+            eng.is_voice_asleep(),
+            "Voice should transition to sleep after NoteOff release decay"
+        );
+
+        // Changing sample rate while asleep preserves asleep state, and next NoteOn wakes cleanly
+        eng.set_sample_rate(96_000.0);
+        assert!(eng.is_voice_asleep());
+        crate::tests::assert_zero_allocs("monolith_rewake_96k", || {
+            eng.process(&note_on, &mut l, &mut r);
+        });
+        assert!(!eng.is_voice_asleep(), "NoteOn at 96 kHz must wake voice immediately");
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected audible audio after re-wake");
     }
 }

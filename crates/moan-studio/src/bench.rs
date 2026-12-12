@@ -169,6 +169,19 @@ pub struct Render {
     pub bad_meters: Vec<usize>,
 }
 
+/// Sensible worker count for `EngineCore::enable_parallel_strips`, scaled to the host CPU count.
+/// Returns `0` on machines with fewer than 4 logical CPUs (keeps serial execution).
+pub fn parallel_strip_workers() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    if cpus >= 4 {
+        (cpus / 2).clamp(2, 6)
+    } else {
+        0
+    }
+}
+
 /// Plays `p` from the start for `secs` through the engine, offline (no sound card), with each
 /// track's Library patch, the way the app sends them.
 pub fn render(p: &Project, secs: f64) -> Render {
@@ -179,6 +192,12 @@ pub fn render(p: &Project, secs: f64) -> Render {
     let (trash_tx, mut trash_rx) = rtrb::RingBuffer::new(64);
     let shared = Arc::new(Shared::new());
     let mut core = EngineCore::new(SAMPLE_RATE, rx, trash_tx, shared.clone());
+    let workers = parallel_strip_workers();
+    if workers > 0 {
+        if let Err(e) = core.enable_parallel_strips(workers) {
+            tracing::warn!("bench: failed to enable parallel strips ({workers} workers): {e:?}");
+        }
+    }
     let mut state = core.take_state_reader().expect("state reader");
     let mut commands = vec![
         Command::SetSong(Box::new(crate::engine_sync::offline_song(p))),

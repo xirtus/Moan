@@ -1,0 +1,15 @@
+[package]
+name = "symp-riptide-filters"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP Riptide filters module (Rust port of Surge XT code, GPL-3.0-or-later)"
+
+[features]
+default = ["std"]
+std = ["symp-riptide-core/std", "symp-dsp/std"]
+
+[dependencies]
+symp-riptide-core = { path = "../core", default-features = false }
+# Only for the no_std-safe `OnceCell` (lazy global tables); core already depends on it.
+symp-dsp = { path = "../../symp-dsp", default-features = false }

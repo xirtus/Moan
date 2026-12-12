@@ -1,0 +1,14 @@
+[package]
+name = "symp-mutable"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later AND MIT"
+description = "Native Rust ports of Mutable Instruments engines (Elements modal voice: exciters, resonator, tube) for SYMP and PMS"
+
+[features]
+default = ["std"]
+std = ["symp-model/std"]
+
+[dependencies]
+libm = "0.2"
+symp-model = { path = "../symp-model", default-features = false }

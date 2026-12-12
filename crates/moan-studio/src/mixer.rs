@@ -91,6 +91,123 @@ pub enum MixerMode {
     All,
 }
 
+/// Zero-allocation, UI-frame-smoothed master loudness & stereo telemetry state.
+///
+/// Fed from `EngineState::peaks` `(L, R)` linear master output peaks once per UI frame.
+/// Approximates EBU R128 / ITU-R BS.1770-4 stereo loudness (`-0.691 + 10 * log10(z_L + z_R)`
+/// where `z_c = 0.5 * peak_c^2` is the sine-equivalent mean-square power) over 400 ms
+/// (Momentary) and 3.0 s (Short-Term) exponential windows, alongside peak hold and
+/// L/R balance & stereo coherence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MasterMeterState {
+    momentary_power: f32,
+    short_term_power: f32,
+    pub peak_hold_lin: f32,
+    smooth_l2: f32,
+    smooth_r2: f32,
+}
+
+impl MasterMeterState {
+    /// Minimum displayed loudness floor (ITU-R BS.1770 absolute gate floor).
+    pub const FLOOR_LUFS: f32 = -70.0;
+    /// Momentary loudness integration time constant (400 ms).
+    const TAU_MOMENTARY_S: f32 = 0.4;
+    /// Short-term loudness integration time constant (3.0 s).
+    const TAU_SHORT_TERM_S: f32 = 3.0;
+    /// Stereo balance/coherence smoothing time constant (150 ms).
+    const TAU_STEREO_S: f32 = 0.15;
+
+    /// Advance the meter integrators by `dt` seconds with linear stereo peaks `(l, r)`.
+    pub fn update(&mut self, peaks: (f32, f32), dt: f32) {
+        let l = if peaks.0.is_finite() {
+            peaks.0.max(0.0)
+        } else {
+            0.0
+        };
+        let r = if peaks.1.is_finite() {
+            peaks.1.max(0.0)
+        } else {
+            0.0
+        };
+        let dt = if dt.is_finite() {
+            dt.clamp(1e-4, 0.25)
+        } else {
+            1.0 / 60.0
+        };
+
+        // Sine-equivalent stereo mean-square power: z_L + z_R = 0.5 * (L^2 + R^2).
+        // For a 0 dBFS stereo sine (L = R = 1.0), power = 1.0 -> -0.691 LUFS.
+        let l2 = 0.5 * l * l;
+        let r2 = 0.5 * r * r;
+        let power = l2 + r2;
+
+        let alpha_m = 1.0 - (-dt / Self::TAU_MOMENTARY_S).exp();
+        let alpha_s = 1.0 - (-dt / Self::TAU_SHORT_TERM_S).exp();
+        let alpha_b = 1.0 - (-dt / Self::TAU_STEREO_S).exp();
+
+        self.momentary_power += alpha_m * (power - self.momentary_power);
+        self.short_term_power += alpha_s * (power - self.short_term_power);
+        self.smooth_l2 += alpha_b * (l2 - self.smooth_l2);
+        self.smooth_r2 += alpha_b * (r2 - self.smooth_r2);
+        self.peak_hold_lin = self.peak_hold_lin.max(l.max(r));
+    }
+
+    fn power_to_lufs(power: f32) -> f32 {
+        if !power.is_finite() || power <= 1e-7 {
+            Self::FLOOR_LUFS
+        } else {
+            (-0.691 + 10.0 * power.log10()).max(Self::FLOOR_LUFS)
+        }
+    }
+
+    /// Momentary loudness estimate (400 ms window) in LUFS.
+    pub fn momentary_lufs(&self) -> f32 {
+        Self::power_to_lufs(self.momentary_power)
+    }
+
+    /// Short-term loudness estimate (3.0 s window) in LUFS.
+    pub fn short_term_lufs(&self) -> f32 {
+        Self::power_to_lufs(self.short_term_power)
+    }
+
+    /// Peak hold level in dBFS, or `None` when silent.
+    pub fn peak_hold_db(&self) -> Option<f32> {
+        if self.peak_hold_lin <= 1e-5 {
+            None
+        } else {
+            Some(lin_to_db(self.peak_hold_lin))
+        }
+    }
+
+    /// Stereo L/R balance in `[-1.0, +1.0]` (`-1.0` = hard Left, `0.0` = Center, `+1.0` = hard Right).
+    pub fn stereo_balance(&self) -> f32 {
+        let l = self.smooth_l2.max(0.0).sqrt();
+        let r = self.smooth_r2.max(0.0).sqrt();
+        let sum = l + r;
+        if sum <= 1e-5 {
+            0.0
+        } else {
+            ((r - l) / sum).clamp(-1.0, 1.0)
+        }
+    }
+
+    /// Stereo envelope correlation / balance coherence in `[0.0, 1.0]`
+    /// (`1.0` = equal L/R mono-centered energy, `0.0` = completely one-sided).
+    pub fn stereo_correlation(&self) -> f32 {
+        let sum = self.smooth_l2 + self.smooth_r2;
+        if sum <= 1e-10 {
+            1.0
+        } else {
+            (2.0 * (self.smooth_l2 * self.smooth_r2).max(0.0).sqrt() / sum).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Clear the held peak level without resetting loudness integration history.
+    pub fn reset_peak(&mut self) {
+        self.peak_hold_lin = 0.0;
+    }
+}
+
 pub struct MixerView {
     pub mode: MixerMode,
     /// Visibility per strip type, in `FILTERS` order.
@@ -99,6 +216,8 @@ pub struct MixerView {
     pub scroll_x: f32,
     /// Peak hold per strip (linear), shared with the Inspector strips.
     pub peak_hold: HashMap<StripKey, f32>,
+    /// Live Master Strip loudness (Momentary / Short-Term), peak hold, and stereo balance state.
+    pub master_meter: MasterMeterState,
     /// The effect whose window is open: (track, slot).
     pub fx_window: Option<(usize, usize)>,
     /// The Automation editor window.
@@ -148,6 +267,7 @@ impl MixerView {
             wide: false,
             scroll_x: 0.0,
             peak_hold: HashMap::new(),
+            master_meter: MasterMeterState::default(),
             fx_window: None,
             auto_editor: Default::default(),
             sends_on_faders: None,
@@ -1680,28 +1800,44 @@ pub fn channel_strip(
             }
             _ => slot(g, input_r, "", SLOT_EMPTY, TEXT),
         }
-        for k in 0..r.fx_rows {
-            let rr = row(r.fx + k as f32 * 17.0, 15.0);
-            match key {
-                StripKey::Track(i) => {
-                    insert_slot(ui, g, rr, p, v, i, k, id(ns, (key, "fx", k)), inactive)
+        if key == StripKey::Master {
+            let meter_rect = Rect::from_min_max(
+                pos2(sx, r.fx),
+                pos2(sx + inner_w, (r.automation - 4.0).max(r.fx + 72.0)),
+            );
+            draw_master_meter_panel(
+                ui,
+                g,
+                meter_rect,
+                &mut v.master_meter,
+                v.peak_hold.entry(StripKey::Master).or_insert(0.0),
+                id(ns, (key, "master_meter_pk")),
+                inactive,
+            );
+        } else {
+            for k in 0..r.fx_rows {
+                let rr = row(r.fx + k as f32 * 17.0, 15.0);
+                match key {
+                    StripKey::Track(i) => {
+                        insert_slot(ui, g, rr, p, v, i, k, id(ns, (key, "fx", k)), inactive)
+                    }
+                    StripKey::StereoOut => insert_slot(
+                        ui,
+                        g,
+                        rr,
+                        p,
+                        v,
+                        MASTER_STRIP,
+                        k,
+                        id(ns, (key, "fx", k)),
+                        inactive,
+                    ),
+                    _ => match inserts.get(k) {
+                        Some((fx, _)) => slot(g, rr, fx, plug, plug_text),
+                        None if k == inserts.len() => slot(g, rr, "", SLOT_EMPTY, TEXT),
+                        None => {}
+                    },
                 }
-                StripKey::StereoOut => insert_slot(
-                    ui,
-                    g,
-                    rr,
-                    p,
-                    v,
-                    MASTER_STRIP,
-                    k,
-                    id(ns, (key, "fx", k)),
-                    inactive,
-                ),
-                _ => match inserts.get(k) {
-                    Some((fx, _)) => slot(g, rr, fx, plug, plug_text),
-                    None if k == inserts.len() => slot(g, rr, "", SLOT_EMPTY, TEXT),
-                    None => {}
-                },
             }
         }
         let captions = name_style == NameStyle::Plain;
@@ -1912,6 +2048,9 @@ pub fn channel_strip(
         .clicked()
     {
         *hold = 0.0;
+        if key == StripKey::Master {
+            v.master_meter.reset_peak();
+        }
     }
 
     // Fader + scale + meter.
@@ -2052,6 +2191,213 @@ pub fn channel_strip(
             Stroke::new(1.0, Color32::from_gray(0x8a)),
             StrokeKind::Inside,
         );
+    }
+}
+
+/// Draws the live Momentary/Short-Term LUFS loudness, Peak Hold dB, and Stereo Balance/Correlation
+/// telemetry panel on the Master channel strip.
+fn draw_master_meter_panel(
+    ui: &Ui,
+    g: &Painter,
+    rect: Rect,
+    meter: &mut MasterMeterState,
+    strip_peak_hold: &mut f32,
+    pk_id: egui::Id,
+    inactive: bool,
+) {
+    let bg = Color32::from_rgb(0x14, 0x15, 0x19);
+    let border = Color32::from_rgb(0x2c, 0x2f, 0x38);
+    g.rect_filled(rect, 3.0, bg);
+    g.rect_stroke(rect, 3.0, Stroke::new(0.8, border), StrokeKind::Inside);
+
+    let pad = 3.0;
+    let x0 = rect.left() + pad;
+    let x1 = rect.right() - pad;
+    let w = (x1 - x0).max(8.0);
+    let mut y = rect.top() + 3.0;
+
+    let hdr_font = FontId::monospace(8.0);
+    let val_font = FontId::monospace(8.5);
+    g.text(
+        pos2(rect.center().x, y + 4.5),
+        Align2::CENTER_CENTER,
+        "MASTER LUFS",
+        hdr_font.clone(),
+        TEXT_DIM,
+    );
+    y += 12.0;
+
+    let lufs_color = |lufs: f32| -> Color32 {
+        if inactive || lufs <= MasterMeterState::FLOOR_LUFS + 0.5 {
+            TEXT_DIM
+        } else if lufs > -6.0 {
+            Color32::from_rgb(0xff, 0x5a, 0x4a)
+        } else if lufs > -14.0 {
+            Color32::from_rgb(0xf5, 0xb8, 0x2e)
+        } else {
+            READ_GREEN
+        }
+    };
+
+    let fmt_lufs = |lufs: f32| -> String {
+        if lufs <= MasterMeterState::FLOOR_LUFS + 0.5 {
+            "—".to_string()
+        } else {
+            format!("{lufs:.1}")
+        }
+    };
+
+    // Row 1: Momentary (400 ms)
+    let m_lufs = meter.momentary_lufs();
+    g.text(
+        pos2(x0 + 1.0, y + 6.0),
+        Align2::LEFT_CENTER,
+        "M",
+        hdr_font.clone(),
+        TEXT_DIM,
+    );
+    g.text(
+        pos2(x1 - 1.0, y + 6.0),
+        Align2::RIGHT_CENTER,
+        fmt_lufs(m_lufs),
+        val_font.clone(),
+        lufs_color(m_lufs),
+    );
+    y += 14.0;
+
+    // Row 2: Short-Term (3.0 s)
+    let s_lufs = meter.short_term_lufs();
+    g.text(
+        pos2(x0 + 1.0, y + 6.0),
+        Align2::LEFT_CENTER,
+        "S",
+        hdr_font.clone(),
+        TEXT_DIM,
+    );
+    g.text(
+        pos2(x1 - 1.0, y + 6.0),
+        Align2::RIGHT_CENTER,
+        fmt_lufs(s_lufs),
+        val_font.clone(),
+        lufs_color(s_lufs),
+    );
+    y += 14.0;
+
+    // Row 3: Peak Hold dB (click to reset)
+    let pk_rect = Rect::from_min_size(pos2(x0, y), vec2(w, 14.0));
+    let pk_db = meter.peak_hold_db();
+    let clipped = pk_db.is_some_and(|db| db > 0.0);
+    g.rect_filled(
+        pk_rect,
+        2.0,
+        if clipped {
+            Color32::from_rgb(0x3a, 0x16, 0x16)
+        } else {
+            Color32::from_rgb(0x1b, 0x1d, 0x23)
+        },
+    );
+    g.text(
+        pos2(x0 + 2.0, pk_rect.center().y),
+        Align2::LEFT_CENTER,
+        "PK",
+        hdr_font.clone(),
+        TEXT_DIM,
+    );
+    let pk_str = match pk_db {
+        Some(db) => format!("{db:.1}"),
+        None => "—".to_string(),
+    };
+    let pk_col = if clipped {
+        Color32::from_rgb(0xff, 0x5a, 0x4a)
+    } else if pk_db.is_some() {
+        READ_GREEN
+    } else {
+        TEXT_DIM
+    };
+    g.text(
+        pos2(x1 - 2.0, pk_rect.center().y),
+        Align2::RIGHT_CENTER,
+        pk_str,
+        val_font,
+        pk_col,
+    );
+    if ui.interact(pk_rect, pk_id, Sense::click()).clicked() {
+        meter.reset_peak();
+        *strip_peak_hold = 0.0;
+    }
+    y += 17.0;
+
+    // Row 4: Stereo Balance (L - C - R) & Correlation bar
+    if y + 18.0 <= rect.bottom() - 2.0 {
+        g.text(
+            pos2(x0 + 1.0, y + 4.0),
+            Align2::LEFT_CENTER,
+            "L",
+            hdr_font.clone(),
+            TEXT_DIM,
+        );
+        g.text(
+            pos2(rect.center().x, y + 4.0),
+            Align2::CENTER_CENTER,
+            "BAL",
+            hdr_font.clone(),
+            TEXT_DIM,
+        );
+        g.text(
+            pos2(x1 - 1.0, y + 4.0),
+            Align2::RIGHT_CENTER,
+            "R",
+            hdr_font,
+            TEXT_DIM,
+        );
+        y += 9.5;
+
+        let bal_bar = Rect::from_min_size(pos2(x0, y), vec2(w, 5.0));
+        g.rect_filled(bal_bar, 2.0, SLOT_EMPTY);
+        let cx = bal_bar.center().x;
+        // Center tick
+        g.line_segment(
+            [pos2(cx, bal_bar.top()), pos2(cx, bal_bar.bottom())],
+            Stroke::new(0.8, Color32::from_gray(0x58)),
+        );
+        let bal = meter.stereo_balance();
+        let dot_x = cx + bal * (w * 0.5 - 2.5);
+        let bal_col = if inactive {
+            METER_OFF
+        } else {
+            Color32::from_rgb(0x48, 0xc8, 0xe8)
+        };
+        if bal.abs() > 0.02 {
+            let fill_min = cx.min(dot_x);
+            let fill_max = cx.max(dot_x);
+            g.rect_filled(
+                Rect::from_min_max(pos2(fill_min, bal_bar.top() + 1.0), pos2(fill_max, bal_bar.bottom() - 1.0)),
+                1.0,
+                bal_col.gamma_multiply(0.55),
+            );
+        }
+        g.circle_filled(pos2(dot_x, bal_bar.center().y), 2.3, bal_col);
+        y += 7.5;
+
+        // Stereo correlation / coherence thin bar (0..1, left to right)
+        if y + 4.0 <= rect.bottom() - 2.0 {
+            let corr_bar = Rect::from_min_size(pos2(x0, y), vec2(w, 3.5));
+            g.rect_filled(corr_bar, 1.5, SLOT_EMPTY);
+            let corr = meter.stereo_correlation();
+            let corr_col = if inactive {
+                METER_OFF
+            } else if corr >= 0.5 {
+                READ_GREEN
+            } else {
+                Color32::from_rgb(0xf5, 0xb8, 0x2e)
+            };
+            let fill_w = (w * corr).max(2.0);
+            g.rect_filled(
+                Rect::from_min_size(corr_bar.min, vec2(fill_w, corr_bar.height())),
+                1.5,
+                corr_col,
+            );
+        }
     }
 }
 
@@ -2369,7 +2715,20 @@ fn toolbar(ui: &Ui, p: &mut Project, s: &mut UiState, bar: Rect) {
             }
             ui.close();
         }
-        todo_item(ui, tr("Select Audio Channel Strips"));
+        let first_audio = p.tracks.iter().position(|t| t.kind == TrackKind::Audio);
+        if ui
+            .add_enabled(
+                first_audio.is_some(),
+                egui::Button::new(tr("Select Audio Channel Strips")),
+            )
+            .clicked()
+        {
+            if let Some(ti) = first_audio {
+                p.selected_track = ti;
+                v.filters[0] = true;
+            }
+            ui.close();
+        }
     });
     if undo_pick.is_some() {
         s.undo_cmd = undo_pick;
@@ -2410,7 +2769,20 @@ fn toolbar(ui: &Ui, p: &mut Project, s: &mut UiState, bar: Rect) {
             v.wide = !v.wide;
             ui.close();
         }
-        todo_item(ui, tr("Show Signal Flow Channel Strips"));
+        if ui
+            .selectable_label(
+                v.mode == MixerMode::Single,
+                tr("Show Signal Flow Channel Strips"),
+            )
+            .clicked()
+        {
+            v.mode = if v.mode == MixerMode::Single {
+                MixerMode::Tracks
+            } else {
+                MixerMode::Single
+            };
+            ui.close();
+        }
     });
 
     let menus_end = x;
@@ -2677,6 +3049,8 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
     let bar = Rect::from_min_size(area.min, vec2(area.width(), TOOLBAR_H));
     toolbar(ui, p, s, bar);
     let v = &mut s.mixer;
+    let dt = ui.ctx().input(|i| i.stable_dt);
+    v.master_meter.update(meters.master, dt);
 
     let body = Rect::from_min_max(pos2(area.left(), bar.bottom()), area.max);
     let labels = Rect::from_min_max(body.min, pos2(body.left() + LABEL_W, body.bottom()));
@@ -3210,5 +3584,112 @@ mod tests {
         let r_center = pos2(sx + 2.0 * (bw + gap) + bw * 0.5, by + 8.0);
         h.click(r_center, |ui| show(ui, &mut p, &mut s, &Meters::default()));
         assert!(p.tracks[0].rec, "clicking R pill arms the track");
+    }
+
+    #[test]
+    fn master_meter_math_lufs_peak_hold_and_stereo_balance() {
+        let mut m = MasterMeterState::default();
+        // Silence starts at floor, centered balance, no peak hold.
+        assert_eq!(m.momentary_lufs(), MasterMeterState::FLOOR_LUFS);
+        assert_eq!(m.short_term_lufs(), MasterMeterState::FLOOR_LUFS);
+        assert_eq!(m.peak_hold_db(), None);
+        assert_eq!(m.stereo_balance(), 0.0);
+        assert_eq!(m.stereo_correlation(), 1.0);
+
+        // Step input of 0 dBFS stereo sine (1.0, 1.0) for 0.4 s: Momentary must respond faster
+        // than Short-Term.
+        for _ in 0..24 {
+            m.update((1.0, 1.0), 1.0 / 60.0);
+        }
+        assert!(
+            m.momentary_lufs() > m.short_term_lufs() + 3.0,
+            "Momentary (400 ms) must rise faster than Short-Term (3 s): M={}, S={}",
+            m.momentary_lufs(),
+            m.short_term_lufs()
+        );
+        assert!(
+            (m.peak_hold_db().unwrap() - 0.0).abs() < 1e-3,
+            "Peak hold tracks 0.0 dBFS"
+        );
+
+        // Converge at 0 dBFS stereo (1.0, 1.0) -> -0.691 LUFS.
+        for _ in 0..1200 {
+            m.update((1.0, 1.0), 1.0 / 60.0);
+        }
+        assert!(
+            (m.momentary_lufs() - (-0.691)).abs() < 0.05,
+            "0 dBFS stereo converges to ~-0.691 LUFS, got {}",
+            m.momentary_lufs()
+        );
+        assert!(
+            (m.short_term_lufs() - (-0.691)).abs() < 0.05,
+            "Short-Term converges to ~-0.691 LUFS, got {}",
+            m.short_term_lufs()
+        );
+        assert!(m.stereo_balance().abs() < 1e-3);
+        assert!((m.stereo_correlation() - 1.0).abs() < 1e-3);
+
+        // Resetting peak clears peak hold without zeroing loudness history.
+        m.reset_peak();
+        assert_eq!(m.peak_hold_db(), None);
+        assert!(m.momentary_lufs() > -2.0);
+
+        // -6 dBFS stereo (0.5, 0.5) converges ~6.02 dB lower (~-6.71 LUFS).
+        for _ in 0..1200 {
+            m.update((0.5, 0.5), 1.0 / 60.0);
+        }
+        assert!(
+            (m.momentary_lufs() - (-6.712)).abs() < 0.08,
+            "-6 dBFS stereo converges to ~-6.71 LUFS, got {}",
+            m.momentary_lufs()
+        );
+
+        // Hard-left (1.0, 0.0) drives balance toward -1.0 and correlation toward 0.0.
+        for _ in 0..300 {
+            m.update((1.0, 0.0), 1.0 / 60.0);
+        }
+        assert!(
+            m.stereo_balance() < -0.95,
+            "hard-left balance expected < -0.95, got {}",
+            m.stereo_balance()
+        );
+        assert!(
+            m.stereo_correlation() < 0.05,
+            "hard-left correlation expected < 0.05, got {}",
+            m.stereo_correlation()
+        );
+
+        // Hard-right (0.0, 1.0) drives balance toward +1.0.
+        for _ in 0..300 {
+            m.update((0.0, 1.0), 1.0 / 60.0);
+        }
+        assert!(
+            m.stereo_balance() > 0.95,
+            "hard-right balance expected > 0.95, got {}",
+            m.stereo_balance()
+        );
+
+        // NaN / negative inputs never poison the integrators.
+        m.update((f32::NAN, -5.0), f32::NAN);
+        assert!(m.momentary_lufs().is_finite());
+        assert!(m.short_term_lufs().is_finite());
+        assert!(m.stereo_balance().is_finite());
+        assert!(m.stereo_correlation().is_finite());
+    }
+
+    #[test]
+    fn master_strip_renders_with_live_meters_without_panicking() {
+        let mut h = crate::ui_test::Harness::new(1400.0, 700.0);
+        let mut s = UiState::new();
+        let mut p = mixer_project();
+        let meters = Meters {
+            master: (0.7, 0.4),
+            ..Meters::default()
+        };
+        for _ in 0..4 {
+            h.frame(vec![], |ui| show(ui, &mut p, &mut s, &meters));
+        }
+        assert!(s.mixer.master_meter.peak_hold_db().is_some());
+        assert!(s.mixer.master_meter.stereo_balance() < 0.0);
     }
 }

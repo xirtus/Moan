@@ -1366,6 +1366,7 @@ pub fn show_vibe_forge_window(
                                                 params: vf.slot_params[slot],
                                             });
                                             t.symp = None;
+                                            t.modular = None;
                                             t.epiano = None;
                                             t.sampler = None;
                                             t.drums = None;

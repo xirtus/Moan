@@ -23,6 +23,9 @@ pub struct MidiIn {
     raw_tx: SyncSender<([u8; 3], u8)>,
     raw_rx: Receiver<([u8; 3], u8)>,
     last_try: Option<Instant>,
+    /// Woken when a message arrives: the UI only runs frames on input or while playing, and
+    /// without this a note played with the transport stopped would wait for the mouse to move.
+    ctx: egui::Context,
 }
 
 /// Which of the ports to open: the one the project asks for if it is there, else the first
@@ -100,7 +103,7 @@ pub fn parse_raw(msg: &[u8]) -> Option<([u8; 3], u8)> {
 }
 
 impl MidiIn {
-    pub fn new() -> Self {
+    pub fn new(ctx: egui::Context) -> Self {
         // Bounded: a device that floods the port cannot fill the memory.
         let (tx, rx) = sync_channel(4096);
         let (raw_tx, raw_rx) = sync_channel(4096);
@@ -114,6 +117,7 @@ impl MidiIn {
             raw_tx,
             raw_rx,
             last_try: None,
+            ctx,
         };
         midi.connect();
         midi
@@ -171,15 +175,23 @@ impl MidiIn {
         let (port, name) = (&ports[index], names[index].clone());
         let tx = self.tx.clone();
         let raw_tx = self.raw_tx.clone();
+        let ctx = self.ctx.clone();
         match input.connect(
             port,
             "prowave-in",
             move |_stamp, msg, _| {
-                if let Some(note) = parse(msg) {
+                let note = parse(msg);
+                if let Some(note) = note {
                     let _ = tx.try_send(note);
                 }
-                if let Some(raw) = parse_raw(msg) {
+                let raw = parse_raw(msg);
+                if let Some(raw) = raw {
                     let _ = raw_tx.try_send(raw);
+                }
+                // Play (and record) it now, even with the transport stopped and nothing else
+                // asking for a frame. MIDI Clock and other system messages do not wake the UI.
+                if note.is_some() || raw.is_some() {
+                    ctx.request_repaint();
                 }
             },
             (),

@@ -91,7 +91,7 @@ const MAX_PLAYED: usize = 20_000;
 
 /// The track to record on: an armed one (R button), else the selected one if it is an
 /// instrument, else the first instrument.
-fn record_track(p: &Project) -> Option<usize> {
+pub fn record_track(p: &Project) -> Option<usize> {
     let is_midi =
         |t: &crate::model::Track| matches!(t.kind, TrackKind::Instrument | TrackKind::ExternalMidi);
     p.tracks
@@ -104,6 +104,16 @@ fn record_track(p: &Project) -> Option<usize> {
                 .map(|_| p.selected_track)
         })
         .or_else(|| p.tracks.iter().position(is_midi))
+}
+
+/// Whether the player has picked an instrument track to record on: one is armed, or the
+/// selected track is one. Then Record means MIDI on it even while an audio track is armed
+/// too (both record, as in Logic); only an audio track on its own keeps MIDI out.
+pub fn has_chosen_track(p: &Project) -> bool {
+    let is_midi =
+        |t: &crate::model::Track| matches!(t.kind, TrackKind::Instrument | TrackKind::ExternalMidi);
+    p.tracks.iter().any(|t| t.rec && is_midi(t))
+        || p.tracks.get(p.selected_track).is_some_and(is_midi)
 }
 
 /// Call once per frame with the notes played since the last one.
@@ -849,5 +859,21 @@ mod tests {
         p.playing = true;
         update(&mut rec, &mut p, &[]);
         assert_eq!(capture(&mut rec, &mut p), None);
+    }
+
+    #[test]
+    fn an_armed_audio_track_does_not_keep_the_keyboard_from_being_recorded() {
+        let mut p = project();
+        p.tracks.push(Track::new("Vox", TrackKind::Audio));
+        p.tracks[1].rec = true;
+        // The instrument is selected: its notes are recorded beside the audio.
+        p.selected_track = 0;
+        assert!(has_chosen_track(&p));
+        // Only the audio track: Record is the audio recorder's.
+        p.selected_track = 1;
+        assert!(!has_chosen_track(&p));
+        // An armed instrument counts wherever the selection is.
+        p.tracks[0].rec = true;
+        assert!(has_chosen_track(&p));
     }
 }

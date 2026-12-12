@@ -3,11 +3,13 @@
 //! and the Revert / Delete / Save… footer.
 //!
 //! Choosing a patch loads it on the selected track: the track takes the patch name, its
-//! instrument slot and Audio FX chain change, and the icon follows the category. Revert
-//! restores what the track had before. The built-in engine has a single synth voice, so a
-//! patch does not change the sound yet. Patch names are ProWave's own.
+//! instrument slot and Audio FX chain change, and the icon follows the category. Choosing a
+//! Project SYMP instrument preset (Riptide, Halcyon, Elements, OB-X, etc.) assigns that live
+//! SYMP `SympTrackUse` + factory preset + parameters onto the selected instrument track, which
+//! `engine_sync` immediately loads into the audio engine. Revert restores what the track had
+//! before. Patch names are ProWave's own.
 use crate::i18n::tr;
-use crate::model::{Project, TrackKind};
+use crate::model::{EuropaRackTrackUse, Project, SympTrackUse, TrackKind};
 use crate::track_icons::{draw_icon, track_icon};
 use crate::widgets::{stroke, BTN_BG, TEXT, TEXT_DIM};
 use crate::UiState;
@@ -250,14 +252,37 @@ struct Saved {
     name: String,
     inserts: Vec<crate::model::Insert>,
     category: Option<&'static str>,
+    symp: Option<SympTrackUse>,
+    epiano: Option<crate::model::EPianoUse>,
+    sampler: Option<crate::model::SamplerUse>,
+    drums: Option<crate::drum_kit::DrumsUse>,
+    soundfont: Option<crate::model::SoundFontUse>,
+    vibe_forge: Option<crate::model::VibeForgeTrackUse>,
+    modular: Option<EuropaRackTrackUse>,
 }
+
+/// Cached searchable SYMP preset entry: `(instrument_id, instrument_name, preset_idx, preset_name)`.
+type SympSearchEntry = (&'static str, &'static str, usize, String);
 
 #[derive(Default)]
 pub struct LibraryView {
     pub category: Option<usize>,
+    /// Selected SYMP instrument catalog ID in the left column (mutually exclusive with `category`).
+    pub symp_selected: Option<&'static str>,
+    /// Whether the EuropaRack modular synthesizer category is selected in the left column.
+    pub modular_selected: bool,
     pub search: String,
-    /// (category, patch) last loaded.
+    /// (category, patch) last loaded from built-in `CATEGORIES`.
     pub loaded: Option<(usize, usize)>,
+    /// (symp_id, preset_index) last loaded from `moan_symp::CATALOG`.
+    pub symp_loaded: Option<(&'static str, usize)>,
+    /// Factory preset index last loaded from `moan_modular::FactoryPatch::ALL`.
+    pub modular_loaded: Option<usize>,
+    /// Cached preset names for `symp_presets_for` so we do not instantiate instruments per frame.
+    symp_presets_for: Option<&'static str>,
+    symp_presets: Vec<String>,
+    /// Lazily populated flat index of all SYMP instrument presets for fast search.
+    symp_search_cache: Option<Vec<SympSearchEntry>>,
     saved: Option<Saved>,
     scroll_left: f32,
     scroll_right: f32,
@@ -265,6 +290,68 @@ pub struct LibraryView {
 
 fn id(key: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
     egui::Id::unique(("library", key))
+}
+
+fn symp_preset_names_for<'a>(v: &'a mut LibraryView, symp_id: &'static str) -> &'a [String] {
+    if v.symp_presets_for != Some(symp_id) {
+        v.symp_presets_for = Some(symp_id);
+        v.symp_presets.clear();
+        if let Some(inst) = moan_symp::instantiate_instrument(symp_id, 48_000.0) {
+            let count = inst.preset_count().max(1);
+            for i in 0..count {
+                let name = if i < inst.preset_count() {
+                    inst.preset_meta(i).name.to_string()
+                } else {
+                    "Init".to_string()
+                };
+                v.symp_presets.push(name);
+            }
+        }
+    }
+    &v.symp_presets
+}
+
+fn ensure_symp_search_cache(v: &mut LibraryView) -> &[SympSearchEntry] {
+    if v.symp_search_cache.is_none() {
+        let mut entries = Vec::new();
+        for entry in moan_symp::instruments() {
+            if let Some(inst) = moan_symp::instantiate_instrument(entry.id, 48_000.0) {
+                let count = inst.preset_count();
+                if count == 0 {
+                    entries.push((entry.id, entry.name, 0, "Init".to_string()));
+                } else {
+                    for pi in 0..count {
+                        entries.push((
+                            entry.id,
+                            entry.name,
+                            pi,
+                            inst.preset_meta(pi).name.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        v.symp_search_cache = Some(entries);
+    }
+    v.symp_search_cache.as_deref().unwrap_or(&[])
+}
+
+fn save_track_for_revert(t: &crate::model::Track, ti: usize, v: &mut LibraryView) {
+    if v.saved.as_ref().is_none_or(|s| s.track != ti) {
+        v.saved = Some(Saved {
+            track: ti,
+            name: t.name.clone(),
+            inserts: t.inserts.clone(),
+            category: t.category,
+            symp: t.symp.clone(),
+            epiano: t.epiano,
+            sampler: t.sampler.clone(),
+            drums: t.drums.clone(),
+            soundfont: t.soundfont.clone(),
+            vibe_forge: t.vibe_forge.clone(),
+            modular: t.modular.clone(),
+        });
+    }
 }
 
 fn load_patch(p: &mut Project, v: &mut LibraryView, cat: usize, patch: usize) {
@@ -280,18 +367,120 @@ fn load_patch(p: &mut Project, v: &mut LibraryView, cat: usize, patch: usize) {
     if t.kind == TrackKind::Folder {
         return;
     }
-    if v.saved.as_ref().is_none_or(|s| s.track != ti) {
-        v.saved = Some(Saved {
-            track: ti,
-            name: t.name.clone(),
-            inserts: t.inserts.clone(),
-            category: t.category,
-        });
-    }
+    save_track_for_revert(t, ti, v);
     t.name = (*name).to_string();
     t.category = Some(c.name);
     t.inserts = crate::model::inserts_from_names(c.fx);
+    if t.kind == TrackKind::Instrument {
+        t.symp = None;
+        t.modular = None;
+    }
+    p.song_rev = p.song_rev.wrapping_add(1);
     v.loaded = Some((cat, patch));
+    v.symp_loaded = None;
+    v.modular_loaded = None;
+}
+
+/// Assigns a Project SYMP instrument + factory preset onto the selected track.
+/// On Software Instrument tracks this populates `track.symp` (which `engine_sync` immediately
+/// loads into the live audio engine) and clears competing instrument slots.
+pub fn load_symp_preset(p: &mut Project, v: &mut LibraryView, symp_id: &'static str, preset: usize) {
+    let Some(entry) = moan_symp::find_entry(symp_id) else {
+        return;
+    };
+    if entry.kind != moan_symp::SympKind::Instrument {
+        return;
+    }
+    let ti = p.selected_track;
+    let Some(t) = p.tracks.get_mut(ti) else {
+        return;
+    };
+    if t.kind == TrackKind::Folder {
+        return;
+    }
+    let Some(mut inst) = moan_symp::instantiate_instrument(entry.id, 48_000.0) else {
+        return;
+    };
+    let preset_count = inst.preset_count();
+    let clamped = if preset_count > 0 {
+        preset.min(preset_count - 1)
+    } else {
+        0
+    };
+    if preset_count > 0 {
+        inst.load_preset(clamped);
+    }
+    let params: Vec<f32> = inst
+        .param_specs()
+        .iter()
+        .map(|spec| inst.get_param(spec.id))
+        .collect();
+    let preset_name = if preset_count > 0 {
+        inst.preset_meta(clamped).name
+    } else {
+        "Init"
+    };
+
+    save_track_for_revert(t, ti, v);
+    t.name = if preset_name.is_empty() || preset_name.eq_ignore_ascii_case("init") {
+        entry.name.to_string()
+    } else {
+        format!("{} — {}", entry.name, preset_name)
+    };
+    t.category = Some(entry.category);
+    if t.kind == TrackKind::Instrument {
+        t.symp = Some(SympTrackUse {
+            id: entry.id.to_string(),
+            preset: clamped,
+            params,
+        });
+        t.epiano = None;
+        t.sampler = None;
+        t.drums = None;
+        t.soundfont = None;
+        t.vibe_forge = None;
+        t.modular = None;
+    }
+    p.song_rev = p.song_rev.wrapping_add(1);
+    v.symp_loaded = Some((entry.id, clamped));
+    v.loaded = None;
+    v.modular_loaded = None;
+}
+
+/// Assigns a EuropaRack (`moan-modular`) factory patch preset onto the selected track.
+/// On Software Instrument tracks this populates `track.modular` (which `engine_sync` immediately
+/// loads into the live audio engine via `EuropaRackInstrument`) and clears competing slots.
+pub fn load_modular_preset(p: &mut Project, v: &mut LibraryView, preset: usize) {
+    let all = moan_modular::FactoryPatch::ALL;
+    if all.is_empty() {
+        return;
+    }
+    let clamped = preset.min(all.len() - 1);
+    let patch = all[clamped];
+    let ti = p.selected_track;
+    let Some(t) = p.tracks.get_mut(ti) else {
+        return;
+    };
+    if t.kind == TrackKind::Folder {
+        return;
+    }
+
+    save_track_for_revert(t, ti, v);
+    t.name = format!("EuropaRack — {}", patch.name());
+    t.category = Some("Modular");
+    if t.kind == TrackKind::Instrument {
+        t.modular = Some(EuropaRackTrackUse::factory(clamped));
+        t.symp = None;
+        t.epiano = None;
+        t.sampler = None;
+        t.drums = None;
+        t.soundfont = None;
+        t.vibe_forge = None;
+    }
+    p.song_rev = p.song_rev.wrapping_add(1);
+    v.modular_loaded = Some(clamped);
+    v.symp_loaded = None;
+    v.loaded = None;
 }
 
 fn revert(p: &mut Project, v: &mut LibraryView) {
@@ -300,8 +489,18 @@ fn revert(p: &mut Project, v: &mut LibraryView) {
             t.name = s.name;
             t.inserts = s.inserts;
             t.category = s.category;
+            t.symp = s.symp;
+            t.epiano = s.epiano;
+            t.sampler = s.sampler;
+            t.drums = s.drums;
+            t.soundfont = s.soundfont;
+            t.vibe_forge = s.vibe_forge;
+            t.modular = s.modular;
         }
+        p.song_rev = p.song_rev.wrapping_add(1);
         v.loaded = None;
+        v.symp_loaded = None;
+        v.modular_loaded = None;
     }
 }
 
@@ -504,26 +703,53 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
     );
     let query = v.search.trim().to_lowercase();
     if !query.is_empty() {
-        // Search results: one column of "Patch" rows across every category.
-        let hits: Vec<(usize, usize)> = CATEGORIES
-            .iter()
-            .enumerate()
-            .flat_map(|(ci, c)| {
-                c.patches
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| n.to_lowercase().contains(&query))
-                    .map(move |(pi, _)| (ci, pi))
-            })
-            .collect();
+        // Search results: SYMP instrument presets, EuropaRack modular patches, then built-in Library patches.
+        enum SearchHit {
+            Symp(&'static str, usize, String),
+            Modular(usize, String),
+            Patch(usize, usize, String),
+        }
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for (sid, sname, pi, pname) in ensure_symp_search_cache(v) {
+            if sname.to_lowercase().contains(&query) || pname.to_lowercase().contains(&query) {
+                hits.push(SearchHit::Symp(sid, *pi, format!("{sname} — {pname}")));
+            }
+        }
+        for (pi, patch) in moan_modular::FactoryPatch::ALL.iter().enumerate() {
+            let pname = patch.name();
+            if "europarack".contains(&query)
+                || "modular".contains(&query)
+                || pname.to_lowercase().contains(&query)
+            {
+                hits.push(SearchHit::Modular(pi, format!("EuropaRack — {pname}")));
+            }
+        }
+        for (ci, c) in CATEGORIES.iter().enumerate() {
+            for (pi, n) in c.patches.iter().enumerate() {
+                if n.to_lowercase().contains(&query) {
+                    hits.push(SearchHit::Patch(ci, pi, (*n).to_string()));
+                }
+            }
+        }
         let items: Vec<String> = hits
             .iter()
-            .map(|(ci, pi)| CATEGORIES[*ci].patches[*pi].to_string())
+            .map(|h| match h {
+                SearchHit::Symp(_, _, label)
+                | SearchHit::Modular(_, label)
+                | SearchHit::Patch(_, _, label) => label.clone(),
+            })
             .collect();
-        let sel = v.loaded.and_then(|l| hits.iter().position(|h| *h == l));
+        let sel = hits.iter().position(|h| match h {
+            SearchHit::Symp(sid, pi, _) => v.symp_loaded == Some((*sid, *pi)),
+            SearchHit::Modular(pi, _) => v.modular_loaded == Some(*pi),
+            SearchHit::Patch(ci, pi, _) => v.loaded == Some((*ci, *pi)),
+        });
         if let Some(i) = column(ui, &g, cols, 2, &mut v.scroll_right, &items, sel, false) {
-            let (ci, pi) = hits[i];
-            load_patch(p, v, ci, pi);
+            match &hits[i] {
+                SearchHit::Symp(sid, pi, _) => load_symp_preset(p, v, sid, *pi),
+                SearchHit::Modular(pi, _) => load_modular_preset(p, v, *pi),
+                SearchHit::Patch(ci, pi, _) => load_patch(p, v, *ci, *pi),
+            }
         }
         if hits.is_empty() {
             g.text(
@@ -535,27 +761,113 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
             );
         }
     } else {
-        let split = if v.category.is_some() {
+        let symp_list: Vec<&'static moan_symp::SympPluginEntry> =
+            moan_symp::instruments().collect();
+        let symp_count = symp_list.len();
+        let modular_row = symp_count;
+        let has_right = v.symp_selected.is_some() || v.modular_selected || v.category.is_some();
+        let split = if has_right {
             left + w * 0.5
         } else {
             panel.right()
         };
         let left_col = Rect::from_min_max(cols.min, pos2(split, cols.bottom()));
-        let cat_items: Vec<String> = CATEGORIES.iter().map(|c| tr(c.name).to_string()).collect();
+        let mut left_items: Vec<String> = Vec::with_capacity(symp_count + 1 + CATEGORIES.len());
+        for entry in &symp_list {
+            left_items.push(entry.name.to_string());
+        }
+        left_items.push("EuropaRack".to_string());
+        for c in CATEGORIES {
+            left_items.push(tr(c.name).to_string());
+        }
+        let left_sel = if let Some(sid) = v.symp_selected {
+            symp_list.iter().position(|e| e.id == sid)
+        } else if v.modular_selected {
+            Some(modular_row)
+        } else {
+            v.category.map(|ci| symp_count + 1 + ci)
+        };
         if let Some(i) = column(
             ui,
             &g,
             left_col,
             0,
             &mut v.scroll_left,
-            &cat_items,
-            v.category,
+            &left_items,
+            left_sel,
             true,
         ) {
-            v.category = if v.category == Some(i) { None } else { Some(i) };
+            if i < symp_count {
+                let sid = symp_list[i].id;
+                if v.symp_selected == Some(sid) {
+                    v.symp_selected = None;
+                } else {
+                    v.symp_selected = Some(sid);
+                    v.modular_selected = false;
+                    v.category = None;
+                }
+            } else if i == modular_row {
+                v.modular_selected = !v.modular_selected;
+                if v.modular_selected {
+                    v.symp_selected = None;
+                    v.category = None;
+                }
+            } else {
+                let ci = i - (symp_count + 1);
+                if v.category == Some(ci) {
+                    v.category = None;
+                } else {
+                    v.category = Some(ci);
+                    v.symp_selected = None;
+                    v.modular_selected = false;
+                }
+            }
             v.scroll_right = 0.0;
         }
-        if let Some(ci) = v.category {
+        if let Some(sid) = v.symp_selected {
+            let right_col = Rect::from_min_max(pos2(split, cols.top()), cols.max);
+            g.line_segment(
+                [pos2(split, cols.top()), pos2(split, cols.bottom())],
+                Stroke::new(1.0, Color32::from_gray(0x2c)),
+            );
+            let items: Vec<String> = symp_preset_names_for(v, sid).to_vec();
+            let sel = v.symp_loaded.filter(|(id, _)| *id == sid).map(|(_, pi)| pi);
+            if let Some(pi) = column(
+                ui,
+                &g,
+                right_col,
+                1,
+                &mut v.scroll_right,
+                &items,
+                sel,
+                false,
+            ) {
+                load_symp_preset(p, v, sid, pi);
+            }
+        } else if v.modular_selected {
+            let right_col = Rect::from_min_max(pos2(split, cols.top()), cols.max);
+            g.line_segment(
+                [pos2(split, cols.top()), pos2(split, cols.bottom())],
+                Stroke::new(1.0, Color32::from_gray(0x2c)),
+            );
+            let items: Vec<String> = moan_modular::FactoryPatch::ALL
+                .iter()
+                .map(|patch| patch.name().to_string())
+                .collect();
+            let sel = v.modular_loaded;
+            if let Some(pi) = column(
+                ui,
+                &g,
+                right_col,
+                1,
+                &mut v.scroll_right,
+                &items,
+                sel,
+                false,
+            ) {
+                load_modular_preset(p, v, pi);
+            }
+        } else if let Some(ci) = v.category {
             let right_col = Rect::from_min_max(pos2(split, cols.top()), cols.max);
             g.line_segment(
                 [pos2(split, cols.top()), pos2(split, cols.bottom())],
@@ -704,5 +1016,110 @@ mod tests {
         for c in CATEGORIES.iter().skip(1) {
             assert!(!c.patches.is_empty(), "{}", c.name);
         }
+    }
+
+    #[test]
+    fn loading_symp_preset_assigns_symp_track_use_and_reverts_cleanly() {
+        let mut p = Project::demo();
+        let inst = p
+            .tracks
+            .iter()
+            .position(|t| t.kind == TrackKind::Instrument)
+            .expect("demo has an instrument track");
+        p.selected_track = inst;
+        let orig_name = p.tracks[inst].name.clone();
+        let orig_symp = p.tracks[inst].symp.clone();
+        let mut v = LibraryView::default();
+
+        for symp_id in ["org.symp.riptide", "org.symp.halcyon", "org.symp.elements"] {
+            let rev_before = p.song_rev;
+            load_symp_preset(&mut p, &mut v, symp_id, 0);
+            let t = &p.tracks[inst];
+            let symp = t.symp.as_ref().expect("SYMP instrument should be assigned");
+            assert_eq!(symp.id, symp_id);
+            assert_eq!(symp.preset, 0);
+            assert!(!symp.params.is_empty(), "{symp_id} should populate params");
+            assert!(t.epiano.is_none());
+            assert!(t.sampler.is_none());
+            assert!(t.drums.is_none());
+            assert!(t.soundfont.is_none());
+            assert_eq!(v.symp_loaded, Some((symp_id, 0)));
+            assert!(p.song_rev > rev_before);
+        }
+
+        // Switching to a built-in Library patch clears track.symp.
+        load_patch(&mut p, &mut v, category("Synthesizer"), 0);
+        assert!(p.tracks[inst].symp.is_none());
+        assert!(v.symp_loaded.is_none());
+
+        // Revert restores the track's original state.
+        revert(&mut p, &mut v);
+        assert_eq!(p.tracks[inst].name, orig_name);
+        assert_eq!(p.tracks[inst].symp, orig_symp);
+        assert!(v.loaded.is_none());
+        assert!(v.symp_loaded.is_none());
+    }
+
+    #[test]
+    fn loading_symp_preset_on_audio_or_folder_does_not_assign_symp() {
+        let mut p = Project::demo();
+        let audio = p
+            .tracks
+            .iter()
+            .position(|t| t.kind == TrackKind::Audio)
+            .expect("demo has an audio track");
+        p.selected_track = audio;
+        let mut v = LibraryView::default();
+        load_symp_preset(&mut p, &mut v, "org.symp.riptide", 0);
+        assert!(p.tracks[audio].symp.is_none());
+
+        let folder = p.add_track(TrackKind::Folder);
+        let folder_name = p.tracks[folder].name.clone();
+        p.selected_track = folder;
+        load_symp_preset(&mut p, &mut v, "org.symp.halcyon", 0);
+        assert_eq!(p.tracks[folder].name, folder_name);
+        assert!(p.tracks[folder].symp.is_none());
+    }
+
+    #[test]
+    fn loading_europarack_preset_assigns_modular_track_use_and_reverts_cleanly() {
+        let mut p = Project::demo();
+        let inst = p
+            .tracks
+            .iter()
+            .position(|t| t.kind == TrackKind::Instrument)
+            .expect("demo has an instrument track");
+        p.selected_track = inst;
+        let orig_name = p.tracks[inst].name.clone();
+        let orig_modular = p.tracks[inst].modular.clone();
+        let mut v = LibraryView::default();
+
+        for preset in [0usize, 3, 5] {
+            let rev_before = p.song_rev;
+            load_modular_preset(&mut p, &mut v, preset);
+            let t = &p.tracks[inst];
+            let m = t.modular.as_ref().expect("EuropaRack should be assigned");
+            assert_eq!(m.preset, preset);
+            assert!(m.patch_bytes.is_none());
+            assert!(t.symp.is_none());
+            assert!(t.epiano.is_none());
+            assert!(t.sampler.is_none());
+            assert!(t.drums.is_none());
+            assert!(t.soundfont.is_none());
+            assert!(t.vibe_forge.is_none());
+            assert_eq!(v.modular_loaded, Some(preset));
+            assert!(p.song_rev > rev_before);
+        }
+
+        // Switching to a built-in Library patch clears track.modular.
+        load_patch(&mut p, &mut v, category("Synthesizer"), 0);
+        assert!(p.tracks[inst].modular.is_none());
+        assert!(v.modular_loaded.is_none());
+
+        // Revert restores the track's original state.
+        revert(&mut p, &mut v);
+        assert_eq!(p.tracks[inst].name, orig_name);
+        assert_eq!(p.tracks[inst].modular, orig_modular);
+        assert!(v.modular_loaded.is_none());
     }
 }

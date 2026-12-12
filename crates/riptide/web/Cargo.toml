@@ -1,0 +1,16 @@
+[package]
+name = "symp-riptide-web"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP Riptide as a zero-import WebAssembly module for the Riptide Studio page"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+symp-riptide = { path = "../engine" }
+symp-riptide-core = { path = "../core" }
+symp-riptide-filters = { path = "../filters" }
+symp-model = { path = "../../symp-model" }

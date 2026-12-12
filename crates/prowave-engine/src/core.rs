@@ -1,6 +1,7 @@
 //! Device-independent engine core. `EngineCore::process` is the audio-thread entry point:
 //! no allocation, no locks, no syscalls. Unit-testable without an audio device.
 use crate::clock::{song_position, tick_index, ClockMessage};
+use crate::dag::{DagError, DagWavePool};
 use crate::disk::{Block, ClipShared};
 use crate::fx::{Chain, Pdc, MAX_FX_PARAMS};
 use crate::gain_smoothing::GainRamp;
@@ -16,6 +17,7 @@ use crate::synth::{kit_voice, leslie_hz, osc, Kit, Svf, SynthPatch, VoiceKind, D
 use crate::tempo_map::{SmpteRate, TempoMap};
 use crate::triple::{triple_buffer, Reader, Writer};
 use rtrb::{Consumer, Producer};
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +30,14 @@ pub const MASTER_TRACK: u16 = u16::MAX;
 const MAX_VOICES: usize = 48;
 /// Samples between two readings of the automation (0.7 ms at 48 kHz).
 const AUTO_BLOCK: u32 = 32;
+/// Minimum number of complex strips required before dispatching parallel DAG workers.
+const PARALLEL_STRIP_THRESHOLD: usize = 2;
+/// Maximum frames processed per parallel strip wave.
+const PARALLEL_STRIP_BLOCK: usize = 64;
+/// Maximum complex strips handled in a single pre-allocated parallel wave.
+const MAX_PARALLEL_STRIPS: usize = 128;
+/// Maximum aux strips staged alongside a parallel complex wave.
+const MAX_PARALLEL_AUX: usize = 32;
 
 /// A note scheduled on the timeline (beats are 0-based quarter notes).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -806,6 +816,165 @@ pub(crate) struct Readers {
     pub clock: Option<Consumer<ClockMessage>>,
 }
 
+/// 64-byte cache-line aligned per-strip scratch block for Wave 0 parallel complex strip DSP.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct StripScratch {
+    in_l: [f64; PARALLEL_STRIP_BLOCK],
+    in_r: [f64; PARALLEL_STRIP_BLOCK],
+    gain_l: [f32; PARALLEL_STRIP_BLOCK],
+    gain_r: [f32; PARALLEL_STRIP_BLOCK],
+    pre_l: [f64; PARALLEL_STRIP_BLOCK],
+    pre_r: [f64; PARALLEL_STRIP_BLOCK],
+    post_l: [f64; PARALLEL_STRIP_BLOCK],
+    post_r: [f64; PARALLEL_STRIP_BLOCK],
+    after_l: [f64; PARALLEL_STRIP_BLOCK],
+    after_r: [f64; PARALLEL_STRIP_BLOCK],
+    pk_l: f32,
+    pk_r: f32,
+}
+
+impl StripScratch {
+    const fn new() -> Self {
+        Self {
+            in_l: [0.0; PARALLEL_STRIP_BLOCK],
+            in_r: [0.0; PARALLEL_STRIP_BLOCK],
+            gain_l: [1.0; PARALLEL_STRIP_BLOCK],
+            gain_r: [1.0; PARALLEL_STRIP_BLOCK],
+            pre_l: [0.0; PARALLEL_STRIP_BLOCK],
+            pre_r: [0.0; PARALLEL_STRIP_BLOCK],
+            post_l: [0.0; PARALLEL_STRIP_BLOCK],
+            post_r: [0.0; PARALLEL_STRIP_BLOCK],
+            after_l: [0.0; PARALLEL_STRIP_BLOCK],
+            after_r: [0.0; PARALLEL_STRIP_BLOCK],
+            pk_l: 0.0,
+            pk_r: 0.0,
+        }
+    }
+}
+
+/// Per-aux staged input and gain block so aux strips stay bit-identical under gain ramps.
+#[derive(Clone, Copy)]
+struct AuxScratch {
+    in_l: [f64; PARALLEL_STRIP_BLOCK],
+    in_r: [f64; PARALLEL_STRIP_BLOCK],
+    gain_l: [f32; PARALLEL_STRIP_BLOCK],
+    gain_r: [f32; PARALLEL_STRIP_BLOCK],
+}
+
+impl AuxScratch {
+    const fn new() -> Self {
+        Self {
+            in_l: [0.0; PARALLEL_STRIP_BLOCK],
+            in_r: [0.0; PARALLEL_STRIP_BLOCK],
+            gain_l: [1.0; PARALLEL_STRIP_BLOCK],
+            gain_r: [1.0; PARALLEL_STRIP_BLOCK],
+        }
+    }
+}
+
+/// Pre-allocated parallel strip executor owned by [`EngineCore`].
+/// Allocated once off the audio thread; zero allocations during `process()`.
+struct ParallelStripState {
+    pool: DagWavePool,
+    strips: Box<[UnsafeCell<StripScratch>]>,
+    aux: Box<[AuxScratch]>,
+    plain_l: [f64; PARALLEL_STRIP_BLOCK],
+    plain_r: [f64; PARALLEL_STRIP_BLOCK],
+    test_sample: [f64; PARALLEL_STRIP_BLOCK],
+    click_sample: [f64; PARALLEL_STRIP_BLOCK],
+}
+
+// SAFETY: `ParallelStripState` is owned exclusively by `EngineCore`; during `pool.dispatch`,
+// each worker mutates only its uniquely claimed `strips[k]` index.
+unsafe impl Send for ParallelStripState {}
+
+impl ParallelStripState {
+    fn new(worker_threads: usize) -> Result<Self, DagError> {
+        let pool = DagWavePool::new(worker_threads)?;
+        let strips = (0..MAX_PARALLEL_STRIPS)
+            .map(|_| UnsafeCell::new(StripScratch::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let aux = vec![AuxScratch::new(); MAX_PARALLEL_AUX].into_boxed_slice();
+        Ok(Self {
+            pool,
+            strips,
+            aux,
+            plain_l: [0.0; PARALLEL_STRIP_BLOCK],
+            plain_r: [0.0; PARALLEL_STRIP_BLOCK],
+            test_sample: [0.0; PARALLEL_STRIP_BLOCK],
+            click_sample: [0.0; PARALLEL_STRIP_BLOCK],
+        })
+    }
+}
+
+/// Stack-scoped pointer bundle passed to [`DagWavePool::dispatch`] for Wave 0 complex strips.
+struct ComplexWaveCtx {
+    complex: *const u16,
+    chains: *mut Option<Box<Chain>>,
+    pdc: *mut Option<Box<Pdc>>,
+    track_audible: *const bool,
+    strips: *const UnsafeCell<StripScratch>,
+    frames: usize,
+}
+
+/// Worker callback for Wave 0 complex strip `k` (`t = complex[k]`).
+///
+/// # Safety
+/// `ctx_ptr` points to a valid `ComplexWaveCtx` for the duration of the wave, and `k` is
+/// uniquely claimed in `0..complex.len()`, giving exclusive access to `chains[t]`, `pdc[t]`,
+/// and `strips[k]` because `sort_strips` guarantees every entry in `complex` is distinct.
+unsafe fn execute_complex_strip_wave(ctx_ptr: *const (), k: usize) {
+    let ctx = &*ctx_ptr.cast::<ComplexWaveCtx>();
+    let t = *ctx.complex.add(k) as usize;
+    let audible = *ctx.track_audible.add(t);
+    let chain = &mut *ctx.chains.add(t);
+    let pdc = &mut *ctx.pdc.add(t);
+    let scratch = &mut *(*ctx.strips.add(k)).get();
+    let frames = ctx.frames;
+    let mut pk_l = 0.0f32;
+    let mut pk_r = 0.0f32;
+    for s in 0..frames {
+        let (xl, xr) = if audible {
+            (scratch.in_l[s], scratch.in_r[s])
+        } else {
+            (0.0, 0.0)
+        };
+        let (mut xl, mut xr) = (xl as f32, xr as f32);
+        if let Some(c) = chain.as_mut() {
+            (xl, xr) = c.process(xl, xr);
+        }
+        if let Some(p) = pdc.as_mut() {
+            (xl, xr) = p.delay_before(xl, xr);
+        }
+        let (xl, xr) = (xl as f64, xr as f64);
+        scratch.pre_l[s] = xl;
+        scratch.pre_r[s] = xr;
+        let (yl, yr) = (
+            xl * scratch.gain_l[s] as f64,
+            xr * scratch.gain_r[s] as f64,
+        );
+        scratch.post_l[s] = yl;
+        scratch.post_r[s] = yr;
+        if audible {
+            pk_l = pk_l.max(yl.abs() as f32);
+            pk_r = pk_r.max(yr.abs() as f32);
+        }
+        let (al, ar) = match pdc.as_mut() {
+            Some(p) => {
+                let (a, b) = p.delay_after(yl as f32, yr as f32);
+                (a as f64, b as f64)
+            }
+            None => (yl, yr),
+        };
+        scratch.after_l[s] = al;
+        scratch.after_r[s] = ar;
+    }
+    scratch.pk_l = pk_l;
+    scratch.pk_r = pk_r;
+}
+
 pub struct EngineCore {
     sr: f32,
     rx: Consumer<Command>,
@@ -920,6 +1089,8 @@ pub struct EngineCore {
     test_hz: f32,
     test_gain: f32,
     test_phase: f32,
+    /// Optional pre-allocated multi-core DAG parallel strip executor (Wave 0 complex strips).
+    parallel_strips: Option<Box<ParallelStripState>>,
 }
 
 /// Keeps an oscillator phase in 0..1. `fract` costs a `floorf` call per sample on baseline
@@ -1056,7 +1227,36 @@ impl EngineCore {
             test_hz: 0.0,
             test_gain: 0.0,
             test_phase: 0.0,
+            parallel_strips: None,
         }
+    }
+
+    /// Enables multi-core DAG parallel strip rendering using `worker_threads` pre-spawned
+    /// background workers (allocated off the audio thread).
+    ///
+    /// When enabled and more than 2 complex strips are active, Wave 0 complex strips execute
+    /// in parallel across worker cores and gather in canonical strip order for bit-identical
+    /// output (`max_abs_diff == 0.0`) with zero audio-thread allocations. Automatically falls
+    /// back to single-threaded execution when the complex strip count is `<= 2`.
+    pub fn enable_parallel_strips(&mut self, worker_threads: usize) -> Result<(), DagError> {
+        if worker_threads == 0 {
+            self.parallel_strips = None;
+            return Ok(());
+        }
+        self.parallel_strips = Some(Box::new(ParallelStripState::new(worker_threads)?));
+        Ok(())
+    }
+
+    /// Disables multi-core parallel strip rendering and joins its worker threads.
+    pub fn disable_parallel_strips(&mut self) {
+        self.parallel_strips = None;
+    }
+
+    /// Number of pre-spawned parallel strip worker threads (`0` when disabled).
+    pub fn parallel_workers(&self) -> usize {
+        self.parallel_strips
+            .as_ref()
+            .map_or(0, |p| p.pool.worker_count())
     }
 
     /// Offline rendering: the core is driven faster than real time, not by a sound card. A
@@ -2146,91 +2346,78 @@ impl EngineCore {
         }
     }
 
-    /// Render interleaved stereo (`out.len() == frames * 2`).
-    pub fn process(&mut self, out: &mut [f32]) {
-        flush_denormals();
-        self.drain_commands();
-        let frame_secs = 1.0 / self.sr as f64;
-        let (mut pk_l, mut pk_r) = (0f32, 0f32);
-        for c in self.song.clips.iter_mut() {
-            c.service();
+    /// Generates one sample of all track sources (clips, live input, synth voices, SoundFonts)
+    /// into `self.in_l` / `self.in_r`, advancing count-in, gain ramps, and automation.
+    #[inline]
+    fn generate_sources_sample(&mut self) {
+        if self.counting {
+            self.tick_count_in();
         }
-        self.track_pk_l.fill(0.0);
-        self.track_pk_r.fill(0.0);
-        if let Some(feed) = self.input.as_mut() {
-            feed.trim(self.monitor_count > 0);
+        let sample_beat = self.beat;
+        // Advance once per track/sample, not once per voice or overlapping audio clip.
+        if self.mix_ramp_remaining > 0 {
+            for i in 0..MAX_TRACKS {
+                if !self.auto_on[i] {
+                    self.track_gain_l[i] = self.track_ramp_l[i].next();
+                    self.track_gain_r[i] = self.track_ramp_r[i].next();
+                }
+            }
+            self.mix_ramp_remaining -= 1;
         }
-
-        for frame in out.as_chunks_mut::<2>().0 {
-            if self.counting {
-                self.tick_count_in();
+        if self.auto_any {
+            if self.auto_left == 0 {
+                self.update_automation();
+                self.auto_left = AUTO_BLOCK;
             }
-            let sample_beat = self.beat;
-            // Advance once per track/sample, not once per voice or overlapping audio clip.
-            if self.mix_ramp_remaining > 0 {
-                for i in 0..MAX_TRACKS {
-                    if !self.auto_on[i] {
-                        self.track_gain_l[i] = self.track_ramp_l[i].next();
-                        self.track_gain_r[i] = self.track_ramp_r[i].next();
-                    }
-                }
-                self.mix_ramp_remaining -= 1;
+            self.auto_left -= 1;
+            for k in 0..self.auto_tracks.len() {
+                let t = self.auto_tracks[k] as usize;
+                self.track_gain_l[t] = self.track_ramp_l[t].next();
+                self.track_gain_r[t] = self.track_ramp_r[t].next();
             }
-            if self.auto_any {
-                if self.auto_left == 0 {
-                    self.update_automation();
-                    self.auto_left = AUTO_BLOCK;
+        }
+        if self.playing {
+            while let Some(n) = self.song.notes.get(self.next_note).copied() {
+                if n.start_beat > self.beat {
+                    break;
                 }
-                self.auto_left -= 1;
-                for k in 0..self.auto_tracks.len() {
-                    let t = self.auto_tracks[k] as usize;
-                    self.track_gain_l[t] = self.track_ramp_l[t].next();
-                    self.track_gain_r[t] = self.track_ramp_r[t].next();
+                self.next_note += 1;
+                if n.end_beat > self.beat {
+                    self.trigger(n);
                 }
             }
-            let (mut l, mut r) = (0f64, 0f64);
-            if self.playing {
-                while let Some(n) = self.song.notes.get(self.next_note).copied() {
-                    if n.start_beat > self.beat {
-                        break;
-                    }
-                    self.next_note += 1;
-                    if n.end_beat > self.beat {
-                        self.trigger(n);
-                    }
+            while let Some(c) = self.song.controls.get(self.next_control).copied() {
+                if c.beat > self.beat {
+                    break;
                 }
-                while let Some(c) = self.song.controls.get(self.next_control).copied() {
-                    if c.beat > self.beat {
-                        break;
-                    }
-                    self.next_control += 1;
-                    self.send_control(c);
-                }
-                for c in self.song.clips.iter_mut() {
-                    if let Some((cl, cr)) = c.tick(self.offline) {
-                        let t = (c.track as usize).min(MAX_TRACKS - 1);
-                        if self.track_audible[t] {
-                            let edit_gain = c.envelope(sample_beat, c.end_beat);
-                            self.in_l[t] += (cl * edit_gain) as f64;
-                            self.in_r[t] += (cr * edit_gain) as f64;
-                            if !self.touched[t] {
-                                self.touched[t] = true;
-                                self.dirty.push(t as u16);
-                            }
+                self.next_control += 1;
+                self.send_control(c);
+            }
+            for c in self.song.clips.iter_mut() {
+                if let Some((cl, cr)) = c.tick(self.offline) {
+                    let t = (c.track as usize).min(MAX_TRACKS - 1);
+                    if self.track_audible[t] {
+                        let edit_gain = c.envelope(sample_beat, c.end_beat);
+                        self.in_l[t] += (cl * edit_gain) as f64;
+                        self.in_r[t] += (cr * edit_gain) as f64;
+                        if !self.touched[t] {
+                            self.touched[t] = true;
+                            self.dirty.push(t as u16);
                         }
                     }
                 }
             }
-            if !self.ext_notes.is_empty() {
-                self.release_ext_notes(false);
-            }
-            if self.monitor_count > 0 {
-                self.hear_input();
-            }
-            if !self.sf_tracks.is_empty() {
-                self.sf_release_due();
-            }
-            for v in self.voices.iter_mut().filter(|v| v.active) {
+        }
+        if !self.ext_notes.is_empty() {
+            self.release_ext_notes(false);
+        }
+        if self.monitor_count > 0 {
+            self.hear_input();
+        }
+        if !self.sf_tracks.is_empty() {
+            self.sf_release_due();
+        }
+        for v in self.voices.iter_mut().filter(|v| v.active) {
                 if v.live {
                     v.live_left = v.live_left.saturating_sub(1);
                     if v.live_left == 0 {
@@ -2376,104 +2563,360 @@ impl EngineCore {
                     }
                 }
             }
-            self.sf_render();
-            let (ml, mr) = self.mix_strips();
-            l += ml;
-            r += mr;
-            if self.test_hz > 0.0 {
-                self.test_phase += self.test_hz / self.sr;
-                if self.test_phase >= 1.0 {
-                    self.test_phase -= 1.0;
-                }
-                let t = (self.test_phase * std::f32::consts::TAU).sin() * self.test_gain;
-                l += t as f64;
-                r += t as f64;
+        self.sf_render();
+    }
+
+    /// Generates one sample of the test oscillator and metronome/count-in click.
+    #[inline]
+    fn sample_test_and_click(&mut self) -> (f64, f64) {
+        let test_val = if self.test_hz > 0.0 {
+            self.test_phase += self.test_hz / self.sr;
+            if self.test_phase >= 1.0 {
+                self.test_phase -= 1.0;
             }
-            if self.click_remaining > 0 {
-                self.click_remaining -= 1;
-                self.click_phase += self.click_freq / self.sr;
-                let env = self.click_remaining as f32 / (0.03 * self.sr);
-                let c = (self.click_phase * std::f32::consts::TAU).sin() * env * self.click_gain;
-                l += c as f64;
-                r += c as f64;
+            ((self.test_phase * std::f32::consts::TAU).sin() * self.test_gain) as f64
+        } else {
+            0.0
+        };
+        let click_val = if self.click_remaining > 0 {
+            self.click_remaining -= 1;
+            self.click_phase += self.click_freq / self.sr;
+            let env = self.click_remaining as f32 / (0.03 * self.sr);
+            ((self.click_phase * std::f32::consts::TAU).sin() * env * self.click_gain) as f64
+        } else {
+            0.0
+        };
+        (test_val, click_val)
+    }
+
+    /// Runs the master chain, master fader, limiter clamp, peak meter, and bounce capture for one frame.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_master_sample(
+        &mut self,
+        mut l: f64,
+        mut r: f64,
+        test_val: f64,
+        click_val: f64,
+        pk_l: &mut f32,
+        pk_r: &mut f32,
+        frame: &mut [f32; 2],
+    ) {
+        if test_val != 0.0 {
+            l += test_val;
+            r += test_val;
+        }
+        if click_val != 0.0 {
+            l += click_val;
+            r += click_val;
+        }
+        // The master effects: the whole mix goes through them, before the master fader.
+        if let Some(chain) = self.master_chain.as_mut() {
+            (l, r) = {
+                let (cl, cr) = chain.process(finite_or_zero(l as f32), finite_or_zero(r as f32));
+                (f64::from(cl), f64::from(cr))
+            };
+        }
+        let master = self.master.next() as f64;
+        // `clamp` lets NaN through, so a non-finite sum becomes silence first.
+        let l = finite_or_zero((l * master) as f32).clamp(-1.0, 1.0);
+        let r = finite_or_zero((r * master) as f32).clamp(-1.0, 1.0);
+        *pk_l = pk_l.max(l.abs());
+        *pk_r = pk_r.max(r.abs());
+        frame[0] = l;
+        frame[1] = r;
+        // A bounce gets exactly what is heard: the mix after the master effects and fader.
+        if let Some(capture) = self.capture.as_mut() {
+            if capture.frames.push([l, r]).is_err() {
+                capture.dropped.fetch_add(1, Ordering::Relaxed);
             }
-            // The master effects: the whole mix goes through them, before the master fader.
-            if let Some(chain) = self.master_chain.as_mut() {
-                (l, r) = {
-                    let (cl, cr) =
-                        chain.process(finite_or_zero(l as f32), finite_or_zero(r as f32));
-                    (f64::from(cl), f64::from(cr))
-                };
+        }
+    }
+
+    /// Advances the playhead, MTC, cycle wrap, MIDI clock, and metronome by one sample.
+    #[inline]
+    fn advance_transport_sample(&mut self, frame_secs: f64) {
+        if self.playing {
+            let prev = self.beat;
+            self.beat = self.tempo_map.advance(prev, frame_secs);
+            if self.mtc.is_on() {
+                self.mtc_secs += frame_secs;
+                let frames = self.mtc_frames();
+                let tx = &mut self.mtc_out;
+                self.mtc.tick(frames, |m| {
+                    let _ = tx.push(m);
+                });
             }
-            let master = self.master.next() as f64;
-            // `clamp` lets NaN through, so a non-finite sum becomes silence first.
-            let l = finite_or_zero((l * master) as f32).clamp(-1.0, 1.0);
-            let r = finite_or_zero((r * master) as f32).clamp(-1.0, 1.0);
-            pk_l = pk_l.max(l.abs());
-            pk_r = pk_r.max(r.abs());
-            frame[0] = l;
-            frame[1] = r;
-            // A bounce gets exactly what is heard: the mix after the master effects and fader.
-            if let Some(capture) = self.capture.as_mut() {
-                if capture.frames.push([l, r]).is_err() {
-                    capture.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            // Render events at the current sample position, then advance to the next one.
-            if self.playing {
-                let prev = self.beat;
-                self.beat = self.tempo_map.advance(prev, frame_secs);
-                if self.mtc.is_on() {
-                    self.mtc_secs += frame_secs;
-                    let frames = self.mtc_frames();
-                    let tx = &mut self.mtc_out;
-                    self.mtc.tick(frames, |m| {
-                        let _ = tx.push(m);
-                    });
-                }
-                if let Some((s, e)) = self.cycle {
-                    if self.beat >= e {
-                        let start = self.tempo_map.seconds_at(s);
-                        let end = self.tempo_map.seconds_at(e);
-                        let duration = end - start;
-                        if duration > 0.0 {
-                            let excess = self.tempo_map.seconds_at(self.beat) - end;
-                            let wrapped =
-                                self.tempo_map.beat_at(start + excess.rem_euclid(duration));
-                            self.seek(wrapped);
-                            // A fractional-sample wrap must still trigger notes at cycle start.
-                            self.next_note = self.song.notes.partition_point(|n| n.start_beat < s);
-                            self.next_control = self.song.controls.partition_point(|c| c.beat < s);
-                        }
+            if let Some((s, e)) = self.cycle {
+                if self.beat >= e {
+                    let start = self.tempo_map.seconds_at(s);
+                    let end = self.tempo_map.seconds_at(e);
+                    let duration = end - start;
+                    if duration > 0.0 {
+                        let excess = self.tempo_map.seconds_at(self.beat) - end;
+                        let wrapped = self.tempo_map.beat_at(start + excess.rem_euclid(duration));
+                        self.seek(wrapped);
+                        // A fractional-sample wrap must still trigger notes at cycle start.
+                        self.next_note = self.song.notes.partition_point(|n| n.start_beat < s);
+                        self.next_control = self.song.controls.partition_point(|c| c.beat < s);
                     }
                 }
-                // MIDI Clock: a Timing Clock message for every 1/24 of a beat the playhead crosses
-                // (a jump is resynced by `seek`).
-                let now = tick_index(self.beat);
-                let mut sent = 0;
-                while self.clock_tick < now && sent < 24 {
-                    self.clock_tick += 1;
-                    sent += 1;
-                    self.clock_send(ClockMessage::Tick);
+            }
+            // MIDI Clock: a Timing Clock message for every 1/24 of a beat the playhead crosses
+            // (a jump is resynced by `seek`).
+            let now = tick_index(self.beat);
+            let mut sent = 0;
+            while self.clock_tick < now && sent < 24 {
+                self.clock_tick += 1;
+                sent += 1;
+                self.clock_send(ClockMessage::Tick);
+            }
+            if self.clock_tick < now {
+                self.clock_tick = now;
+            }
+            if self.metronome {
+                let (a, b) = (
+                    self.tempo_map.position(prev),
+                    self.tempo_map.position(self.beat),
+                );
+                if (a.bar, a.beat) != (b.bar, b.beat) {
+                    self.click_remaining = (0.03 * self.sr) as u32;
+                    self.click_phase = 0.0;
+                    self.click_freq = if b.beat == 0 && self.click_accent {
+                        1500.0
+                    } else {
+                        1000.0
+                    };
                 }
-                if self.clock_tick < now {
-                    self.clock_tick = now;
+            }
+        }
+    }
+
+    /// Processes a chunk of `frames <= PARALLEL_STRIP_BLOCK` frames using Wave 0 parallel
+    /// complex strip execution and canonical-order gather. Bit-identical to the sequential path.
+    fn process_parallel_block(
+        &mut self,
+        parallel: &mut ParallelStripState,
+        frames_out: &mut [[f32; 2]],
+        frame_secs: f64,
+        pk_l: &mut f32,
+        pk_r: &mut f32,
+    ) {
+        let n = frames_out.len();
+        let complex_len = self.complex.len();
+        let aux_len = self.aux.len();
+
+        // Phase A: Generate track sources, plain strips, and stage complex/aux inputs per sample.
+        for s in 0..n {
+            self.generate_sources_sample();
+
+            // Plain strips (strip_kind == 0): sum directly into plain_l/r[s].
+            let (mut pl, mut pr) = (0.0f64, 0.0f64);
+            for k in 0..self.dirty.len() {
+                let t = self.dirty[k] as usize;
+                self.touched[t] = false;
+                if self.strip_kind[t] != 0 {
+                    continue;
                 }
-                if self.metronome {
-                    let (a, b) = (
-                        self.tempo_map.position(prev),
-                        self.tempo_map.position(self.beat),
-                    );
-                    if (a.bar, a.beat) != (b.bar, b.beat) {
-                        self.click_remaining = (0.03 * self.sr) as u32;
-                        self.click_phase = 0.0;
-                        self.click_freq = if b.beat == 0 && self.click_accent {
-                            1500.0
+                let (yl, yr) = (
+                    self.in_l[t] * self.track_gain_l[t] as f64,
+                    self.in_r[t] * self.track_gain_r[t] as f64,
+                );
+                self.in_l[t] = 0.0;
+                self.in_r[t] = 0.0;
+                pl += yl;
+                pr += yr;
+                self.track_pk_l[t] = self.track_pk_l[t].max(yl.abs() as f32);
+                self.track_pk_r[t] = self.track_pk_r[t].max(yr.abs() as f32);
+            }
+            self.dirty.clear();
+            parallel.plain_l[s] = pl;
+            parallel.plain_r[s] = pr;
+
+            // Stage complex strip inputs & per-sample gains into disjoint scratch blocks.
+            for k in 0..complex_len {
+                let t = self.complex[k] as usize;
+                // SAFETY: Single-threaded Phase A; no worker is active.
+                let scratch = unsafe { &mut *parallel.strips[k].get() };
+                scratch.in_l[s] = self.in_l[t];
+                scratch.in_r[s] = self.in_r[t];
+                self.in_l[t] = 0.0;
+                self.in_r[t] = 0.0;
+                scratch.gain_l[s] = self.track_gain_l[t];
+                scratch.gain_r[s] = self.track_gain_r[t];
+            }
+
+            // Stage aux strip inputs & per-sample gains.
+            for a in 0..aux_len {
+                let t = self.aux[a] as usize;
+                parallel.aux[a].in_l[s] = self.in_l[t];
+                parallel.aux[a].in_r[s] = self.in_r[t];
+                self.in_l[t] = 0.0;
+                self.in_r[t] = 0.0;
+                parallel.aux[a].gain_l[s] = self.track_gain_l[t];
+                parallel.aux[a].gain_r[s] = self.track_gain_r[t];
+            }
+
+            let (tv, cv) = self.sample_test_and_click();
+            parallel.test_sample[s] = tv;
+            parallel.click_sample[s] = cv;
+            self.advance_transport_sample(frame_secs);
+        }
+
+        // Phase B: Wave 0 — execute all complex strips in parallel across DagWavePool workers.
+        let ctx = ComplexWaveCtx {
+            complex: self.complex.as_ptr(),
+            chains: self.chains.as_mut_ptr(),
+            pdc: self.pdc.as_mut_ptr(),
+            track_audible: self.track_audible.as_ptr(),
+            strips: parallel.strips.as_ptr(),
+            frames: n,
+        };
+        // SAFETY: `ctx` is valid for the duration of `dispatch`; `sort_strips` guarantees every
+        // track index in `self.complex` is distinct, so each worker touches disjoint `chains[t]`,
+        // `pdc[t]`, and `strips[k]` slots.
+        unsafe {
+            parallel.pool.dispatch(
+                complex_len,
+                std::ptr::from_ref(&ctx).cast(),
+                execute_complex_strip_wave,
+            );
+        }
+
+        // Merge peak meters from Wave 0 complex strips.
+        for k in 0..complex_len {
+            let t = self.complex[k] as usize;
+            // SAFETY: Wave 0 has completed and synchronized via Acquire barrier.
+            let scratch = unsafe { &*parallel.strips[k].get() };
+            self.track_pk_l[t] = self.track_pk_l[t].max(scratch.pk_l);
+            self.track_pk_r[t] = self.track_pk_r[t].max(scratch.pk_r);
+        }
+
+        // Phase C: Canonical-order gather into buses/master, Aux strips, and Master chain.
+        for (s, frame) in frames_out.iter_mut().enumerate() {
+            let mut out = (parallel.plain_l[s], parallel.plain_r[s]);
+            for k in 0..complex_len {
+                let t = self.complex[k] as usize;
+                if !self.track_audible[t] {
+                    continue;
+                }
+                let route = self.routes[t];
+                // SAFETY: Wave 0 has completed; `strips[k]` is read-only in Phase C.
+                let scratch = unsafe { &*parallel.strips[k].get() };
+                let (pre_l, pre_r) = (scratch.pre_l[s], scratch.pre_r[s]);
+                let (post_l, post_r) = (scratch.post_l[s], scratch.post_r[s]);
+                let (after_l, after_r) = (scratch.after_l[s], scratch.after_r[s]);
+                for (slot, send) in route.sends.iter().enumerate() {
+                    if send.bus > 0 && send.pre {
+                        let level = self.auto_send[t][slot].unwrap_or(send.level);
+                        let g = send_gain(level) as f64;
+                        self.bus_l[send.bus as usize - 1] += pre_l * g;
+                        self.bus_r[send.bus as usize - 1] += pre_r * g;
+                    }
+                }
+                for (slot, send) in route.sends.iter().enumerate() {
+                    if send.bus > 0 && !send.pre {
+                        let level = self.auto_send[t][slot].unwrap_or(send.level);
+                        let g = send_gain(level) as f64;
+                        self.bus_l[send.bus as usize - 1] += post_l * g;
+                        self.bus_r[send.bus as usize - 1] += post_r * g;
+                    }
+                }
+                if route.output > 0 {
+                    self.bus_l[route.output as usize - 1] += after_l;
+                    self.bus_r[route.output as usize - 1] += after_r;
+                } else {
+                    out.0 += after_l;
+                    out.1 += after_r;
+                }
+            }
+            for a in 0..aux_len {
+                let t = self.aux[a] as usize;
+                self.in_l[t] = parallel.aux[a].in_l[s];
+                self.in_r[t] = parallel.aux[a].in_r[s];
+                self.track_gain_l[t] = parallel.aux[a].gain_l[s];
+                self.track_gain_r[t] = parallel.aux[a].gain_r[s];
+                self.run_strip(t, &mut out);
+            }
+            if aux_len > 0 || complex_len > 0 {
+                self.bus_l[..self.bus_top].fill(0.0);
+                self.bus_r[..self.bus_top].fill(0.0);
+            }
+            self.finish_master_sample(
+                0.0 + out.0,
+                0.0 + out.1,
+                parallel.test_sample[s],
+                parallel.click_sample[s],
+                pk_l,
+                pk_r,
+                frame,
+            );
+        }
+    }
+
+    /// Render interleaved stereo (`out.len() == frames * 2`).
+    pub fn process(&mut self, out: &mut [f32]) {
+        flush_denormals();
+        self.drain_commands();
+        let frame_secs = 1.0 / self.sr as f64;
+        let (mut pk_l, mut pk_r) = (0f32, 0f32);
+        for c in self.song.clips.iter_mut() {
+            c.service();
+        }
+        self.track_pk_l.fill(0.0);
+        self.track_pk_r.fill(0.0);
+        if let Some(feed) = self.input.as_mut() {
+            feed.trim(self.monitor_count > 0);
+        }
+
+        let frames = out.as_chunks_mut::<2>().0;
+        let use_parallel = self.parallel_strips.is_some()
+            && self.complex.len() > PARALLEL_STRIP_THRESHOLD
+            && self.complex.len() <= MAX_PARALLEL_STRIPS
+            && self.aux.len() <= MAX_PARALLEL_AUX
+            && !frames.is_empty();
+
+        if use_parallel {
+            if let Some(mut parallel) = self.parallel_strips.take() {
+                let total = frames.len();
+                let mut pos = 0usize;
+                while pos < total {
+                    let max_chunk = if self.auto_any {
+                        if self.auto_left == 0 {
+                            AUTO_BLOCK as usize
                         } else {
-                            1000.0
-                        };
-                    }
+                            self.auto_left as usize
+                        }
+                    } else {
+                        PARALLEL_STRIP_BLOCK
+                    };
+                    let chunk = (total - pos).min(PARALLEL_STRIP_BLOCK).min(max_chunk);
+                    self.process_parallel_block(
+                        &mut parallel,
+                        &mut frames[pos..pos + chunk],
+                        frame_secs,
+                        &mut pk_l,
+                        &mut pk_r,
+                    );
+                    pos += chunk;
                 }
+                self.parallel_strips = Some(parallel);
+            }
+        } else {
+            for frame in frames {
+                self.generate_sources_sample();
+                let (ml, mr) = self.mix_strips();
+                let (test_val, click_val) = self.sample_test_and_click();
+                self.finish_master_sample(
+                    0.0 + ml,
+                    0.0 + mr,
+                    test_val,
+                    click_val,
+                    &mut pk_l,
+                    &mut pk_r,
+                    frame,
+                );
+                self.advance_transport_sample(frame_secs);
             }
         }
         let mut underruns = 0;
@@ -4740,5 +5183,237 @@ mod tests {
             swing(&moving),
             swing(&still)
         );
+    }
+
+    #[test]
+    fn parallel_dag_strips_match_sequential_bit_for_bit_without_allocating() {
+        use crate::fx::FxKind;
+
+        let setup = |workers: usize| {
+            let (mut e, mut tx, s) = rig();
+            if workers > 0 {
+                assert!(e.enable_parallel_strips(workers).is_ok());
+                assert_eq!(e.parallel_workers(), workers);
+            }
+            let tracks: Vec<TrackMix> = (0..10)
+                .map(|i| TrackMix {
+                    gain_db: -3.0 + (i as f32 * 0.5),
+                    pan: ((i as f32) / 4.5 - 1.0).clamp(-1.0, 1.0),
+                    mute: i == 7,
+                    solo: false,
+                })
+                .collect();
+            let notes: Vec<NoteEvent> = (0..8)
+                .map(|i| NoteEvent {
+                    start_beat: (i as f64) * 0.05,
+                    end_beat: 1.5,
+                    pitch: 52 + (i as u8) * 3,
+                    vel: 90 + (i as u8) * 4,
+                    track: i as u16,
+                })
+                .collect();
+            assert!(tx.push(Command::SetSong(Box::new(Song::new(notes, tracks)))).is_ok());
+
+            // 8 complex source strips with diverse FX chains and pre/post-fader sends to Bus 1 & 2.
+            for i in 0..8usize {
+                let kind = match i % 4 {
+                    0 => FxKind::Delay,
+                    1 => FxKind::Chorus,
+                    2 => FxKind::Compressor,
+                    _ => FxKind::Reverb,
+                };
+                assert!(tx
+                    .push(Command::SetInserts {
+                        track: i as u16,
+                        chain: effect(kind, &[]),
+                    })
+                    .is_ok());
+                let mut route = Route::default();
+                route.sends[0] = SendSpec {
+                    bus: 1,
+                    level: 0.4,
+                    pre: i % 2 == 0,
+                };
+                route.sends[1] = SendSpec {
+                    bus: 2,
+                    level: 0.25,
+                    pre: false,
+                };
+                if i == 6 {
+                    route.output = 2; // Sub-bus routing to Aux on track 9
+                }
+                assert!(tx
+                    .push(Command::SetRoute {
+                        track: i as u16,
+                        route,
+                    })
+                    .is_ok());
+            }
+
+            // 2 Aux return strips on tracks 8 (Bus 1) and 9 (Bus 2) with FX.
+            for (aux_track, bus_in) in [(8u16, 1u16), (9u16, 2u16)] {
+                assert!(tx
+                    .push(Command::SetInserts {
+                        track: aux_track,
+                        chain: effect(FxKind::Reverb, &[]),
+                    })
+                    .is_ok());
+                assert!(tx
+                    .push(Command::SetRoute {
+                        track: aux_track,
+                        route: Route {
+                            bus_in,
+                            ..Route::default()
+                        },
+                    })
+                    .is_ok());
+            }
+
+            // Master chain + volume automation lane on track 0 & aux track 8.
+            assert!(tx
+                .push(Command::SetInserts {
+                    track: MASTER_TRACK,
+                    chain: effect(FxKind::Limiter, &[]),
+                })
+                .is_ok());
+            assert!(tx
+                .push(Command::SetAutomation(vec![
+                    AutoLane {
+                        track: 0,
+                        target: AutoTarget::Volume,
+                        points: vec![
+                            AutoPoint {
+                                beat: 0.0,
+                                value: -6.0,
+                                curve: 0.0,
+                            },
+                            AutoPoint {
+                                beat: 0.5,
+                                value: 0.0,
+                                curve: 0.0,
+                            },
+                        ],
+                        follow: true,
+                        offset_db: 0.0,
+                    },
+                    AutoLane {
+                        track: 8,
+                        target: AutoTarget::Volume,
+                        points: vec![
+                            AutoPoint {
+                                beat: 0.0,
+                                value: -3.0,
+                                curve: 0.0,
+                            },
+                            AutoPoint {
+                                beat: 0.5,
+                                value: -1.0,
+                                curve: 0.0,
+                            },
+                        ],
+                        follow: true,
+                        offset_db: 0.0,
+                    },
+                ]))
+                .is_ok());
+            assert!(tx.push(Command::Play).is_ok());
+            (e, tx, s)
+        };
+
+        let (mut seq, _tx_s, mut s_seq) = setup(0);
+        let (mut par, _tx_p, mut s_par) = setup(3);
+
+        // Drain initial commands before entering assert_no_alloc.
+        let mut warm_s = vec![0.0f32; 64 * 2];
+        let mut warm_p = vec![0.0f32; 64 * 2];
+        seq.process(&mut warm_s);
+        par.process(&mut warm_p);
+        for i in 0..warm_s.len() {
+            assert_eq!(
+                warm_s[i].to_bits(),
+                warm_p[i].to_bits(),
+                "warmup mismatch at sample {i}: seq={} par={}",
+                warm_s[i],
+                warm_p[i]
+            );
+        }
+
+        // Render varied block sizes (including odd sizes across AUTO_BLOCK and PARALLEL_STRIP_BLOCK)
+        // with strict zero-allocation enforcement.
+        let mut buf_s = vec![0.0f32; 512 * 2];
+        let mut buf_p = vec![0.0f32; 512 * 2];
+        let mut total_energy = 0.0f64;
+        for &frames in &[137usize, 512, 64, 31, 255, 512] {
+            let len = frames * 2;
+            let slice_s = &mut buf_s[..len];
+            let slice_p = &mut buf_p[..len];
+            assert_no_alloc::assert_no_alloc(|| {
+                seq.process(slice_s);
+                par.process(slice_p);
+            });
+            for i in 0..len {
+                assert_eq!(
+                    slice_s[i].to_bits(),
+                    slice_p[i].to_bits(),
+                    "bit-identity mismatch in {frames}-frame block at sample {i}: seq={} par={}",
+                    slice_s[i],
+                    slice_p[i]
+                );
+                total_energy += f64::from(slice_p[i]) * f64::from(slice_p[i]);
+            }
+        }
+        assert!(total_energy > 1.0, "expected audible output, got {total_energy}");
+
+        let st_seq = s_seq.read();
+        let st_par = s_par.read();
+        for t in 0..10 {
+            assert_eq!(
+                st_seq.track_peaks(t).0.to_bits(),
+                st_par.track_peaks(t).0.to_bits()
+            );
+            assert_eq!(
+                st_seq.track_peaks(t).1.to_bits(),
+                st_par.track_peaks(t).1.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_dag_falls_back_when_strip_count_at_most_two() {
+        use crate::fx::FxKind;
+        let (mut seq, mut tx_s, _) = rig();
+        let (mut par, mut tx_p, _) = rig();
+        assert!(par.enable_parallel_strips(2).is_ok());
+
+        for tx in [&mut tx_s, &mut tx_p] {
+            assert!(tx
+                .push(Command::SetSong(two_tracks_song(vec![
+                    strip_note(0, 0.5),
+                    strip_note(1, 0.5),
+                ])))
+                .is_ok());
+            for t in 0..2u16 {
+                assert!(tx
+                    .push(Command::SetInserts {
+                        track: t,
+                        chain: effect(FxKind::Delay, &[]),
+                    })
+                    .is_ok());
+            }
+            assert!(tx.push(Command::Play).is_ok());
+        }
+
+        let mut bs = vec![0.0f32; 256 * 2];
+        let mut bp = vec![0.0f32; 256 * 2];
+        seq.process(&mut bs);
+        par.process(&mut bp);
+        assert_eq!(par.complex.len(), 2);
+        assert_no_alloc::assert_no_alloc(|| {
+            seq.process(&mut bs);
+            par.process(&mut bp);
+        });
+        for i in 0..bs.len() {
+            assert_eq!(bs[i].to_bits(), bp[i].to_bits());
+        }
     }
 }

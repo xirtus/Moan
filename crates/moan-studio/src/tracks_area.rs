@@ -924,7 +924,23 @@ fn toolbar(ui: &Ui, p: &mut Project, s: &mut UiState, bar: Rect, lanes_w: f32) {
             crate::region_edit::quantize_selected(p, v);
             ui.close();
         }
-        todo_item(ui, tr("Bounce in Place…"));
+        let can_bounce_in_place = !s.bouncing
+            && sel.is_some_and(|(t, r)| {
+                p.tracks
+                    .get(t)
+                    .and_then(|t| t.regions.get(r))
+                    .is_some_and(|r| r.audio.is_none() && !r.notes.is_empty())
+            });
+        if ui
+            .add_enabled(
+                can_bounce_in_place,
+                egui::Button::new(tr("Bounce in Place…")),
+            )
+            .clicked()
+        {
+            s.bounce_region_cmd = true;
+            ui.close();
+        }
         todo_item(ui, tr("Convert to New Sampler Track…"));
         if ui
             .add_enabled(sel.is_some(), egui::Button::new(tr("Move to Playhead")))
@@ -954,7 +970,16 @@ fn toolbar(ui: &Ui, p: &mut Project, s: &mut UiState, bar: Rect, lanes_w: f32) {
         if ui.checkbox(&mut v.catch, tr("Catch Playhead")).clicked() {
             ui.close();
         }
-        todo_item(ui, tr("Show Global Tracks"));
+        let mut global_tracks = v.show_tempo || v.show_markers || v.show_signatures;
+        if ui
+            .checkbox(&mut global_tracks, tr("Show Global Tracks"))
+            .clicked()
+        {
+            v.show_tempo = global_tracks;
+            v.show_markers = global_tracks;
+            v.show_signatures = global_tracks;
+            ui.close();
+        }
         if ui.button(tr("Configure Track Header…")).clicked() {
             s.track_dialog = Some(crate::track_dialogs::TrackDialog::Header);
             ui.close();

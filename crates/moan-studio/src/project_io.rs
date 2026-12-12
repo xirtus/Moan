@@ -989,6 +989,7 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
                         params,
                     }
                 }),
+            modular: None,
             drums: drums_of(t),
             icon: t
                 .icon
@@ -1009,6 +1010,9 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
             summing_stack: t.summing_stack
                 && t.kind == TrackKindDoc::Aux
                 && (1..=prowave_engine::MAX_BUSES).contains(&usize::from(t.aux_bus)),
+            freeze_mode: crate::model::FreezeMode::PreFader,
+            frozen: false,
+            freeze_cache: None,
             midi_fx: t
                 .midi_fx
                 .iter()

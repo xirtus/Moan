@@ -63,7 +63,7 @@ pub use crate::core::{
     MAX_TRACKS,
 };
 pub use crate::dag::{
-    BusNode, BusProcessor, DagError, DagPlan, DagScheduler, GatherInput, GatherSource,
+    BusNode, BusProcessor, DagError, DagPlan, DagScheduler, DagWavePool, GatherInput, GatherSource,
     InstrumentTrackProcessor, MasterNode, NodeId, OutputTarget, SendRoute, SilenceTracker,
     StereoBlock, TrackNode, TrackProcessor, DEFAULT_SILENCE_HOLD_FRAMES, MAX_BLOCK,
     SILENCE_THRESHOLD,
@@ -86,8 +86,8 @@ pub use crate::mtc::{
     MtcMessage,
 };
 pub use crate::output::{
-    buffer_choices, buffer_range, output_devices, peak_of, Engine, EngineError, OutputDevice,
-    BUFFER_CHOICES,
+    buffer_choices, buffer_range, default_parallel_workers, output_devices, peak_of, Engine,
+    EngineError, OutputDevice, BUFFER_CHOICES,
 };
 pub use crate::plugin::{BlockEffect, BlockInstrument, PLUGIN_BLOCK};
 pub use crate::routing::{

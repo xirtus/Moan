@@ -29,6 +29,7 @@ use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKin
 
 use crate::primitives::{Adaa1Tanh, PlateReverb, SrDcBlocker};
 use crate::rng::DetRng;
+use crate::simd_core::VoiceSleepGate;
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
 
@@ -903,6 +904,7 @@ impl ObxThermalDrift {
 #[derive(Debug, Clone, Copy)]
 struct ObxVoice {
     active: bool,
+    sleep_gate: VoiceSleepGate,
     gate: bool,
     note: u8,
     velocity: f32,
@@ -916,9 +918,12 @@ struct ObxVoice {
 }
 
 impl ObxVoice {
-    fn new(rng: &mut DetRng) -> Self {
+    fn new(sample_rate: f32, rng: &mut DetRng) -> Self {
+        let mut sleep_gate = VoiceSleepGate::from_hold_ms(20.0, sample_rate);
+        sleep_gate.sleep_now();
         Self {
             active: false,
+            sleep_gate,
             gate: false,
             note: 60,
             velocity: 0.0,
@@ -932,8 +937,17 @@ impl ObxVoice {
         }
     }
 
+    fn set_sample_rate(&mut self, sample_rate: f32) {
+        let was_asleep = self.sleep_gate.is_asleep();
+        self.sleep_gate = VoiceSleepGate::from_hold_ms(20.0, sample_rate);
+        if was_asleep {
+            self.sleep_gate.sleep_now();
+        }
+    }
+
     fn reset(&mut self) {
         self.active = false;
+        self.sleep_gate.sleep_now();
         self.gate = false;
         self.velocity = 0.0;
         self.phase1 = 0.0;
@@ -1060,7 +1074,7 @@ impl SympObxEngine {
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(8000.0);
         let mut rng = DetRng::new(0x0B08_594D_5001_0001);
-        let voices = core::array::from_fn(|_| ObxVoice::new(&mut rng));
+        let voices = core::array::from_fn(|_| ObxVoice::new(sr, &mut rng));
         let rng_init = rng.clone();
         let mut engine = Self {
             sample_rate: sr,
@@ -1091,6 +1105,13 @@ impl SympObxEngine {
 
     pub fn active_preset(&self) -> usize {
         self.preset_index
+    }
+
+    pub fn active_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|v| v.active && !v.sleep_gate.is_asleep())
+            .count()
     }
 
     fn apply_preset_struct(&mut self, p: &ObxPreset) {
@@ -1145,7 +1166,7 @@ impl SympObxEngine {
         let mut chosen = 0usize;
         let mut found_idle = false;
         for i in 0..OBX_MAX_VOICES {
-            if !self.voices[i].active {
+            if !self.voices[i].active || self.voices[i].sleep_gate.is_asleep() {
                 chosen = i;
                 found_idle = true;
                 break;
@@ -1171,6 +1192,7 @@ impl SympObxEngine {
         self.voice_counter = self.voice_counter.wrapping_add(1);
         let v = &mut self.voices[chosen];
         v.active = true;
+        v.sleep_gate.wake();
         v.gate = true;
         v.note = note;
         v.velocity = vel;
@@ -1315,6 +1337,9 @@ impl SympInstrument for SympObxEngine {
         self.sm_xmod.set_time_ms(8.0, sr);
         self.sm_osc_mix.set_time_ms(8.0, sr);
         self.sm_master.set_time_ms(8.0, sr);
+        for v in &mut self.voices {
+            v.set_sample_rate(sr);
+        }
         self.plate.set_sample_rate(sr);
         self.dc_l.set_sample_rate(sr, 15.0);
         self.dc_r.set_sample_rate(sr, 15.0);
@@ -1409,7 +1434,8 @@ impl SympInstrument for SympObxEngine {
 
             for v_idx in 0..OBX_MAX_VOICES {
                 let v = &mut self.voices[v_idx];
-                if !v.active {
+                if !v.active || v.sleep_gate.is_asleep() {
+                    v.active = false;
                     continue;
                 }
 
@@ -1423,6 +1449,7 @@ impl SympInstrument for SympObxEngine {
 
                 if v.amp_env.is_idle() {
                     v.active = false;
+                    v.sleep_gate.sleep_now();
                     continue;
                 }
 
@@ -1496,6 +1523,16 @@ impl SympInstrument for SympObxEngine {
 
                 // Velocity-sensitive voice gain with polyphonic headroom
                 let voice_sig = filtered * amp * (0.35 + 0.65 * v.velocity) * 0.32;
+                if v.amp_env.stage == EnvStage::Attack {
+                    v.sleep_gate.wake();
+                } else if v.amp_env.stage == EnvStage::Release || amp <= 1e-4 {
+                    if !v.sleep_gate.update_sample(voice_sig) {
+                        v.active = false;
+                        continue;
+                    }
+                } else if voice_sig.abs() > v.sleep_gate.threshold() {
+                    v.sleep_gate.wake();
+                }
 
                 // Equal-power per-voice stereo pan spread
                 let pan = (VOICE_PAN_PROFILE[v_idx] * pan_spread).clamp(-1.0, 1.0);
@@ -1732,5 +1769,51 @@ mod tests {
             assert!((al[i] - bl[i]).abs() <= 1e-6);
             assert!((ar[i] - br[i]).abs() <= 1e-6);
         }
+    }
+
+    #[test]
+    fn voice_sleep_gate_sleeps_after_decay_and_wakes_on_note_on() {
+        let mut engine = Box::new(SympObxEngine::new(48_000.0));
+        engine.load_preset(1);
+        engine.set_param(17, 0.002); // Amp Attack
+        engine.set_param(18, 0.02); // Amp Decay
+        engine.set_param(19, 0.0); // Amp Sustain = 0 (zero-sustain pluck)
+        engine.set_param(20, 0.01); // Amp Release
+        engine.set_param(28, 0.0); // Chorus off
+        engine.set_param(29, 0.0); // Reverb off
+
+        assert_eq!(engine.active_voice_count(), 0);
+
+        let note_on = [SympEvent {
+            sample_offset: 0,
+            kind: SympEventKind::NoteOn {
+                note: 60,
+                velocity: 0.9,
+            },
+        }];
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+
+        // Trigger note: wakes immediately and produces audible output
+        engine.process(&note_on, &mut l, &mut r);
+        assert_eq!(engine.active_voice_count(), 1);
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected audible attack");
+
+        // Render ~250 ms without NoteOff: zero-sustain pluck must decay and sleep automatically
+        for _ in 0..48 {
+            engine.process(&[], &mut l, &mut r);
+        }
+        assert_eq!(
+            engine.active_voice_count(),
+            0,
+            "Zero-sustain OB-X voice should be gated asleep after decay"
+        );
+
+        // Update sample rate while asleep, then trigger a new note to verify immediate wake
+        engine.set_sample_rate(96_000.0);
+        assert_eq!(engine.active_voice_count(), 0);
+        engine.process(&note_on, &mut l, &mut r);
+        assert_eq!(engine.active_voice_count(), 1);
+        assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected immediate wake on NoteOn");
     }
 }

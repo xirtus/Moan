@@ -811,6 +811,53 @@ impl AudioRegion {
     }
 }
 
+/// Which part of a track's signal chain is captured when the track is frozen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FreezeMode {
+    /// Captures the source instrument/audio plus all Audio FX inserts (pre-fader).
+    #[default]
+    PreFader,
+    /// Captures only the source instrument/audio, keeping Audio FX inserts live.
+    SourceOnly,
+}
+
+impl FreezeMode {
+    pub const ALL: [FreezeMode; 2] = [FreezeMode::PreFader, FreezeMode::SourceOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FreezeMode::PreFader => "Pre Fader",
+            FreezeMode::SourceOnly => "Source Only",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FreezeMode::PreFader => "pre_fader",
+            FreezeMode::SourceOnly => "source_only",
+        }
+    }
+
+    /// Parses a persisted freeze mode string, defaulting to `PreFader` for unknown/missing values.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "source_only" | "SourceOnly" | "Source Only" => FreezeMode::SourceOnly,
+            _ => FreezeMode::PreFader,
+        }
+    }
+}
+
+/// Cached pre-freeze state so unfreezing restores the track's original regions and insert bypasses.
+#[derive(Clone)]
+pub struct FreezeCache {
+    /// Path to the offline-rendered freeze WAV file.
+    pub wav_path: std::path::PathBuf,
+    /// Original regions before freezing (restored on unfreeze).
+    pub saved_regions: Vec<Region>,
+    /// Original bypass state of each insert before freezing (restored on unfreeze).
+    pub saved_insert_bypass: Vec<bool>,
+}
+
 #[derive(Clone)]
 pub struct Track {
     pub name: String,
@@ -874,6 +921,8 @@ pub struct Track {
     pub symp: Option<SympTrackUse>,
     /// A Vibe Forge 64-parameter synthesized instrument assigned to this track (wins over SYMP).
     pub vibe_forge: Option<VibeForgeTrackUse>,
+    /// A EuropaRack (`moan-modular`) modular synthesizer patch assigned to this track (wins over SYMP).
+    pub modular: Option<EuropaRackTrackUse>,
     /// The Drum Machine the track plays: sixteen pads on the keys 36 to 51 (it wins over the
     /// Sampler and a SoundFont).
     pub drums: Option<crate::drum_kit::DrumsUse>,
@@ -883,6 +932,12 @@ pub struct Track {
     /// that listens to the bus its children send their output to. Its children are the tracks
     /// indented under it, as in a folder stack.
     pub summing_stack: bool,
+    /// Whether Freeze captures Pre Fader (source + FX) or Source Only (source without FX).
+    pub freeze_mode: FreezeMode,
+    /// Whether this track is currently frozen to a cached offline bounce WAV.
+    pub frozen: bool,
+    /// Pre-freeze regions and insert bypass states, kept for non-destructive unfreeze.
+    pub freeze_cache: Option<FreezeCache>,
 }
 
 /// The Sampler on a track: where its sounds come from, and its dials (see
@@ -919,6 +974,25 @@ pub struct VibeForgeTrackUse {
     pub bundle_json: String,
     pub preset: usize,
     pub params: [f32; 64],
+}
+
+/// A EuropaRack (`moan-modular`) modular synthesizer patch assigned to a software-instrument
+/// track: its factory preset index (`0..moan_modular::FactoryPatch::ALL.len()`) and optional
+/// custom binary patch bytes (when `Some`, overrides the factory preset).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EuropaRackTrackUse {
+    pub preset: usize,
+    pub patch_bytes: Option<Vec<u8>>,
+}
+
+impl EuropaRackTrackUse {
+    pub fn factory(preset: usize) -> Self {
+        let clamped = preset.min(moan_modular::FactoryPatch::ALL.len().saturating_sub(1));
+        Self {
+            preset: clamped,
+            patch_bytes: None,
+        }
+    }
 }
 
 /// The Electric Piano on a track: its dials (see `prowave_engine::epiano::dial`).
@@ -997,6 +1071,7 @@ impl Track {
             epiano: None,
             symp: None,
             vibe_forge: None,
+            modular: None,
             drums: None,
             icon: None,
             midi_channel: 1,
@@ -1004,7 +1079,73 @@ impl Track {
             midi_bank: None,
             midi_fx: Vec::new(),
             summing_stack: false,
+            freeze_mode: FreezeMode::PreFader,
+            frozen: false,
+            freeze_cache: None,
         }
+    }
+
+    /// Whether this track type supports Freeze (Audio, Instrument, or Drummer).
+    pub fn is_freezable(&self) -> bool {
+        matches!(
+            self.kind,
+            TrackKind::Audio | TrackKind::Instrument | TrackKind::Drummer
+        )
+    }
+
+    /// Applies an offline-bounced freeze audio region to this track, caching the original
+    /// regions and insert bypass states for non-destructive unfreezing.
+    ///
+    /// In `FreezeMode::PreFader`, all inserts are bypassed while frozen (their processing is
+    /// baked into the freeze WAV). In `FreezeMode::SourceOnly`, inserts remain live.
+    pub fn apply_freeze(&mut self, wav_path: std::path::PathBuf, frozen_region: Region) {
+        let saved_regions = std::mem::replace(&mut self.regions, vec![frozen_region]);
+        let saved_insert_bypass: Vec<bool> = self.inserts.iter().map(|ins| ins.bypass).collect();
+        if self.freeze_mode == FreezeMode::PreFader {
+            for ins in &mut self.inserts {
+                ins.bypass = true;
+            }
+        }
+        self.freeze_cache = Some(FreezeCache {
+            wav_path,
+            saved_regions,
+            saved_insert_bypass,
+        });
+        self.frozen = true;
+    }
+
+    /// Restores the track's pre-freeze regions and insert bypass states, returning the cached
+    /// freeze WAV path if one was stored.
+    pub fn unfreeze(&mut self) -> Option<std::path::PathBuf> {
+        self.frozen = false;
+        let cache = self.freeze_cache.take()?;
+        self.regions = cache.saved_regions;
+        for (ins, was_bypassed) in self.inserts.iter_mut().zip(cache.saved_insert_bypass) {
+            ins.bypass = was_bypassed;
+        }
+        Some(cache.wav_path)
+    }
+
+    /// Serializes this track's freeze configuration to JSON (backwards-compatible schema).
+    pub fn freeze_state_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "freeze_mode": self.freeze_mode.as_str(),
+            "frozen": self.frozen,
+        })
+    }
+
+    /// Restores freeze configuration from JSON, defaulting missing fields to
+    /// `FreezeMode::PreFader` and `frozen = false`.
+    pub fn apply_freeze_state_json(&mut self, value: &serde_json::Value) {
+        self.freeze_mode = value
+            .get("freeze_mode")
+            .and_then(|v| v.as_str())
+            .map(FreezeMode::parse)
+            .unwrap_or_default();
+        self.frozen = value
+            .get("frozen")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     }
 
     /// Whether this track is the parent of a track stack: a folder stack (a `Folder` track) or a
@@ -1228,9 +1369,13 @@ impl Project {
             epiano: None,
             symp: None,
             vibe_forge: None,
+            modular: None,
             drums: None,
             icon: None,
             summing_stack: false,
+            freeze_mode: FreezeMode::PreFader,
+            frozen: false,
+            freeze_cache: None,
             midi_channel: 1,
             midi_program: None,
             midi_bank: None,
@@ -1298,9 +1443,13 @@ impl Project {
             epiano: None,
             symp: None,
             vibe_forge: None,
+            modular: None,
             drums: None,
             icon: None,
             summing_stack: false,
+            freeze_mode: FreezeMode::PreFader,
+            frozen: false,
+            freeze_cache: None,
             midi_channel: 1,
             midi_program: None,
             midi_bank: None,
@@ -3876,5 +4025,95 @@ mod stack_tests {
                 .collect::<Vec<_>>(),
             ["Folder 1", "a", "d", "b", "c"]
         );
+    }
+
+    #[test]
+    fn freeze_toggle_preserves_and_restores_regions_and_insert_bypass() {
+        let mut t = Track::new("Synth Lead", TrackKind::Instrument);
+        t.inserts.push(Insert::new(prowave_engine::FxKind::ChannelEq));
+        t.inserts.push(Insert::new(prowave_engine::FxKind::Compressor));
+        t.inserts[1].bypass = true;
+        t.regions.push(Region {
+            name: "Melody".into(),
+            start_bar: 1.0,
+            len_bars: 4.0,
+            notes: vec![Note {
+                pitch: 60,
+                start: 0.0,
+                len: 1.0,
+                vel: 100,
+            }],
+            controls: Vec::new(),
+            folder: None,
+            generated: None,
+            audio: None,
+            params: RegionParams::default(),
+        });
+        assert!(!t.frozen);
+        assert_eq!(t.freeze_mode, FreezeMode::PreFader);
+
+        // PreFader freeze: swaps region and bypasses all inserts.
+        let frozen_region = Region {
+            name: "Synth Lead (Frozen)".into(),
+            start_bar: 1.0,
+            len_bars: 4.0,
+            notes: Vec::new(),
+            controls: Vec::new(),
+            folder: None,
+            generated: None,
+            audio: None,
+            params: RegionParams::default(),
+        };
+        let wav = std::path::PathBuf::from("/tmp/freeze-synth-lead.wav");
+        t.apply_freeze(wav.clone(), frozen_region.clone());
+        assert!(t.frozen);
+        assert_eq!(t.regions.len(), 1);
+        assert_eq!(t.regions[0].name, "Synth Lead (Frozen)");
+        assert!(t.inserts[0].bypass, "PreFader freeze bypasses active inserts");
+        assert!(t.inserts[1].bypass);
+
+        // Unfreeze: restores original regions and exact insert bypass states.
+        let returned_wav = t.unfreeze();
+        assert_eq!(returned_wav, Some(wav.clone()));
+        assert!(!t.frozen);
+        assert_eq!(t.regions.len(), 1);
+        assert_eq!(t.regions[0].name, "Melody");
+        assert_eq!(t.regions[0].notes.len(), 1);
+        assert!(!t.inserts[0].bypass, "active insert restored on unfreeze");
+        assert!(t.inserts[1].bypass, "previously bypassed insert stays bypassed");
+
+        // SourceOnly freeze: keeps active inserts live while frozen.
+        t.freeze_mode = FreezeMode::SourceOnly;
+        t.apply_freeze(wav, frozen_region);
+        assert!(t.frozen);
+        assert!(
+            !t.inserts[0].bypass,
+            "SourceOnly freeze must keep inserts live"
+        );
+        assert!(t.inserts[1].bypass);
+        t.unfreeze();
+        assert!(!t.frozen);
+    }
+
+    #[test]
+    fn freeze_state_json_round_trip_and_backwards_compat() {
+        let mut t = Track::new("Vocal", TrackKind::Audio);
+        t.freeze_mode = FreezeMode::SourceOnly;
+        t.frozen = true;
+
+        let encoded = t.freeze_state_json();
+        let text = serde_json::to_string(&encoded).unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+        let mut restored = Track::new("Vocal", TrackKind::Audio);
+        restored.apply_freeze_state_json(&decoded);
+        assert_eq!(restored.freeze_mode, FreezeMode::SourceOnly);
+        assert!(restored.frozen);
+
+        // Backwards compatibility: legacy JSON missing freeze fields defaults cleanly.
+        let legacy: serde_json::Value = serde_json::json!({ "name": "Old Track" });
+        restored.apply_freeze_state_json(&legacy);
+        assert_eq!(restored.freeze_mode, FreezeMode::PreFader);
+        assert!(!restored.frozen);
     }
 }

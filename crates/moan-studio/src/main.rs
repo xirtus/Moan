@@ -49,6 +49,7 @@ mod midi_in;
 mod midi_out;
 mod mixer;
 mod moan_suite;
+mod mod_matrix;
 mod model;
 mod modular_gpu;
 mod modular_rack_ui;

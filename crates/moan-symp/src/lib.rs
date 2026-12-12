@@ -143,6 +143,13 @@ pub const CATALOG: &[SympPluginEntry] = &[
     },
     // ── Flagship Analog, Hybrid, Wavetable & FM ──
     SympPluginEntry {
+        id: "org.symp.apex",
+        name: "SYMP Apex",
+        category: "Synth",
+        tagline: "Flagship 8-voice hybrid synth: PolyBLEP + FM/Ring/Sync, Ladder/SVF, ADAA2, MSEG & 8-Macro matrix",
+        kind: SympKind::Instrument,
+    },
+    SympPluginEntry {
         id: "org.symp.freyja",
         name: "SYMP Freyja",
         category: "Synth",
@@ -659,6 +666,7 @@ pub fn instantiate_instrument(id: &str, sample_rate: f32) -> Option<Box<dyn Symp
         "org.symp.collide" => box_inst(|| SympCollideEngine::new(sr)),
         "org.symp.coupled4" => box_inst(|| SympCoupled4Engine::new(sr)),
         "org.symp.elements" => box_inst(|| symp_mutable::SympElementsEngine::new(sr)),
+        "org.symp.apex" => box_inst(|| SympApexEngine::new(sr)),
         "org.symp.freyja" => box_inst(|| symp_freyja::SympFreyjaEngine::new(sr)),
         "org.symp.wave" => box_inst(|| SympWaveEngine::new(sr, WavePreset::cyber_lead())),
         "org.symp.riptide" => box_inst(|| symp_riptide::Riptide::with_library(sr)),
@@ -914,7 +922,7 @@ mod tests {
             }
             count += 1;
         }
-        assert_eq!(count, 70);
+        assert_eq!(count, 71);
     }
 
     #[test]

@@ -106,7 +106,13 @@ impl Adsr {
                 if m.attack != 0.0 {
                     a = (a * mod_factor(m.attack as f64) + (m.attack * 0.3) as f64).max(LOWER_LIMIT);
                 }
-                self.value += 1.0 / (self.sr * a);
+                // Snappy concave analog RC charging curve toward 1.25 (reaches 1.0 in exact time `a`,
+                // hitting 50% in ~31% of `a` for hardware-authentic transient punch).
+                const RC_TARGET: f64 = 1.25;
+                const LN_5: f64 = 1.609_437_912_434_100_3;
+                let samples = (self.sr * a).max(1.0);
+                let coeff = 1.0 - libm::exp(-LN_5 / samples);
+                self.value += (RC_TARGET - self.value) * coeff;
                 if self.value >= 1.0 {
                     self.value = 1.0;
                     self.section = Section::Decay;
@@ -402,7 +408,8 @@ impl Amplifier {
         let mut x = input * g * m.unison_gain_reduction;
         let v = (self.vel_amount + m.vel).clamp(0.0, 1.0);
         x *= 1.0 - v + v * self.midi_vel;
-        let p = (self.pan_smooth + m.pan + m.unison_pan_position * self.unison_pan_amount).clamp(-1.0, 1.0);
+        let pan_w = self.unison_pan_amount.max(0.55);
+        let p = (self.pan_smooth + m.pan + m.unison_pan_position * pan_w).clamp(-1.0, 1.0);
         if p >= 0.0 {
             ((1.0 - p) * x, x)
         } else {

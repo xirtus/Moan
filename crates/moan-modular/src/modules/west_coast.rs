@@ -319,8 +319,9 @@ impl VactrolChannelState {
         self.led_brightness = led_drive.max(self.g_ldr * 0.85);
 
         // Nonlinear optocoupler LDR resistance / conductance differential equation:
-        // Fast charge (~2.2ms) when illuminated; slow memory-dependent recovery (80ms..1500ms)
-        let tau_rise = 0.0022;
+        // Fast LED flash charge (~1.2ms) for snappy West-Coast strike transients;
+        // slow memory-dependent dark recovery (80ms..1500ms).
+        let tau_rise = 0.0012;
         let base_fall_s = 0.08 + self.damping * 1.42; // 80ms .. 1500ms
         let mem_tau = base_fall_s * 1.6;
 

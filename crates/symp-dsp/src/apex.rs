@@ -398,9 +398,9 @@ pub const APEX_FACTORY_PRESETS: [ApexPreset; APEX_PRESET_COUNT] = [
         pan_spread: 0.78,
         filter_model: ApexFilterModel::SvfBp12,
         cutoff_hz: 1650.0,
-        reso: 0.54,
+        reso: 0.42,
         filt_env_amt: 0.52,
-        drive: 0.36,
+        drive: 0.46,
         amp_adsr: [0.005, 0.75, 0.35, 0.60],
         filt_adsr: [0.008, 0.55, 0.25, 0.50],
         reverb_mix: 0.38,
@@ -657,6 +657,7 @@ struct ApexVoice {
     phase_b: f32,
     phase_mod: f32,
     sub_osc: PolyBlepOsc,
+    pre_drive: Adaa2Tanh,
     ladder: TransistorLadder,
     svf: CytomicSvf,
     drive: Adaa2Tanh,
@@ -683,6 +684,7 @@ impl ApexVoice {
             phase_b: 0.0,
             phase_mod: 0.0,
             sub_osc: PolyBlepOsc::new(),
+            pre_drive: Adaa2Tanh::new(),
             ladder: TransistorLadder::new(),
             svf: CytomicSvf::new(),
             drive: Adaa2Tanh::new(),
@@ -708,10 +710,11 @@ impl ApexVoice {
     }
 
     fn configure_mseg(env: &mut MsegEnv, a: f32, d: f32, s: f32, r: f32) {
+        // Snappy concave analog RC attack (-0.68) + punchy exponential decay (0.60)
         let pts = [
-            MsegPoint::new(a.max(0.001), 1.0, -0.35),
-            MsegPoint::new(d.max(0.005), s.clamp(0.0, 1.0), 0.45),
-            MsegPoint::new(r.max(0.005), 0.0, 0.50),
+            MsegPoint::new(a.max(0.001), 1.0, -0.68),
+            MsegPoint::new(d.max(0.005), s.clamp(0.0, 1.0), 0.60),
+            MsegPoint::new(r.max(0.005), 0.0, 0.55),
         ];
         env.set_points(&pts);
         env.set_loop(None, None);
@@ -726,6 +729,7 @@ impl ApexVoice {
         self.phase_b = 0.0;
         self.phase_mod = 0.0;
         self.sub_osc.reset();
+        self.pre_drive.clear();
         self.ladder.clear();
         self.svf.clear();
         self.drive.clear();
@@ -768,6 +772,8 @@ pub struct SympApexEngine {
     plate: Box<PlateReverb>,
     dc_l: SrDcBlocker,
     dc_r: SrDcBlocker,
+    air_lp_l: f32,
+    air_lp_r: f32,
 }
 
 impl SympApexEngine {
@@ -799,6 +805,8 @@ impl SympApexEngine {
             plate: Box::new(PlateReverb::new(sr)),
             dc_l: SrDcBlocker::new(sr, 15.0),
             dc_r: SrDcBlocker::new(sr, 15.0),
+            air_lp_l: 0.0,
+            air_lp_r: 0.0,
         };
         engine.load_preset(0);
         engine
@@ -936,10 +944,13 @@ impl SympApexEngine {
         v.note = note;
         v.velocity = vel;
         v.age = self.voice_counter;
-        v.phase_a = 0.0;
-        v.phase_b = 0.0;
+        // Slight per-voice phase offset prevents initial polyphonic phase cancellation
+        let init_phase = (chosen as f32 * 0.137) % 1.0;
+        v.phase_a = init_phase;
+        v.phase_b = (init_phase * 1.618) % 1.0;
         v.phase_mod = 0.0;
         v.sub_osc.reset();
+        v.pre_drive.clear();
         v.mpe_pressure = 0.0;
         v.mpe_pitch_offset = 0.0;
         v.mpe_timbre = 0.0;
@@ -1131,6 +1142,8 @@ impl SympInstrument for SympApexEngine {
         self.plate.clear();
         self.dc_l.clear();
         self.dc_r.clear();
+        self.air_lp_l = 0.0;
+        self.air_lp_r = 0.0;
     }
 
     fn process(&mut self, events: &[SympEvent], out_l: &mut [f32], out_r: &mut [f32]) {
@@ -1253,18 +1266,22 @@ impl SympInstrument for SympApexEngine {
                     v.phase_mod -= 1.0;
                 }
 
-                let sub = if sub_lvl > 1e-4 {
-                    v.sub_osc.next_sine(freq_a * 0.5, sr) * sub_lvl
+                // Subtle sub-oscillator weight even when base sub is low
+                let eff_sub = if sub_lvl > 1e-4 {
+                    (sub_lvl + 0.08).min(1.0)
                 } else {
-                    0.0
+                    0.06
                 };
+                let sub = v.sub_osc.next_sine(freq_a * 0.5, sr) * eff_sub;
                 let noise = if noise_lvl > 1e-4 {
                     self.rng.next_bipolar() * noise_lvl
                 } else {
                     0.0
                 };
 
-                let raw = (sig_a * (1.0 - osc_mix) + sig_b * osc_mix + sub * 0.65 + noise) * 0.55;
+                // Pre-filter ADAA2 analog mixer warmth before ZDF filter
+                let pre_mix = (sig_a * (1.0 - osc_mix) + sig_b * osc_mix + sub * 0.68 + noise) * 0.72;
+                let raw = v.pre_drive.process(pre_mix * 1.35) * 0.84;
 
                 // Dual-Mode ZDF Filter (`TransistorLadder` / `CytomicSvf`)
                 let kbd_oct = ((v.note as f32 - 60.0) / 12.0) * 0.35;
@@ -1285,11 +1302,11 @@ impl SympInstrument for SympApexEngine {
                     }
                     ApexFilterModel::SvfBp12 => {
                         let q = 0.707 + reso * 10.0;
-                        v.svf.process(raw, cutoff, q, SvfMode::Bp12, sr)
+                        v.svf.process(raw, cutoff, q, SvfMode::Bp12, sr) * (2.6 + reso * 3.8)
                     }
                     ApexFilterModel::SvfHp12 => {
                         let q = 0.707 + reso * 10.0;
-                        v.svf.process(raw, cutoff, q, SvfMode::Hp12, sr)
+                        v.svf.process(raw, cutoff, q, SvfMode::Hp12, sr) * 1.35
                     }
                     ApexFilterModel::SvfNotch => {
                         let q = 0.707 + reso * 10.0;
@@ -1303,9 +1320,9 @@ impl SympInstrument for SympApexEngine {
 
                 let voice_sig = driven
                     * amp
-                    * (0.35 + 0.65 * v.velocity)
+                    * (0.42 + 0.58 * v.velocity)
                     * (1.0 + v.mpe_pressure * 0.35)
-                    * 0.45;
+                    * 0.68;
 
                 if v.gate {
                     v.sleep_gate.wake();
@@ -1314,7 +1331,8 @@ impl SympInstrument for SympApexEngine {
                     continue;
                 }
 
-                let pan = (VOICE_PAN_SPREAD[v_idx] * pan_spread).clamp(-1.0, 1.0);
+                let eff_pan_spread = pan_spread.max(0.28);
+                let pan = (VOICE_PAN_SPREAD[v_idx] * eff_pan_spread).clamp(-1.0, 1.0);
                 let angle = (pan + 1.0) * 0.25 * PI;
                 sum_l += voice_sig * angle.cos();
                 sum_r += voice_sig * angle.sin();
@@ -1331,8 +1349,14 @@ impl SympInstrument for SympApexEngine {
                 (sum_l, sum_r)
             };
 
-            let dl = self.dc_l.process(mix_l) * master * 1.15;
-            let dr = self.dc_r.process(mix_r) * master * 1.15;
+            // Crisp top-end air shelf (~5.5 kHz, +1.8 dB presence) + calibrated master trim
+            let air_c = 1.0 - (-TAU * 5500.0 / sr).exp();
+            let dl_dc = self.dc_l.process(mix_l);
+            let dr_dc = self.dc_r.process(mix_r);
+            self.air_lp_l += air_c * (dl_dc - self.air_lp_l);
+            self.air_lp_r += air_c * (dr_dc - self.air_lp_r);
+            let dl = (dl_dc + (dl_dc - self.air_lp_l) * 0.22) * master * 1.42;
+            let dr = (dr_dc + (dr_dc - self.air_lp_r) * 0.22) * master * 1.42;
             out_l[i] = soft_limit(dl);
             out_r[i] = soft_limit(dr);
         }
@@ -1602,5 +1626,61 @@ mod tests {
             eng.process(&note_on, &mut l, &mut r);
             assert_eq!(eng.active_voice_count(), 1, "Voice should wake immediately on NoteOn");
         });
+    }
+
+    #[test]
+    fn apex_presets_have_punchy_rms_and_stereo_width_zero_alloc() {
+        let sr = 48_000.0;
+        let mut eng = Box::new(SympApexEngine::new(sr));
+        let mut l = vec![0.0_f32; 24_000];
+        let mut r = vec![0.0_f32; 24_000];
+        let chord = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 48, velocity: 0.9 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.9 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+        ];
+
+        let mut rms_db_list = Vec::new();
+        let mut wide_count = 0usize;
+        for preset_idx in 0..APEX_PRESET_COUNT {
+            eng.load_preset(preset_idx);
+            eng.reset();
+            l.fill(0.0);
+            r.fill(0.0);
+            crate::tests::assert_zero_allocs("apex_preset_punch", || {
+                eng.process(&chord, &mut l, &mut r);
+            });
+
+            let mut sum_sq = 0.0_f64;
+            let mut side_sq = 0.0_f64;
+            let mut mid_sq = 0.0_f64;
+            let mut peak = 0.0_f32;
+            for (&sl, &sr_s) in l.iter().zip(r.iter()) {
+                assert!(sl.is_finite() && sr_s.is_finite());
+                peak = peak.max(sl.abs()).max(sr_s.abs());
+                sum_sq += 0.5 * ((sl as f64).powi(2) + (sr_s as f64).powi(2));
+                let mid = 0.5 * (sl as f64 + sr_s as f64);
+                let side = 0.5 * (sl as f64 - sr_s as f64);
+                mid_sq += mid * mid;
+                side_sq += side * side;
+            }
+            assert!(peak <= 1.0, "preset {preset_idx} clipped: peak={peak}");
+            let rms = (sum_sq / l.len() as f64).sqrt();
+            let rms_db = 20.0 * rms.max(1e-9).log10();
+            assert!(
+                rms_db > -22.0,
+                "preset {preset_idx} ({}) too quiet: {rms_db:.2} dBFS",
+                APEX_FACTORY_PRESETS[preset_idx].name
+            );
+            rms_db_list.push(rms_db);
+            let width = (side_sq / (mid_sq + 1e-12)).sqrt();
+            if width > 0.05 {
+                wide_count += 1;
+            }
+        }
+        assert!(
+            wide_count >= 12,
+            "expected >=12/16 Apex presets with genuine stereo width, got {wide_count}"
+        );
     }
 }

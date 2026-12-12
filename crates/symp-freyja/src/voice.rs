@@ -758,7 +758,15 @@ impl Voice {
                 }
             }
             let ft = c.fil_type[f];
-            let mut y = self.filter[f].process(t, ft, c.fil_freq[f], fil_in[f], &d.filter[f]);
+            // Pre-filter OTA/CP3 analog mixer saturation: unity small-signal slope,
+            // warm odd + subtle even-harmonic drive into the ZDF filter stage.
+            let driven_in = if ft != FIL_NONE {
+                let d = fil_in[f] * 0.90;
+                libm::tanhf(d + 0.035 * d * d) / 0.90
+            } else {
+                fil_in[f]
+            };
+            let mut y = self.filter[f].process(t, ft, c.fil_freq[f], driven_in, &d.filter[f]);
             if ft != FIL_NONE {
                 y *= vol_mod(c.fil_gain[f], d.filter[f].gain);
             }

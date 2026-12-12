@@ -186,16 +186,16 @@ impl AnalogAdsr {
                 self.value = 0.0;
             }
             EnvStage::Attack => {
-                // Aim for 1.08 so exponential attack reaches 1.0 crisply in `atk` seconds
-                let c = exp_coeff(atk * 0.38, sample_rate);
-                self.value += c * (1.08 - self.value);
+                // Concave analog RC attack (target = 1.25 asymptotic curve for snappy transients)
+                let c = exp_coeff(atk * 0.62, sample_rate);
+                self.value += c * (1.25 - self.value);
                 if self.value >= 1.0 {
                     self.value = 1.0;
                     self.stage = EnvStage::Decay;
                 }
             }
             EnvStage::Decay => {
-                let c = exp_coeff(dec * 0.35, sample_rate);
+                let c = exp_coeff(dec * 0.32, sample_rate);
                 self.value += c * (sus - self.value);
                 if (self.value - sus).abs() < 1e-4 {
                     self.value = sus;
@@ -566,9 +566,10 @@ impl Poly60Voice {
         self.drift.reset();
     }
 
-    fn note_on(&mut self, note: u8, velocity: f32, age: u64) {
+    fn note_on(&mut self, note: u8, velocity: f32, age: u64, voice_idx: usize) {
         if !self.active {
-            self.phase = 0.0;
+            // Free-running analog-style deterministic phase offset so chords bloom in 3D
+            self.phase = ((voice_idx as f32) * 0.173 + (note as f32) * 0.071).fract();
             self.sub_osc.reset();
         }
         self.active = true;
@@ -710,7 +711,7 @@ impl SympPoly60Engine {
                         }
                     }
                 }
-                self.voices[slot].note_on(note, velocity, age);
+                self.voices[slot].note_on(note, velocity, age, slot);
             }
             SympEventKind::NoteOff { note } => {
                 for v in &mut self.voices {
@@ -773,9 +774,11 @@ impl SympPoly60Engine {
             let lfo = (self.lfo_phase * TAU).sin();
             let mod_scale = 1.0 + self.mod_wheel * 1.5;
 
+            const POLY60_PAN_SPREAD: [f32; POLY60_VOICES] = [-0.28, 0.28, -0.18, 0.18, -0.09, 0.09];
             let mut mono_sum = 0.0_f32;
+            let mut side_sum = 0.0_f32;
 
-            for v in &mut self.voices {
+            for (v_idx, v) in self.voices.iter_mut().enumerate() {
                 if !v.active {
                     continue;
                 }
@@ -820,8 +823,9 @@ impl SympPoly60Engine {
                     + sub * self.preset.sub_level
                     + noise * self.preset.noise_level;
 
-                // Warm IR3109 OTA pre-drive
-                let pre = v.ota_sat.process(dco * 0.72) * 1.15;
+                // Warm IR3109 OTA pre-drive with subtle even-harmonic analog warmth
+                let dco_warm = dco * 0.80 + 0.06 * dco * dco;
+                let pre = v.ota_sat.process(dco_warm) * 1.18;
 
                 // Keyboard tracking relative to middle C (MIDI 60)
                 let kbd_ratio = 2.0_f32.powf(((v.note as f32 - 60.0) / 12.0) * self.preset.kbd_tracking);
@@ -834,7 +838,9 @@ impl SympPoly60Engine {
 
                 let filtered = v.ir3109_svf.process(pre, fc, base_res, SvfMode::Lp24, sr);
                 let clean = v.dc.process(filtered);
-                mono_sum += clean * env * (0.35 + 0.65 * v.velocity) * 0.28;
+                let voice_out = clean * env * (0.35 + 0.65 * v.velocity) * 0.42;
+                mono_sum += voice_out;
+                side_sum += voice_out * POLY60_PAN_SPREAD[v_idx];
             }
 
             // Master 3-step Poly-60 HPF
@@ -844,8 +850,10 @@ impl SympPoly60Engine {
                 mono_sum
             };
 
-            // Authentic Stereo MN3009 BBD Chorus
+            // Authentic Stereo MN3009 BBD Chorus + subtle per-voice stereo pan bloom
             let (mut l, mut r) = self.chorus.process(hpf_out, self.preset.chorus_mode);
+            l += side_sum * 0.65;
+            r -= side_sum * 0.65;
 
             // Optional Plate Reverb
             if self.preset.plate_mix > 1e-4 {
@@ -1418,11 +1426,12 @@ impl SympMonoDEngine {
                 );
                 let noise = self.rng.next_bipolar() * self.preset.noise_level;
 
-                // CP3-style mixer with inverting headphone-out-to-ext-in feedback overload + ADAA1 tanh
-                let raw_mix = (o1 + o2 + o3 + noise) * 0.42
+                // CP3-style mixer with inverting headphone-out-to-ext-in feedback overload + even-harmonic warmth + ADAA1 tanh
+                let raw_mix = (o1 + o2 + o3 + noise) * 0.46
                     - self.fb_prev * self.preset.feedback_overload * 0.20;
+                let warm_mix = raw_mix + 0.07 * raw_mix * raw_mix;
                 let drive = self.preset.mixer_drive.clamp(0.5, 6.0);
-                let driven = self.mixer_sat.process(raw_mix * drive) / drive.sqrt();
+                let driven = self.mixer_sat.process(warm_mix * drive) / drive.sqrt();
 
                 // Keyboard tracking + Filter ADS + Mod wheel lift + MPE pressure/timbre
                 let kbd_ratio = 2.0_f32
@@ -1445,7 +1454,7 @@ impl SympMonoDEngine {
                     * a_env
                     * (0.40 + 0.60 * self.velocity)
                     * (1.0 + self.mpe_pressure * 0.35)
-                    * 0.78;
+                    * 0.94;
             } else {
                 self.fb_prev *= 1.0 - exp_coeff(0.002, sr);
             }
@@ -3558,5 +3567,61 @@ mod tests {
             max_diff > 0.05,
             "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
         );
+    }
+
+    #[test]
+    fn analog_poly60_and_monod_punch_loudness_crest_and_width() {
+        let sr = 48_000.0_f32;
+        // 1) Poly60 chord with Chorus Off still blooms in 3D stereo + hits calibrated loudness
+        let mut p60_preset = Poly60Preset::synthwave_pluck();
+        p60_preset.chorus_mode = Poly60ChorusMode::Off;
+        p60_preset.plate_mix = 0.0;
+        let mut p60 = SympPoly60Engine::new(sr, p60_preset);
+        let chord = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.9 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 64, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+        ];
+        let mut l = vec![0.0_f32; 12_000];
+        let mut r = vec![0.0_f32; 12_000];
+        crate::tests::assert_zero_allocs("poly60_punch", || {
+            p60.process(&chord, &mut l, &mut r);
+        });
+        let mut sum_sq = 0.0_f64;
+        let mut peak = 0.0_f32;
+        let mut side_sq = 0.0_f64;
+        let mut mid_sq = 0.0_f64;
+        for (&sl, &sr_s) in l.iter().zip(r.iter()) {
+            assert!(sl.is_finite() && sr_s.is_finite());
+            peak = peak.max(sl.abs()).max(sr_s.abs());
+            sum_sq += (sl * sl + sr_s * sr_s) as f64;
+            let m = 0.5 * (sl + sr_s) as f64;
+            let s = 0.5 * (sl - sr_s) as f64;
+            mid_sq += m * m;
+            side_sq += s * s;
+        }
+        let rms = (sum_sq / (2.0 * l.len() as f64)).sqrt() as f32;
+        let rms_db = 20.0 * rms.max(1e-9).log10();
+        let crest_db = 20.0 * (peak / rms.max(1e-9)).log10();
+        let width = (side_sq / mid_sq.max(1e-12)).sqrt();
+        assert!(peak <= 1.0, "Poly60 peak exceeded 1.0: {peak}");
+        assert!(rms_db > -20.0 && rms_db < -6.0, "Poly60 RMS out of range: {rms_db:.2} dBFS");
+        assert!(crest_db > 4.0, "Poly60 pluck crest too flat: {crest_db:.2} dB");
+        assert!(width > 0.04, "Poly60 voice pan spread should create stereo width even with chorus off: {width:.4}");
+
+        // 2) MonoD fat lead punch & loudness
+        let mut md = SympMonoDEngine::new(sr, MonoDPreset::fat_lead());
+        let note = [SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 48, velocity: 0.9 } }];
+        crate::tests::assert_zero_allocs("monod_punch", || {
+            md.process(&note, &mut l, &mut r);
+        });
+        let md_peak = l.iter().chain(r.iter()).fold(0.0_f32, |m, &s| {
+            assert!(s.is_finite());
+            m.max(s.abs())
+        });
+        let md_rms = ((l.iter().map(|&s| (s * s) as f64).sum::<f64>()) / l.len() as f64).sqrt() as f32;
+        let md_rms_db = 20.0 * md_rms.max(1e-9).log10();
+        assert!(md_peak <= 1.0, "MonoD peak exceeded 1.0: {md_peak}");
+        assert!(md_rms_db > -20.0 && md_rms_db < -6.0, "MonoD RMS out of range: {md_rms_db:.2} dBFS");
     }
 }

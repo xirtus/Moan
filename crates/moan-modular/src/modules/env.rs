@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! PolyAdsr and TempoLfo modules for EuropaRack.
 
-use crate::math::{sin, TWO_PI};
+use crate::math::{exp, sin, TWO_PI};
 use crate::modules::{Module, ModuleKind, PortDesc};
 use crate::signal::{PortKind, SignalBuffer, BLOCK_FRAMES, MAX_POLY, RATE};
 
@@ -138,9 +138,16 @@ impl Module for PolyAdsr {
 
         outputs[0].poly_channels = poly_ch as u8;
 
-        let attack_rate = 1000.0 / (self.attack_ms * (RATE as f32));
-        let decay_rate = 1000.0 / (self.decay_ms * (RATE as f32));
-        let release_rate = 1000.0 / (self.release_ms * (RATE as f32));
+        // Snappy analog RC curves: concave asymptotic attack (target = 1.25 so transients SNAP)
+        // and musical exponential decay/release.
+        let sr = RATE as f32;
+        let attack_s = (self.attack_ms * 0.001).max(0.0005);
+        let decay_s = (self.decay_ms * 0.001).max(0.001);
+        let release_s = (self.release_ms * 0.001).max(0.001);
+        // ln(1.25 / 0.25) = 1.609438 -> reaches 1.0 in ~attack_s with fast initial slope.
+        let attack_alpha = 1.0 - exp(-1.609438 / (attack_s * sr));
+        let decay_coeff = exp(-4.60517 / (decay_s * sr));
+        let release_coeff = exp(-4.60517 / (release_s * sr));
 
         for ch in 0..poly_ch {
             let v = &mut self.voices[ch];
@@ -173,15 +180,15 @@ impl Module for PolyAdsr {
                         v.value = 0.0;
                     }
                     EnvStage::Attack => {
-                        v.value += attack_rate;
+                        v.value += (1.25 - v.value) * attack_alpha;
                         if v.value >= 1.0 {
                             v.value = 1.0;
                             v.stage = EnvStage::Decay;
                         }
                     }
                     EnvStage::Decay => {
-                        v.value -= decay_rate;
-                        if v.value <= self.sustain_lvl {
+                        v.value = self.sustain_lvl + (v.value - self.sustain_lvl) * decay_coeff;
+                        if (v.value - self.sustain_lvl).abs() <= 0.0005 {
                             v.value = self.sustain_lvl;
                             v.stage = EnvStage::Sustain;
                         }
@@ -193,7 +200,7 @@ impl Module for PolyAdsr {
                         }
                     }
                     EnvStage::Release => {
-                        v.value -= release_rate;
+                        v.value *= release_coeff;
                         if v.value <= 0.0001 {
                             v.value = 0.0;
                             v.stage = EnvStage::Idle;

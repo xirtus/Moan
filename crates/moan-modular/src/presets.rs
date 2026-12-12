@@ -98,15 +98,19 @@ fn build_subtractive_lead() -> Result<PatchGraph, Error> {
     let out = g.add_module(ModuleKind::MasterOut)?;
 
     if let Some(m) = g.find_node_mut(vcf) {
-        m.module.set_param(0, 1200.0);
-        m.module.set_param(1, 0.5);
-        m.module.set_param(2, 1.5);
+        m.module.set_param(0, 1800.0);
+        m.module.set_param(1, 0.55);
+        m.module.set_param(2, 2.2);
     }
     if let Some(m) = g.find_node_mut(adsr) {
-        m.module.set_param(0, 5.0);
-        m.module.set_param(1, 150.0);
-        m.module.set_param(2, 0.4);
+        m.module.set_param(0, 4.0);
+        m.module.set_param(1, 160.0);
+        m.module.set_param(2, 0.55);
         m.module.set_param(3, 200.0);
+    }
+    if let Some(m) = g.find_node_mut(out) {
+        m.module.set_param(0, 2.0);
+        m.module.set_param(1, 1.8);
     }
 
     g.connect(midi, 0, vco, 0, None, None)?;
@@ -184,9 +188,13 @@ fn build_euclidean_acid() -> Result<PatchGraph, Error> {
     }
     if let Some(m) = g.find_node_mut(adsr) {
         m.module.set_param(0, 2.0);
-        m.module.set_param(1, 90.0);
-        m.module.set_param(2, 0.1);
+        m.module.set_param(1, 110.0);
+        m.module.set_param(2, 0.2);
         m.module.set_param(3, 80.0);
+    }
+    if let Some(m) = g.find_node_mut(out) {
+        m.module.set_param(0, 1.7);
+        m.module.set_param(1, 1.8);
     }
 
     g.connect(clock, 0, euclid, 0, None, None)?;
@@ -270,8 +278,12 @@ fn build_lush_pad() -> Result<PatchGraph, Error> {
         m.module.set_param(3, 1000.0);
     }
     if let Some(m) = g.find_node_mut(svf) {
-        m.module.set_param(0, 1600.0);
+        m.module.set_param(0, 1900.0);
         m.module.set_param(1, 2.0);
+    }
+    if let Some(m) = g.find_node_mut(out) {
+        m.module.set_param(0, 1.6);
+        m.module.set_param(1, 1.5);
     }
 
     g.connect(midi, 0, fm, 0, None, None)?;
@@ -415,8 +427,12 @@ fn build_sympathetic_resonator_pluck() -> Result<PatchGraph, Error> {
     if let Some(m) = g.find_node_mut(res) {
         m.module.set_param(0, 220.0);
         m.module.set_param(1, 0.25);
-        m.module.set_param(2, 0.72);
-        m.module.set_param(3, 0.75);
+        m.module.set_param(2, 0.78);
+        m.module.set_param(3, 0.85);
+    }
+    if let Some(m) = g.find_node_mut(out) {
+        m.module.set_param(0, 4.0);
+        m.module.set_param(1, 8.0);
     }
 
     g.connect(clock, 0, euclid, 0, None, None)?;
@@ -455,6 +471,10 @@ fn build_granular_shimmer_cloud() -> Result<PatchGraph, Error> {
         m.module.set_param(2, 0.45);
         m.module.set_param(4, 0.45);
     }
+    if let Some(m) = g.find_node_mut(out) {
+        m.module.set_param(0, 1.8);
+        m.module.set_param(1, 1.7);
+    }
 
     g.connect(lfo, 0, osc, 1, None, Some(0.4))?;
     g.connect(lfo, 1, tex, 2, None, Some(0.3))?;
@@ -483,8 +503,12 @@ fn build_macro_harmonic_chord() -> Result<PatchGraph, Error> {
         m.module.set_param(3, 0.55);
     }
     if let Some(m) = g.find_node_mut(ladder) {
-        m.module.set_param(0, 1800.0);
-        m.module.set_param(1, 0.45);
+        m.module.set_param(0, 2400.0);
+        m.module.set_param(1, 0.5);
+    }
+    if let Some(m) = g.find_node_mut(out) {
+        m.module.set_param(0, 2.4);
+        m.module.set_param(1, 2.2);
     }
 
     g.connect(clock, 1, turing, 0, None, None)?;
@@ -550,10 +574,14 @@ fn build_bowed_physical_drone() -> Result<PatchGraph, Error> {
     }
     if let Some(m) = g.find_node_mut(phys) {
         m.module.set_param(0, 0.12); // Bowed string
-        m.module.set_param(2, 0.72);
-        m.module.set_param(3, 0.45);
-        m.module.set_param(4, 0.4);
-        m.module.set_param(5, 0.45);
+        m.module.set_param(2, 0.78);
+        m.module.set_param(3, 0.52);
+        m.module.set_param(4, 0.45);
+        m.module.set_param(5, 0.55);
+    }
+    if let Some(m) = g.find_node_mut(out) {
+        m.module.set_param(0, 4.0);
+        m.module.set_param(1, 6.0);
     }
 
     g.connect(lfo, 0, atten, 0, None, None)?;
@@ -658,4 +686,76 @@ fn build_cross_mod_complex_percussion() -> Result<PatchGraph, Error> {
 
     g.compile()?;
     Ok(g)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::signal::RATE;
+    use moan_core::midi::Note;
+
+    #[test]
+    fn factory_patches_loudness_crest_and_bounds() {
+        let total_frames = RATE as usize; // 1.0 s @ 48 kHz
+        let mut ext_audio = std::vec::Vec::with_capacity(total_frames);
+        for i in 0..total_frames {
+            let s = ((i as f32) * 440.0 * core::f32::consts::TAU / (RATE as f32)).sin() * 0.45;
+            let v = (s * 32767.0) as i16;
+            ext_audio.push([v, v]);
+        }
+        let notes = [Note {
+            start: 0,
+            frames: total_frames as u32,
+            key: 60,
+            velocity: 105,
+        }];
+
+        for &patch in &FactoryPatch::ALL {
+            let mut g = patch.build().expect("Factory patch should build");
+            let pcm = g
+                .bake_to_frames(total_frames, Some(&ext_audio), &notes)
+                .expect("Factory patch should bake");
+
+            let mut sum_sq = 0.0_f64;
+            let mut sum_mid_sq = 0.0_f64;
+            let mut sum_side_sq = 0.0_f64;
+            let mut peak = 0.0_f64;
+            for &[l, r] in pcm.iter() {
+                let fl = l as f64 / 32768.0;
+                let fr = r as f64 / 32768.0;
+                assert!(fl.is_finite() && fr.is_finite(), "NaN/Inf in {:?}", patch);
+                let a = fl.abs().max(fr.abs());
+                if a > peak {
+                    peak = a;
+                }
+                sum_sq += fl * fl + fr * fr;
+                let mid = 0.5 * (fl + fr);
+                let side = 0.5 * (fl - fr);
+                sum_mid_sq += mid * mid;
+                sum_side_sq += side * side;
+            }
+            let rms = (sum_sq / (2.0 * total_frames as f64)).sqrt();
+            let rms_db = 20.0 * rms.max(1e-9).log10();
+            let peak_db = 20.0 * peak.max(1e-9).log10();
+            let crest_db = peak_db - rms_db;
+            let width = (sum_side_sq / (sum_mid_sq + sum_side_sq).max(1e-12)).sqrt();
+            std::eprintln!(
+                "{:34} | RMS={:6.2} dBFS | Peak={:6.2} dBFS | Crest={:5.2} dB | Width={:.3}",
+                patch.name(),
+                rms_db,
+                peak_db,
+                crest_db,
+                width
+            );
+            assert!(peak <= 1.0, "Peak exceeded 1.0 in {:?}: {}", patch, peak);
+            assert!(
+                rms_db > -24.0,
+                "Factory patch '{}' ({:?}) too quiet: RMS={:.2} dBFS (expected > -24 dBFS)",
+                patch.name(),
+                patch,
+                rms_db
+            );
+        }
+    }
 }

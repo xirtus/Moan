@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! TrackIn and MasterOut modules for EuropaRack.
 
-use crate::math::{abs, soft_clip};
+use crate::math::{abs, exact_tanh};
 use crate::modules::{Module, ModuleKind, PortDesc};
 use crate::signal::{PortKind, SignalBuffer, BLOCK_FRAMES};
 
@@ -92,6 +92,8 @@ impl Module for TrackIn {
 pub struct MasterOut {
     volume: f32,
     drive: f32,
+    dc_x: [f32; 2],
+    dc_y: [f32; 2],
     pub peak_meter: [f32; 2],
     pub clipping: bool,
     pub output_frames: [[f32; 2]; BLOCK_FRAMES],
@@ -107,7 +109,9 @@ impl MasterOut {
     pub const fn new() -> Self {
         Self {
             volume: 1.0,
-            drive: 1.0,
+            drive: 1.15,
+            dc_x: [0.0, 0.0],
+            dc_y: [0.0, 0.0],
             peak_meter: [0.0, 0.0],
             clipping: false,
             output_frames: [[0.0; 2]; BLOCK_FRAMES],
@@ -166,6 +170,8 @@ impl Module for MasterOut {
     }
 
     fn reset(&mut self) {
+        self.dc_x = [0.0, 0.0];
+        self.dc_y = [0.0, 0.0];
         self.peak_meter = [0.0, 0.0];
         self.clipping = false;
         self.output_frames = [[0.0; 2]; BLOCK_FRAMES];
@@ -189,6 +195,9 @@ impl Module for MasterOut {
         let mut peak_r = 0.0f32;
         let scale = self.volume * self.drive;
 
+        // Warm analog bus saturation (soft-knee tanh headroom + subtle even-harmonic console warmth)
+        // followed by a 1-pole DC blocker (R = 0.9993, ~5 Hz @ 48 kHz) so output stays centered & <= 1.0.
+        const DC_R: f32 = 0.9993;
         for f in 0..n {
             let in_l = if !inputs.is_empty() {
                 inputs[0].audio[f][0]
@@ -201,8 +210,18 @@ impl Module for MasterOut {
                 0.0
             };
 
-            let out_l = soft_clip(in_l * scale);
-            let out_r = soft_clip(in_r * scale);
+            let dl = if in_l.is_finite() { in_l * scale } else { 0.0 };
+            let dr = if in_r.is_finite() { in_r * scale } else { 0.0 };
+            let sat_l = exact_tanh(dl + 0.025 * dl * dl.clamp(-1.5, 1.5));
+            let sat_r = exact_tanh(dr + 0.025 * dr * dr.clamp(-1.5, 1.5));
+
+            let dc_l = (sat_l - self.dc_x[0] + DC_R * self.dc_y[0]).clamp(-0.999, 0.999);
+            let dc_r = (sat_r - self.dc_x[1] + DC_R * self.dc_y[1]).clamp(-0.999, 0.999);
+            self.dc_x = [sat_l, sat_r];
+            self.dc_y = [dc_l, dc_r];
+
+            let out_l = if dc_l.is_finite() { dc_l } else { 0.0 };
+            let out_r = if dc_r.is_finite() { dc_r } else { 0.0 };
 
             if abs(out_l) > peak_l {
                 peak_l = abs(out_l);

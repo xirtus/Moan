@@ -169,6 +169,9 @@ pub struct Freyja {
     draw_dirty: bool,
     patch_name: alloc::string::String,
     scratch_offs: Vec<i32>,
+    /// Stereo DC blocker states for output warmth stage (~10 Hz high-pass).
+    out_dc_x: [f32; 2],
+    out_dc_y: [f32; 2],
     /// Arp step for the UI's step LEDs (-1 when idle).
     pub arp_step: i32,
 }
@@ -287,6 +290,8 @@ impl Freyja {
             draw_dirty: true,
             patch_name: alloc::string::String::new(),
             scratch_offs: Vec::with_capacity(64),
+            out_dc_x: [0.0; 2],
+            out_dc_y: [0.0; 2],
             arp_step: -1,
         };
         s.load_odin(INIT_PATCH);
@@ -985,9 +990,16 @@ impl Freyja {
         if self.last_note == -1 {
             self.last_note = note;
         }
+        // Subtle per-voice analog stereo spread & component pitch variance when unison == 1
+        // so polyphonic chords bloom in 3D stereo instead of collapsing dead-center mono.
+        const POLY_PAN_SPREAD: [f32; 8] = [-0.38, 0.38, -0.26, 0.26, -0.46, 0.46, -0.18, 0.18];
+        const POLY_SLOP_DETUNE: [f32; 8] = [-0.03, 0.025, -0.018, 0.032, -0.024, 0.016, -0.028, 0.022];
         for (k, &v) in picked[..count].iter().enumerate() {
-            let pan = pans[k];
-            let detune = pans[shuffle[k]];
+            let (pan, detune) = if unison == 1 {
+                (POLY_PAN_SPREAD[v & 7], POLY_SLOP_DETUNE[v & 7])
+            } else {
+                (pans[k], pans[shuffle[k]])
+            };
             self.voices[v].start(note, vel, self.last_note, pan, detune, gain, unison > 1, arp_mod_1, arp_mod_2, &mut self.rng);
             self.voices[v].amp.set_midi_velocity(vel);
             self.matrix.most_recent_voice = v;
@@ -1221,9 +1233,34 @@ impl Freyja {
                 }
             }
 
-            let master = vol_mod(self.master_smooth, g.master);
-            left[i] = st[0] * master;
-            right[i] = st[1] * master;
+            // Calibrated out-of-the-box punch trim (+4.5 dB), subtle M/S stereo width (+18% side),
+            // DC blocker, and transparent analog soft-clip ceiling (strictly <= 0.99).
+            const MASTER_PUNCH_TRIM: f32 = 1.68;
+            const MASTER_SIDE_WIDTH: f32 = 1.18;
+            let mid = 0.5 * (st[0] + st[1]);
+            let side = 0.5 * (st[0] - st[1]) * MASTER_SIDE_WIDTH;
+            st[0] = mid + side;
+            st[1] = mid - side;
+            let dc_r = 1.0 - (62.831_852 / self.sr.max(8000.0)).min(0.05);
+            let master = vol_mod(self.master_smooth, g.master) * MASTER_PUNCH_TRIM;
+            for ch in 0..2 {
+                let raw = st[ch] * master;
+                let y_dc = raw - self.out_dc_x[ch] + dc_r * self.out_dc_y[ch];
+                self.out_dc_x[ch] = raw;
+                self.out_dc_y[ch] = if y_dc.abs() < 1e-24 { 0.0 } else { y_dc };
+                let a = y_dc.abs();
+                let out = if a <= 0.78 {
+                    y_dc
+                } else {
+                    let knee = 0.21;
+                    y_dc.signum() * (0.78 + knee * libm::tanhf((a - 0.78) / knee))
+                };
+                if ch == 0 {
+                    left[i] = out;
+                } else {
+                    right[i] = out;
+                }
+            }
         }
         while ev < events.len() {
             self.handle_midi(events[ev].1);
@@ -1274,4 +1311,92 @@ fn default_specdraw() -> [f32; SPECDRAW_STEPS] {
     let mut v = [0.0; SPECDRAW_STEPS];
     v[0] = 1.0;
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presets::FACTORY;
+    use alloc::vec;
+
+    #[test]
+    fn factory_presets_punch_loudness_stereo_and_bounds() {
+        let sr = 48_000.0_f32;
+        let bank = Arc::new(WtBank::new(sr));
+        let stride = (FACTORY.len() / 16).max(1);
+        let n_hold = 24_000usize; // 500 ms chord hold
+        let n_rel = 12_000usize;  // 250 ms release
+        let total = n_hold + n_rel;
+
+        let mut rms_list = Vec::new();
+        let mut crest_list = Vec::new();
+        let mut width_list = Vec::new();
+        let mut max_peak_all = 0.0_f32;
+
+        for idx in (0..FACTORY.len()).step_by(stride).take(16) {
+            let (cat, name, bytes) = FACTORY[idx];
+            let mut synth = Freyja::with_bank(Arc::clone(&bank), sr);
+            assert!(synth.load_odin(bytes), "failed to load preset {cat}/{name}");
+
+            let mut l = vec![0.0_f32; total];
+            let mut r = vec![0.0_f32; total];
+            let events = [
+                (0, MidiEvent::NoteOn { note: 48, velocity: 112 }),
+                (0, MidiEvent::NoteOn { note: 55, velocity: 108 }),
+                (0, MidiEvent::NoteOn { note: 60, velocity: 110 }),
+                (n_hold, MidiEvent::NoteOff { note: 48 }),
+                (n_hold, MidiEvent::NoteOff { note: 55 }),
+                (n_hold, MidiEvent::NoteOff { note: 60 }),
+            ];
+            synth.process(&mut l, &mut r, &events);
+
+            assert!(l.iter().all(|x| x.is_finite()), "{name}: non-finite L");
+            assert!(r.iter().all(|x| x.is_finite()), "{name}: non-finite R");
+
+            let mut sum_sq = 0.0_f64;
+            let mut mid_sq = 0.0_f64;
+            let mut side_sq = 0.0_f64;
+            let mut peak = 0.0_f32;
+            for i in 0..total {
+                let sl = l[i];
+                let sr_v = r[i];
+                peak = peak.max(sl.abs()).max(sr_v.abs());
+                sum_sq += 0.5 * ((sl as f64) * (sl as f64) + (sr_v as f64) * (sr_v as f64));
+                let m = 0.5 * (sl as f64 + sr_v as f64);
+                let s = 0.5 * (sl as f64 - sr_v as f64);
+                mid_sq += m * m;
+                side_sq += s * s;
+            }
+            max_peak_all = max_peak_all.max(peak);
+            let rms = libm::sqrt(sum_sq / total as f64) as f32;
+            let rms_db = 20.0 * libm::log10f(rms.max(1e-9));
+            let peak_db = 20.0 * libm::log10f(peak.max(1e-9));
+            let crest_db = peak_db - rms_db;
+            let width = (libm::sqrt(side_sq) / libm::sqrt(mid_sq).max(1e-9)) as f32;
+            rms_list.push(rms_db);
+            crest_list.push(crest_db);
+            width_list.push(width);
+        }
+
+        rms_list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median_rms = rms_list[rms_list.len() / 2];
+        let mean_crest: f32 = crest_list.iter().sum::<f32>() / crest_list.len() as f32;
+        let mean_width: f32 = width_list.iter().sum::<f32>() / width_list.len() as f32;
+        #[cfg(feature = "std")]
+        std::eprintln!(
+            "[symp-freyja 16-preset audit] median_rms={median_rms:+.2} dBFS, mean_crest={mean_crest:.2} dB, mean_stereo_width={mean_width:.3}, max_peak={max_peak_all:.4}"
+        );
+        assert!(
+            max_peak_all <= 1.0,
+            "output exceeded 1.0 ceiling: max_peak={max_peak_all:.4}"
+        );
+        assert!(
+            (-18.0..=-11.5).contains(&median_rms),
+            "expected punchy median RMS in -18..-11.5 dBFS, got {median_rms:+.2} dBFS"
+        );
+        assert!(
+            mean_width > 0.42,
+            "expected improved stereo width > 0.42, got {mean_width:.3}"
+        );
+    }
 }

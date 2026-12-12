@@ -304,15 +304,22 @@ impl Module for StereoDelay {
             let fb = (self.feedback + fb_mod).clamp(0.0, 0.95);
 
             let delay_samples = ((t_ms * (RATE as f32) / 1000.0) as usize).clamp(1, buf_len - 1);
-            let read_pos = (self.write_pos + buf_len - delay_samples) % buf_len;
-
-            let delayed = self.buffer[read_pos];
-
-            // Ping-pong or straight stereo feedback
-            let (fb_l, fb_r) = if self.ping_pong {
-                (delayed[1] * fb, delayed[0] * fb)
+            let delay_samples_r = if self.ping_pong {
+                ((delay_samples * 3) / 4).clamp(1, buf_len - 1)
             } else {
-                (delayed[0] * fb, delayed[1] * fb)
+                delay_samples
+            };
+            let read_pos_l = (self.write_pos + buf_len - delay_samples) % buf_len;
+            let read_pos_r = (self.write_pos + buf_len - delay_samples_r) % buf_len;
+
+            let delayed_l = self.buffer[read_pos_l][0];
+            let delayed_r = self.buffer[read_pos_r][1];
+
+            // Ping-pong cross-feeds L<->R with asymmetric tap timing so mono inputs open into 3D stereo.
+            let (fb_l, fb_r) = if self.ping_pong {
+                (delayed_r * fb, delayed_l * fb)
+            } else {
+                (delayed_l * fb, delayed_r * fb)
             };
 
             // Soft-clip in feedback loop prevents runaway
@@ -322,8 +329,8 @@ impl Module for StereoDelay {
             self.buffer[self.write_pos] = [write_l, write_r];
             self.write_pos = (self.write_pos + 1) % buf_len;
 
-            let wet_l = delayed[0];
-            let wet_r = delayed[1];
+            let wet_l = delayed_l;
+            let wet_r = delayed_r;
 
             let out_l = in_audio[0] * (1.0 - self.dry_wet) + wet_l * self.dry_wet;
             let out_r = in_audio[1] * (1.0 - self.dry_wet) + wet_r * self.dry_wet;

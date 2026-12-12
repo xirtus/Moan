@@ -735,7 +735,10 @@ impl ObxMorphFilter {
         sample_rate: f32,
     ) -> f32 {
         let drive_gain = 1.0 + 4.5 * drive.clamp(0.0, 1.0);
-        let driven = self.drive_shaper.process(x * drive_gain) / (1.0 + 0.55 * drive.clamp(0.0, 1.0));
+        // Subtle even-harmonic analog OTA/CP3 pre-filter warmth before ADAA1 drive
+        let pre = x * drive_gain;
+        let warm = pre + 0.07 * pre * pre;
+        let driven = self.drive_shaper.process(warm) / (1.0 + 0.55 * drive.clamp(0.0, 1.0));
 
         let fc = cutoff_hz.clamp(20.0, sample_rate * 0.44);
         let g = (PI * fc / sample_rate).tan();
@@ -822,15 +825,16 @@ impl AdsrEnv {
                 self.level = 0.0;
             }
             EnvStage::Attack => {
-                let c = exp_coeff(a * 0.35, sr);
-                self.level += c * (1.18 - self.level);
+                // Concave analog RC attack (target = 1.25 asymptotic curve for snappy transients)
+                let c = exp_coeff(a * 0.62, sr);
+                self.level += c * (1.25 - self.level);
                 if self.level >= 1.0 {
                     self.level = 1.0;
                     self.stage = EnvStage::Decay;
                 }
             }
             EnvStage::Decay => {
-                let c = exp_coeff(d * 0.35, sr);
+                let c = exp_coeff(d * 0.32, sr);
                 self.level += c * (s - self.level);
                 if (self.level - s).abs() < 1e-4 {
                     self.level = s;
@@ -1581,7 +1585,7 @@ impl SympInstrument for SympObxEngine {
                     * amp
                     * (0.35 + 0.65 * v.velocity)
                     * (1.0 + v.mpe_pressure * 0.35)
-                    * 0.32;
+                    * 0.42;
                 if v.amp_env.stage == EnvStage::Attack {
                     v.sleep_gate.wake();
                 } else if v.amp_env.stage == EnvStage::Release || amp <= 1e-4 {
@@ -1610,8 +1614,8 @@ impl SympInstrument for SympObxEngine {
             let mix_r = ch_r * (1.0 - 0.35 * wet) + rev_r * (0.65 * wet);
 
             // DC block + Master Gain + Soft Safety Limiter (guaranteed peak <= 1.0)
-            let dl = self.dc_l.process(mix_l) * master * 1.15;
-            let dr = self.dc_r.process(mix_r) * master * 1.15;
+            let dl = self.dc_l.process(mix_l) * master * 1.32;
+            let dr = self.dc_r.process(mix_r) * master * 1.32;
 
             out_l[i] = soft_limit(dl);
             out_r[i] = soft_limit(dr);
@@ -2052,5 +2056,44 @@ mod tests {
             max_diff > 0.05,
             "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
         );
+    }
+
+    #[test]
+    fn obx_punch_loudness_crest_and_stereo_width_calibrated() {
+        let sr = 48_000.0_f32;
+        let mut eng = Box::new(SympObxEngine::new(sr));
+        eng.load_preset(1); // Jump Poly Brass
+        eng.reset();
+        let chord = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.9 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 64, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+        ];
+        let mut l = vec![0.0_f32; 12_000];
+        let mut r = vec![0.0_f32; 12_000];
+        crate::tests::assert_zero_allocs("obx_punch", || {
+            eng.process(&chord, &mut l, &mut r);
+        });
+        let mut sum_sq = 0.0_f64;
+        let mut peak = 0.0_f32;
+        let mut side_sq = 0.0_f64;
+        let mut mid_sq = 0.0_f64;
+        for (&sl, &sr_s) in l.iter().zip(r.iter()) {
+            assert!(sl.is_finite() && sr_s.is_finite());
+            peak = peak.max(sl.abs()).max(sr_s.abs());
+            sum_sq += (sl * sl + sr_s * sr_s) as f64;
+            let m = 0.5 * (sl + sr_s) as f64;
+            let s = 0.5 * (sl - sr_s) as f64;
+            mid_sq += m * m;
+            side_sq += s * s;
+        }
+        let rms = (sum_sq / (2.0 * l.len() as f64)).sqrt() as f32;
+        let rms_db = 20.0 * rms.max(1e-9).log10();
+        let crest_db = 20.0 * (peak / rms.max(1e-9)).log10();
+        let width = (side_sq / mid_sq.max(1e-12)).sqrt();
+        assert!(peak <= 1.0, "OB-X peak exceeded 1.0: {peak}");
+        assert!(rms_db > -20.0 && rms_db < -6.0, "OB-X RMS out of calibrated range: {rms_db:.2} dBFS");
+        assert!(crest_db > 3.5, "OB-X crest factor too flat: {crest_db:.2} dB");
+        assert!(width > 0.10, "OB-X poly chord should have wide stereo field: {width:.4}");
     }
 }

@@ -279,6 +279,8 @@ pub struct UiState {
     pub show_session: bool,
     /// Ableton / Logic Live Loops Session Launcher state.
     pub session: session_launcher::SessionState,
+    /// Bitwig-style DAW-wide modulation matrix (ticked zero-alloc every frame).
+    pub mod_matrix: mod_matrix::DawModMatrix,
 }
 
 impl UiState {
@@ -291,6 +293,7 @@ impl UiState {
             suite: moan_suite::MoanSuite::default(),
             show_session: false,
             session: session_launcher::SessionState::default(),
+            mod_matrix: mod_matrix::DawModMatrix::new(),
             lists: event_list::ListView::default(),
             rec: recorder::Recorder::default(),
             audio_rec: audio_rec::AudioRecorder::default(),
@@ -395,6 +398,7 @@ impl UiState {
         self.piano = piano_roll::PianoView::default();
         self.piano_focus = false;
         self.audition.clear();
+        self.mod_matrix = mod_matrix::DawModMatrix::new();
     }
 }
 
@@ -1597,6 +1601,15 @@ impl eframe::App for App {
         self.ui
             .audio_rec
             .show_levels(&self.project, &mut meters.tracks);
+        // Tick DAW-wide modulation matrix zero-alloc every frame using stack-backed track peaks.
+        {
+            let mut track_peaks = [0.0f32; 128];
+            let n = meters.tracks.len().min(track_peaks.len());
+            for (dst, &(l, r)) in track_peaks[..n].iter_mut().zip(&meters.tracks[..n]) {
+                *dst = l.abs().max(r.abs());
+            }
+            self.ui.mod_matrix.tick(dt as f32, &track_peaks[..n]);
+        }
         let p = &mut self.project;
         let s = &mut self.ui;
 

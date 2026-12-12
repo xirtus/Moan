@@ -148,6 +148,20 @@ impl DawModMatrix {
         self.sources.get(source_idx).map_or(0.0, |s| s.output)
     }
 
+    /// Number of active routes targeting any parameter on `track_idx`.
+    #[inline]
+    pub fn route_count_for_track(&self, track_idx: usize) -> usize {
+        self.routes
+            .iter()
+            .filter(|r| match r.target {
+                ModTarget::TrackVolume(t)
+                | ModTarget::TrackPan(t)
+                | ModTarget::InsertParam { track: t, .. }
+                | ModTarget::SympParam { track: t, .. } => t == track_idx,
+            })
+            .count()
+    }
+
     /// Advances all modulation sources by `dt_sec` using the current `track_peaks`.
     /// Strictly zero heap allocations.
     pub fn tick(&mut self, dt_sec: f32, track_peaks: &[f32]) {

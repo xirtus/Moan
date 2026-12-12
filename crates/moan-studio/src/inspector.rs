@@ -8,6 +8,7 @@
 //! yet are shown dimmed and do nothing.
 use crate::i18n::tr;
 use crate::mixer::{channel_strip, fx_rows_for, rows, send_rows_for, Meters, NameStyle, StripKey};
+use crate::mod_matrix::{DawModMatrix, LfoShape, ModSourceKind, ModTarget};
 use crate::model::{Project, SoundFontUse, TrackKind, MAX_REGION_GAIN, MIN_REGION_GAIN};
 use crate::track_icons::{draw_icon, track_icon};
 use crate::widgets::{stroke, BTN_BG, TEXT, TEXT_DIM};
@@ -366,10 +367,86 @@ pub(crate) const QUANTIZE: [(&str, Option<f32>); 7] = [
     ("1/16 Triplet", Some(1.0 / 6.0)),
 ];
 
+/// Target parameter choice in the Inspector's "Modulators" quick-add section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ModTargetChoice {
+    #[default]
+    TrackVolume,
+    TrackPan,
+    SympParam,
+}
+
+impl ModTargetChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::TrackVolume => "Vol",
+            Self::TrackPan => "Pan",
+            Self::SympParam => "SYMP",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::TrackVolume => Self::TrackPan,
+            Self::TrackPan => Self::SympParam,
+            Self::SympParam => Self::TrackVolume,
+        }
+    }
+
+    pub fn to_target(self, track_idx: usize) -> ModTarget {
+        match self {
+            Self::TrackVolume => ModTarget::TrackVolume(track_idx),
+            Self::TrackPan => ModTarget::TrackPan(track_idx),
+            Self::SympParam => ModTarget::SympParam {
+                track: track_idx,
+                param: 0,
+            },
+        }
+    }
+}
+
+/// Source preset added from the Inspector's "Modulators" section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModSourcePreset {
+    Lfo,
+    EnvelopeFollower,
+    Macro,
+}
+
+/// Adds a modulator source + route onto `track_idx` in `matrix` and returns the new source index.
+pub fn add_track_modulator(
+    matrix: &mut DawModMatrix,
+    track_idx: usize,
+    preset: ModSourcePreset,
+    target_choice: ModTargetChoice,
+) -> usize {
+    let kind = match preset {
+        ModSourcePreset::Lfo => ModSourceKind::Lfo {
+            rate_hz: 1.5,
+            shape: LfoShape::Sine,
+            phase: 0.0,
+        },
+        ModSourcePreset::EnvelopeFollower => ModSourceKind::EnvelopeFollower {
+            attack_ms: 8.0,
+            release_ms: 120.0,
+            env: 0.0,
+        },
+        ModSourcePreset::Macro => ModSourceKind::Macro { value: 0.5 },
+    };
+    let src = matrix.add_source(kind);
+    if preset == ModSourcePreset::EnvelopeFollower {
+        matrix.set_source_track(src, track_idx);
+    }
+    matrix.add_route(src, target_choice.to_target(track_idx), 0.5);
+    src
+}
+
 pub struct InspectorView {
     pub region_open: bool,
     pub track_open: bool,
     pub more_open: bool,
+    pub modulators_open: bool,
+    pub mod_target_choice: ModTargetChoice,
     scroll_y: f32,
     /// Edits waiting for the mouse to be released before the engine song is rebuilt.
     pending_song_change: bool,
@@ -381,6 +458,8 @@ impl Default for InspectorView {
             region_open: true,
             track_open: false,
             more_open: false,
+            modulators_open: false,
+            mod_target_choice: ModTargetChoice::TrackVolume,
             scroll_y: 0.0,
             pending_song_change: false,
         }
@@ -1517,6 +1596,87 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
         y += 4.0;
     }
 
+    // ---------------- Modulators (Bitwig-style DAW-wide modulation matrix)
+    let mod_routes = s.mod_matrix.route_count_for_track(ti);
+    let mod_summary = if mod_routes == 0 {
+        "None".to_string()
+    } else {
+        format!("{mod_routes} active")
+    };
+    let mod_hdr = Rect::from_min_size(pos2(left, y), vec2(w, HEADER_H));
+    if section_header(
+        ui,
+        &g,
+        mod_hdr,
+        "modulators",
+        s.inspector.modulators_open,
+        "Modulators",
+        &mod_summary,
+    ) {
+        s.inspector.modulators_open = !s.inspector.modulators_open;
+    }
+    y += HEADER_H + 4.0;
+    if s.inspector.modulators_open && ti < p.tracks.len() {
+        let vx = left + VALUE_LEFT;
+        let vw = w - VALUE_LEFT - 10.0;
+        let tgt = s.inspector.mod_target_choice;
+
+        label(&g, left, y, "Target:", true);
+        let tgt_r = Rect::from_min_size(pos2(vx, y + 2.0), vec2(vw, ROW_H - 4.0));
+        g.rect_filled(tgt_r, 3.0, BTN_BG);
+        g.text(
+            tgt_r.center(),
+            Align2::CENTER_CENTER,
+            tgt.label(),
+            FontId::proportional(10.5),
+            TEXT,
+        );
+        if ui.interact(tgt_r, id("mod_target"), Sense::click()).clicked() {
+            s.inspector.mod_target_choice = tgt.next();
+        }
+        y += ROW_H;
+
+        let bx = left + 8.0;
+        let bw = (w - 24.0) / 3.0;
+        for (idx, (lbl, preset)) in [
+            ("+LFO", ModSourcePreset::Lfo),
+            ("+Env", ModSourcePreset::EnvelopeFollower),
+            ("+Mac", ModSourcePreset::Macro),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let br = Rect::from_min_size(pos2(bx + idx as f32 * (bw + 4.0), y + 2.0), vec2(bw, 16.0));
+            g.rect_filled(br, 3.0, BTN_BG);
+            g.text(
+                br.center(),
+                Align2::CENTER_CENTER,
+                lbl,
+                FontId::proportional(10.0),
+                TEXT,
+            );
+            if ui.interact(br, id(("mod_add", idx)), Sense::click()).clicked() {
+                add_track_modulator(&mut s.mod_matrix, ti, preset, s.inspector.mod_target_choice);
+            }
+        }
+        y += ROW_H;
+
+        let live_val = s.mod_matrix.modulation_for(s.inspector.mod_target_choice.to_target(ti));
+        label(&g, left, y, "Live:", true);
+        g.text(
+            pos2(vx, y + ROW_H / 2.0),
+            Align2::LEFT_CENTER,
+            format!("{live_val:+.2}"),
+            FontId::monospace(10.5),
+            if live_val.abs() > 1e-4 {
+                Color32::from_rgb(0x4e, 0xd4, 0x66)
+            } else {
+                TEXT_DIM
+            },
+        );
+        y += ROW_H + 4.0;
+    }
+
     // ---------------- Channel strips: selected track + Stereo Out
     let strips_h = (panel.bottom() - y - 4.0).max(STRIPS_MIN_H);
     if !p.tracks.is_empty() {
@@ -1789,5 +1949,36 @@ mod tests {
         assert!(p.tracks[1].hosted_instrument.is_none());
         assert_eq!(p.tracks[1].name, "Audio 1");
         assert_eq!(p.song_rev, rev_before + 1);
+    }
+
+    #[test]
+    fn modulators_inspector_renders_and_ticks_live_lfo_route() {
+        let mut h = crate::ui_test::Harness::new(WIDTH, 760.0);
+        let mut s = UiState::new();
+        let mut p = Project::demo();
+        s.inspector.modulators_open = true;
+        s.inspector.mod_target_choice = ModTargetChoice::TrackPan;
+
+        // Render with no routes yet.
+        h.frame(vec![], |ui| show(ui, &mut p, &mut s, &Meters::default()));
+        assert_eq!(s.mod_matrix.route_count_for_track(0), 0);
+
+        // Add a track LFO route targeting TrackPan(0), tick, and verify non-zero live modulation.
+        add_track_modulator(
+            &mut s.mod_matrix,
+            0,
+            ModSourcePreset::Lfo,
+            ModTargetChoice::TrackPan,
+        );
+        assert_eq!(s.mod_matrix.route_count_for_track(0), 1);
+        s.mod_matrix.tick(0.1, &[0.5]);
+        let live = s.mod_matrix.modulation_for(ModTarget::TrackPan(0));
+        assert!(
+            live.abs() > 0.05,
+            "ticked track LFO route must produce non-zero live modulation, got {live:.4}"
+        );
+
+        // Render again with live modulation active.
+        h.frame(vec![], |ui| show(ui, &mut p, &mut s, &Meters::default()));
     }
 }

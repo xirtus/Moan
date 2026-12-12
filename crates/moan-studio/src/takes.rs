@@ -4,8 +4,112 @@
 //! region's own `notes`, so the engine, the Piano Roll and the Event list need no special case.
 
 use crate::model::{CompSegment, Control, Note, Take, TakeFolder};
+use std::f32::consts::FRAC_PI_2;
 
 const EPS: f32 = 1e-4;
+
+/// Default equal-power crossfade duration (5 ms) applied at audio comping take transitions
+/// so take switches have zero clicks or discontinuities.
+pub const DEFAULT_COMP_CROSSFADE_MS: f32 = 5.0;
+
+/// One audio comping slice selecting a specific take over `[start_sample, end_sample)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioCompSlice {
+    pub start_sample: usize,
+    pub end_sample: usize,
+    pub take: usize,
+}
+
+/// Renders a mono comped audio buffer from multiple aligned `takes` according to `slices`,
+/// applying an equal-power cosine/sine crossfade (`cos(θ)` / `sin(θ)`, `cos² + sin² = 1`)
+/// of duration `crossfade_ms` (typically [`DEFAULT_COMP_CROSSFADE_MS`] = 5 ms) across every
+/// contiguous transition between different takes so boundaries are click-free.
+pub fn render_comped_audio(
+    takes: &[&[f32]],
+    slices: &[AudioCompSlice],
+    sample_rate: f32,
+    crossfade_ms: f32,
+) -> Vec<f32> {
+    if slices.is_empty() || takes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ordered: Vec<AudioCompSlice> = slices
+        .iter()
+        .copied()
+        .filter(|s| s.end_sample > s.start_sample)
+        .collect();
+    if ordered.is_empty() {
+        return Vec::new();
+    }
+    ordered.sort_by_key(|s| s.start_sample);
+
+    let total_len = ordered.iter().map(|s| s.end_sample).max().unwrap_or(0);
+    let mut out = vec![0.0f32; total_len];
+
+    let sample_at = |take_idx: usize, pos: usize| -> f32 {
+        takes
+            .get(take_idx)
+            .and_then(|buf| buf.get(pos))
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    };
+
+    // 1. Copy each slice's raw audio into the output buffer.
+    for s in &ordered {
+        for pos in s.start_sample..s.end_sample {
+            out[pos] = sample_at(s.take, pos);
+        }
+    }
+
+    // 2. Apply equal-power cosine crossfade across every transition between different takes.
+    let xfade_samples = if sample_rate.is_finite()
+        && sample_rate > 0.0
+        && crossfade_ms.is_finite()
+        && crossfade_ms > 0.0
+    {
+        (sample_rate * crossfade_ms * 0.001).round() as usize
+    } else {
+        0
+    };
+
+    if xfade_samples >= 2 {
+        for pair in ordered.windows(2) {
+            let prev = pair[0];
+            let next = pair[1];
+            if prev.take == next.take || prev.end_sample != next.start_sample {
+                continue;
+            }
+            let boundary = next.start_sample;
+            let prev_len = prev.end_sample - prev.start_sample;
+            let next_len = next.end_sample - next.start_sample;
+            // Keep each side within half of its slice so neighbouring crossfades never collide.
+            let half = (xfade_samples / 2)
+                .min(prev_len / 2)
+                .min(next_len / 2);
+            if half == 0 {
+                continue;
+            }
+            let xf_start = boundary - half;
+            let xf_end = boundary + half;
+            let xf_len = xf_end - xf_start;
+            let denom = (xf_len + 1) as f32;
+
+            for (k, pos) in (xf_start..xf_end).enumerate() {
+                let t = (k + 1) as f32 / denom;
+                let theta = t * FRAC_PI_2;
+                let fade_out = theta.cos();
+                let fade_in = theta.sin();
+                let a = sample_at(prev.take, pos);
+                let b = sample_at(next.take, pos);
+                out[pos] = a * fade_out + b * fade_in;
+            }
+        }
+    }
+
+    out
+}
 
 impl TakeFolder {
     /// A folder of `takes` over `len` beats whose comp plays the last take throughout.
@@ -193,6 +297,27 @@ impl TakeFolder {
         }
         self.comp = merged;
     }
+
+    /// Converts the folder's beat-based comp segments into sample-accurate [`AudioCompSlice`]s
+    /// for use with [`render_comped_audio`].
+    pub fn audio_comp_slices(&self, bpm: f32, sample_rate: f32) -> Vec<AudioCompSlice> {
+        if !bpm.is_finite() || bpm <= 0.0 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return Vec::new();
+        }
+        let samples_per_beat = (60.0 / bpm) * sample_rate;
+        self.comp
+            .iter()
+            .filter_map(|seg| {
+                let start_sample = (seg.start.max(0.0) * samples_per_beat).round() as usize;
+                let end_sample = (seg.end.max(0.0) * samples_per_beat).round() as usize;
+                (end_sample > start_sample).then_some(AudioCompSlice {
+                    start_sample,
+                    end_sample,
+                    take: seg.take,
+                })
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -319,5 +444,71 @@ mod tests {
         other.takes.pop();
         assert!(TakeFolder::joined(&left, &other).is_none());
         assert!(TakeFolder::joined(&other, &left).is_none());
+    }
+
+    #[test]
+    fn audio_comp_crossfade_eliminates_clicks_at_take_boundaries() {
+        let sr = 48_000.0;
+        let total = 48_000; // 1.0 s
+        let boundary = 24_000; // 0.5 s
+
+        // Worst-case polarity flip: Take 0 is +0.8 DC, Take 1 is -0.8 DC (hard cut jump = 1.6).
+        let take0 = vec![0.8f32; total];
+        let take1 = vec![-0.8f32; total];
+        let slices = vec![
+            AudioCompSlice {
+                start_sample: 0,
+                end_sample: boundary,
+                take: 0,
+            },
+            AudioCompSlice {
+                start_sample: boundary,
+                end_sample: total,
+                take: 1,
+            },
+        ];
+
+        // Without crossfade (0 ms), the boundary has a 1.6 full-scale click.
+        let hard = render_comped_audio(&[&take0, &take1], &slices, sr, 0.0);
+        let hard_max_step = hard
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (hard_max_step - 1.6).abs() < 1e-4,
+            "hard cut should jump by 1.6, got {hard_max_step}"
+        );
+
+        // With 5 ms equal-power cosine crossfade (240 samples at 48 kHz), there is zero click!
+        let smooth = render_comped_audio(&[&take0, &take1], &slices, sr, DEFAULT_COMP_CROSSFADE_MS);
+        assert_eq!(smooth.len(), total);
+        let smooth_max_step = smooth
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            smooth_max_step < 0.02,
+            "5 ms equal-power crossfade must eliminate boundary click (max step {smooth_max_step:.5})"
+        );
+        // Outside the 5 ms crossfade window, original takes are untouched.
+        assert!((smooth[0] - 0.8).abs() < 1e-6);
+        assert!((smooth[total - 1] - (-0.8)).abs() < 1e-6);
+
+        // Equal-power property at exact midpoint: cos(pi/4) = sin(pi/4) = sqrt(0.5),
+        // so +0.8 * cos(pi/4) + (-0.8) * sin(pi/4) = 0.0.
+        assert!(
+            smooth[boundary].abs() < 0.02,
+            "midpoint of opposing takes should cross near 0.0, got {}",
+            smooth[boundary]
+        );
+
+        // Verify TakeFolder::audio_comp_slices conversion at 120 BPM (0.5 s/beat -> 24000 samples/beat).
+        let mut f = folder();
+        f.swipe(0, 1.0, 3.0);
+        let converted = f.audio_comp_slices(120.0, sr);
+        assert_eq!(converted.len(), 3);
+        assert_eq!(converted[0], AudioCompSlice { start_sample: 0, end_sample: 24_000, take: 1 });
+        assert_eq!(converted[1], AudioCompSlice { start_sample: 24_000, end_sample: 72_000, take: 0 });
+        assert_eq!(converted[2], AudioCompSlice { start_sample: 72_000, end_sample: 192_000, take: 1 });
     }
 }

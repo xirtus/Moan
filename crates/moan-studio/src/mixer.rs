@@ -55,6 +55,8 @@ const REC_ON: Color32 = Color32::from_rgb(0xe8, 0x36, 0x36);
 const OUT_PURPLE: Color32 = Color32::from_rgb(0x8e, 0x44, 0xd8);
 const MASTER_PINK: Color32 = Color32::from_rgb(0xc0, 0x42, 0xa8);
 const UNITY_TICK: Color32 = Color32::from_rgb(0x7c, 0xc8, 0xff);
+const CR_MONO_ON: Color32 = Color32::from_rgb(0x28, 0xa8, 0xe0);
+const CR_DIM_ON: Color32 = Color32::from_rgb(0xe8, 0x8c, 0x24);
 
 /// Accent dot colours for the 8 mixer strip-type filter pills (Audio, Inst, Aux, Bus, Input,
 /// Output, Master/VCA, MIDI).
@@ -218,6 +220,10 @@ pub struct MixerView {
     pub peak_hold: HashMap<StripKey, f32>,
     /// Live Master Strip loudness (Momentary / Short-Term), peak hold, and stereo balance state.
     pub master_meter: MasterMeterState,
+    /// Control Room Mono sum toggle on the Master Strip (sums L+R to mono for phase/compatibility checks).
+    pub control_room_mono: bool,
+    /// Control Room Dim (-18 dB) toggle on the Master Strip (attenuates monitoring by -18 dB).
+    pub control_room_dim: bool,
     /// The effect whose window is open: (track, slot).
     pub fx_window: Option<(usize, usize)>,
     /// The Automation editor window.
@@ -250,6 +256,52 @@ pub struct CopiedStrip {
 }
 
 impl MixerView {
+    /// Control Room Dim attenuation in dB (-18 dB).
+    pub const CONTROL_ROOM_DIM_DB: f32 = -18.0;
+
+    /// Linear gain factor corresponding to [`Self::CONTROL_ROOM_DIM_DB`] (`10^(-18/20) ≈ 0.12589`).
+    #[inline]
+    pub fn control_room_dim_gain() -> f32 {
+        10.0f32.powf(Self::CONTROL_ROOM_DIM_DB / 20.0)
+    }
+
+    /// Applies Control Room Mono sum (`0.5 * (L + R)`) and Dim (`-18 dB`) attenuation to a stereo sample pair.
+    #[inline]
+    pub fn process_control_room_sample(&self, left: f32, right: f32) -> (f32, f32) {
+        let (mut l, mut r) = if self.control_room_mono {
+            let mono = 0.5 * (left + right);
+            (mono, mono)
+        } else {
+            (left, right)
+        };
+        if self.control_room_dim {
+            let g = Self::control_room_dim_gain();
+            l *= g;
+            r *= g;
+        }
+        (l, r)
+    }
+
+    /// Applies Control Room Mono sum and Dim (`-18 dB`) attenuation in place to a stereo buffer.
+    pub fn process_control_room_buffer(&self, stereo: &mut [(f32, f32)]) {
+        if !self.control_room_mono && !self.control_room_dim {
+            return;
+        }
+        for frame in stereo.iter_mut() {
+            *frame = self.process_control_room_sample(frame.0, frame.1);
+        }
+    }
+
+    /// Effective linear master monitoring gain after applying Control Room Dim (`-18 dB`).
+    #[inline]
+    pub fn effective_master_gain(&self, master_vol: f32) -> f32 {
+        if self.control_room_dim {
+            master_vol * Self::control_room_dim_gain()
+        } else {
+            master_vol
+        }
+    }
+
     /// A mixer whose hosted plug-ins open in `mode`, with no one-off view chosen yet.
     pub(crate) fn with_plugin_ui(mode: PluginUiMode) -> Self {
         Self {
@@ -268,6 +320,8 @@ impl MixerView {
             scroll_x: 0.0,
             peak_hold: HashMap::new(),
             master_meter: MasterMeterState::default(),
+            control_room_mono: false,
+            control_room_dim: false,
             fx_window: None,
             auto_editor: Default::default(),
             sends_on_faders: None,
@@ -1980,11 +2034,18 @@ pub fn channel_strip(
             None => crate::automation::shown_value(&p.tracks[i], AutoTarget::Volume, beat),
         },
         StripKey::StereoOut => lin_to_db(p.master_vol).max(-60.0),
-        StripKey::Master => 0.0,
+        StripKey::Master => {
+            if v.control_room_dim {
+                MixerView::CONTROL_ROOM_DIM_DB
+            } else {
+                0.0
+            }
+        }
     };
     let peaks = match key {
         StripKey::Track(i) => meters.tracks.get(i).copied().unwrap_or((0.0, 0.0)),
-        _ => meters.master,
+        StripKey::Master => v.process_control_room_sample(meters.master.0, meters.master.1),
+        StripKey::StereoOut => meters.master,
     };
     let hold = v.peak_hold.entry(key).or_insert(0.0);
     *hold = hold.max(peaks.0.max(peaks.1));
@@ -2138,14 +2199,39 @@ pub fn channel_strip(
                 }
             }
         }
-        _ => {
+        StripKey::Master => {
+            let bw = (inner_w - 4.0) / 2.0;
+            let mono_r = Rect::from_min_size(pos2(sx, by), vec2(bw, 16.0));
+            let dim_r = Rect::from_min_size(pos2(sx + bw + 4.0, by), vec2(bw, 16.0));
+            if small_button(
+                ui,
+                g,
+                mono_r,
+                id(ns, (key, "cr_mono")),
+                "Mono",
+                v.control_room_mono,
+                CR_MONO_ON,
+            ) {
+                v.control_room_mono = !v.control_room_mono;
+            }
+            if small_button(
+                ui,
+                g,
+                dim_r,
+                id(ns, (key, "cr_dim")),
+                "Dim",
+                v.control_room_dim,
+                CR_DIM_ON,
+            ) {
+                v.control_room_dim = !v.control_room_dim;
+            }
+        }
+        StripKey::StereoOut => {
             let bw = (inner_w - 6.0) / 2.0;
             let m_r = Rect::from_min_size(pos2(sx, by), vec2(bw, 16.0));
             let s_r = Rect::from_min_size(pos2(sx + bw + 6.0, by), vec2(bw, 16.0));
             slot(g, m_r, "M", SLOT_GRAY, TEXT_DIM);
-            if key == StripKey::StereoOut {
-                slot(g, s_r, tr("Bnc"), SLOT_GRAY, TEXT_DIM);
-            }
+            slot(g, s_r, tr("Bnc"), SLOT_GRAY, TEXT_DIM);
         }
     }
 
@@ -3050,7 +3136,8 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
     toolbar(ui, p, s, bar);
     let v = &mut s.mixer;
     let dt = ui.ctx().input(|i| i.stable_dt);
-    v.master_meter.update(meters.master, dt);
+    let cr_master = v.process_control_room_sample(meters.master.0, meters.master.1);
+    v.master_meter.update(cr_master, dt);
 
     let body = Rect::from_min_max(pos2(area.left(), bar.bottom()), area.max);
     let labels = Rect::from_min_max(body.min, pos2(body.left() + LABEL_W, body.bottom()));
@@ -3691,5 +3778,76 @@ mod tests {
         }
         assert!(s.mixer.master_meter.peak_hold_db().is_some());
         assert!(s.mixer.master_meter.stereo_balance() < 0.0);
+    }
+
+    #[test]
+    fn control_room_mono_and_dim_dsp_and_master_strip_toggles() {
+        let mut mv = MixerView::unconfigured();
+        assert!(!mv.control_room_mono);
+        assert!(!mv.control_room_dim);
+
+        // Pass-through when both off.
+        assert_eq!(mv.process_control_room_sample(0.8, 0.2), (0.8, 0.2));
+        assert!((mv.effective_master_gain(1.0) - 1.0).abs() < 1e-6);
+
+        // Mono sums L and R equally: 0.5 * (0.8 + 0.2) = 0.5.
+        mv.control_room_mono = true;
+        let (ml, mr) = mv.process_control_room_sample(0.8, 0.2);
+        assert!((ml - 0.5).abs() < 1e-6);
+        assert!((mr - 0.5).abs() < 1e-6);
+
+        // Dim attenuates by -18 dB (~0.12589254 linear).
+        mv.control_room_dim = true;
+        let expected_dim = 10.0f32.powf(-18.0 / 20.0);
+        assert!((MixerView::control_room_dim_gain() - expected_dim).abs() < 1e-6);
+        assert!((mv.effective_master_gain(1.0) - expected_dim).abs() < 1e-6);
+
+        let mut buf = vec![(0.8, 0.2), (1.0, -1.0)];
+        mv.process_control_room_buffer(&mut buf);
+        assert!((buf[0].0 - 0.5 * expected_dim).abs() < 1e-6);
+        assert!((buf[0].1 - 0.5 * expected_dim).abs() < 1e-6);
+        // Opposite polarity cancels to 0 in mono sum.
+        assert!(buf[1].0.abs() < 1e-6);
+        assert!(buf[1].1.abs() < 1e-6);
+
+        // Verify clicking Mono and Dim toggles on the Master Strip in the Mixer UI.
+        let mut h = crate::ui_test::Harness::new(1400.0, 700.0);
+        let mut s = UiState::new();
+        let mut p = mixer_project();
+        let meters = Meters {
+            master: (0.8, 0.2),
+            ..Meters::default()
+        };
+        h.frame(vec![], |ui| show(ui, &mut p, &mut s, &meters));
+
+        // Master strip is the last strip in `strip_keys`.
+        let keys = strip_keys(&p, &s.mixer);
+        let master_idx = keys.iter().position(|k| *k == StripKey::Master).unwrap();
+        let strip_w = 80.0;
+        let sx = LABEL_W + master_idx as f32 * (strip_w + GAP) + 4.0;
+        let inner_w = strip_w - 8.0;
+        let bw = (inner_w - 4.0) / 2.0;
+        let by = (700.0 - 2.0) - 22.0 - 22.0;
+        let mono_center = pos2(sx + bw * 0.5, by + 8.0);
+        let dim_center = pos2(sx + bw + 4.0 + bw * 0.5, by + 8.0);
+
+        h.click(mono_center, |ui| show(ui, &mut p, &mut s, &meters));
+        assert!(s.mixer.control_room_mono, "clicking Mono toggles control_room_mono");
+        assert!(!s.mixer.control_room_dim);
+
+        h.click(dim_center, |ui| show(ui, &mut p, &mut s, &meters));
+        assert!(s.mixer.control_room_dim, "clicking Dim toggles control_room_dim");
+
+        // Feed frames with both Mono + Dim active: meter balance should center at 0.0 and peak should be dimmed by -18 dB.
+        s.mixer.master_meter.reset_peak();
+        for _ in 0..8 {
+            h.frame(vec![], |ui| show(ui, &mut p, &mut s, &meters));
+        }
+        let pk_db = s.mixer.master_meter.peak_hold_db().unwrap();
+        let expected_pk_db = lin_to_db(0.5 * expected_dim);
+        assert!(
+            (pk_db - expected_pk_db).abs() < 0.1,
+            "dimmed mono peak expected {expected_pk_db:.2} dB, got {pk_db:.2} dB"
+        );
     }
 }

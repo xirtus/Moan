@@ -27,6 +27,22 @@
 //! [`MAX_SEMITONES`] semitones; further shifts are refused with [`Error::ShiftRange`] because
 //! the stretch-then-resample pair would ask for an absurd intermediate length.
 
+pub mod audiosnap;
+pub mod declick;
+pub mod elastic;
+pub mod paulstretch;
+pub mod poly_midi;
+pub mod spectral_repair;
+pub use audiosnap::{detect_group_transients, quantize_group_phase_locked};
+pub use declick::{repair_clicks, repair_clips};
+pub use elastic::{
+    stretch_transient_locked, ElasticWarp, MAX_PITCH_SEMITONES, MAX_TIME_RATIO,
+    MIN_PITCH_SEMITONES, MIN_TIME_RATIO,
+};
+pub use paulstretch::{paulstretch, MAX_PAULSTRETCH_FACTOR, MIN_PAULSTRETCH_FACTOR};
+pub use poly_midi::{extract_polyphonic_notes, DetectedNote};
+pub use spectral_repair::{remove_hum_harmonics, spectral_attenuate_box};
+
 use std::f64::consts::TAU;
 
 /// The longest analysis frame, in frames per channel. Short inputs use a smaller window.

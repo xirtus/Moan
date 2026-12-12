@@ -18,6 +18,144 @@ use prowave_engine::{AudioFile, FlexMode, PitchShift, TempoMap, WarpPoint};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
+/// Melodyne-class per-region vocal sculpt controls: pitch-center correction, slow pitch-drift
+/// scaling, natural vibrato-depth scaling, and formant-locked shift.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VocalSculptParams {
+    /// Pitch-center correction amount in `[0.0, 1.0]` (`0.0` = original, `1.0` = full snap).
+    pub center_correction: f32,
+    /// Slow pitch-drift scale (`0.0` = flatten drift, `1.0` = preserve drift, up to `2.0`).
+    pub drift_scale: f32,
+    /// Vibrato modulation scale (`0.0` = flatten vibrato, `1.0` = preserve natural vibrato, up to `2.0`).
+    pub vibrato_scale: f32,
+    /// Independent formant-envelope shift in semitones (`-12.0..=+12.0`).
+    pub formant_shift_semitones: f32,
+}
+
+impl Default for VocalSculptParams {
+    fn default() -> Self {
+        Self {
+            center_correction: 0.0,
+            drift_scale: 1.0,
+            vibrato_scale: 1.0,
+            formant_shift_semitones: 0.0,
+        }
+    }
+}
+
+impl VocalSculptParams {
+    /// Returns true when every sculpt parameter is at its transparent identity value.
+    pub fn is_neutral(&self) -> bool {
+        self.center_correction.abs() < 1e-4
+            && (self.drift_scale - 1.0).abs() < 1e-4
+            && (self.vibrato_scale - 1.0).abs() < 1e-4
+            && self.formant_shift_semitones.abs() < 1e-4
+    }
+
+    /// Clamps all sculpt parameters to valid studio ranges.
+    pub fn clamped(self) -> Self {
+        Self {
+            center_correction: if self.center_correction.is_finite() {
+                self.center_correction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            drift_scale: if self.drift_scale.is_finite() {
+                self.drift_scale.clamp(0.0, 2.0)
+            } else {
+                1.0
+            },
+            vibrato_scale: if self.vibrato_scale.is_finite() {
+                self.vibrato_scale.clamp(0.0, 2.0)
+            } else {
+                1.0
+            },
+            formant_shift_semitones: if self.formant_shift_semitones.is_finite() {
+                self.formant_shift_semitones.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Applies Melodyne-class vocal sculpting using `prowave_engine::flex::sculpt_pitch_contour`
+/// (separating center/drift/vibrato) and `prowave_engine::flex::pitch_shift_formant_locked`
+/// (preserving natural vocal tract formants and sibilance).
+///
+/// Returns `(sculpted_contour_cents, formant_shifted_mono_audio)`.
+pub fn apply_vocal_sculpt(
+    contour_cents: &[f32],
+    frame_hz: f32,
+    audio_mono: &[f32],
+    sample_rate: f32,
+    pitch_shift_semitones: f32,
+    params: VocalSculptParams,
+) -> (Vec<f32>, Vec<f32>) {
+    let p = params.clamped();
+    let sculpted_contour = prowave_engine::flex::sculpt_pitch_contour(
+        contour_cents,
+        frame_hz,
+        p.center_correction,
+        p.drift_scale,
+        p.vibrato_scale,
+    );
+    let shifted_audio = prowave_engine::flex::pitch_shift_formant_locked(
+        audio_mono,
+        sample_rate,
+        pitch_shift_semitones,
+        p.formant_shift_semitones,
+    );
+    (sculpted_contour, shifted_audio)
+}
+
+/// Renders the Flex Pitch Vocal Sculpt controls (Center, Drift, Vibrato, Formant Shift)
+/// inside the Flex Pitch inspector panel. Returns `true` if any parameter was edited.
+pub fn show_vocal_sculpt_inspector(ui: &mut egui::Ui, params: &mut VocalSculptParams) -> bool {
+    let mut changed = false;
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            ui.strong("Flex Pitch — Vocal Sculpt");
+            if ui.small_button("Reset").clicked() && !params.is_neutral() {
+                *params = VocalSculptParams::default();
+                changed = true;
+            }
+        });
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut params.center_correction, 0.0..=1.0)
+                    .text("Pitch Center")
+                    .fixed_decimals(2),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut params.drift_scale, 0.0..=2.0)
+                    .text("Pitch Drift")
+                    .fixed_decimals(2),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut params.vibrato_scale, 0.0..=2.0)
+                    .text("Vibrato")
+                    .fixed_decimals(2),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut params.formant_shift_semitones, -12.0..=12.0)
+                    .text("Formant (st)")
+                    .fixed_decimals(1),
+            )
+            .changed();
+    });
+    if changed {
+        *params = params.clamped();
+    }
+    changed
+}
+
 /// The Flex edit of an audio region.
 #[derive(Clone, Debug)]
 pub struct FlexEdit {
@@ -27,6 +165,8 @@ pub struct FlexEdit {
     pub markers: Vec<WarpPoint>,
     /// Flex Pitch: stretches of the result (seconds from the region's start) moved in pitch.
     pub pitch: Vec<PitchShift>,
+    /// Melodyne-class vocal sculpt controls (center, drift, vibrato, formant shift).
+    pub vocal_sculpt: VocalSculptParams,
     /// The recording the edit starts from (the region's `file` is the result).
     pub original: AudioFile,
     /// The [`FlexEdit::fingerprint`] the region's `file` was made for (0: not made yet).
@@ -39,6 +179,7 @@ impl FlexEdit {
             mode,
             markers: Vec::new(),
             pitch: Vec::new(),
+            vocal_sculpt: VocalSculptParams::default(),
             original,
             rendered: 0,
         }
@@ -73,6 +214,13 @@ impl FlexEdit {
             mix(p.end.to_bits());
             mix(u64::from(p.semitones.to_bits()));
         }
+        if !self.vocal_sculpt.is_neutral() {
+            mix(0x5c01);
+            mix(u64::from(self.vocal_sculpt.center_correction.to_bits()));
+            mix(u64::from(self.vocal_sculpt.drift_scale.to_bits()));
+            mix(u64::from(self.vocal_sculpt.vibrato_scale.to_bits()));
+            mix(u64::from(self.vocal_sculpt.formant_shift_semitones.to_bits()));
+        }
         h.max(1)
     }
 
@@ -88,7 +236,7 @@ impl FlexEdit {
 
     /// Nothing is moved: the region plays the recording itself.
     pub fn is_neutral(&self) -> bool {
-        self.markers.is_empty() && self.pitch.is_empty()
+        self.markers.is_empty() && self.pitch.is_empty() && self.vocal_sculpt.is_neutral()
     }
 
     /// Where moment `src` of the recording plays, in seconds from the region's start.
@@ -784,7 +932,27 @@ fn render(edit: &FlexEdit, fingerprint: u64) -> Result<AudioFile, String> {
         };
         prowave_engine::shift_pitch(&timed, sr, &edit.pitch, mode)
     };
-    prowave_engine::write_wav(&path, &pitched, sr).map_err(|e| e.to_string())?;
+    let final_audio = if edit.vocal_sculpt.formant_shift_semitones.abs() > 1e-4 {
+        let frames = pitched.len() / 2;
+        let mut l = Vec::with_capacity(frames);
+        let mut r = Vec::with_capacity(frames);
+        for lr in pitched.chunks_exact(2) {
+            l.push(lr[0]);
+            r.push(lr[1]);
+        }
+        let fs = edit.vocal_sculpt.clamped().formant_shift_semitones;
+        let sl = prowave_engine::flex::pitch_shift_formant_locked(&l, sr as f32, 0.0, fs);
+        let sr_ch = prowave_engine::flex::pitch_shift_formant_locked(&r, sr as f32, 0.0, fs);
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..sl.len().min(sr_ch.len()) {
+            out.push(sl[i]);
+            out.push(sr_ch[i]);
+        }
+        out
+    } else {
+        pitched
+    };
+    prowave_engine::write_wav(&path, &final_audio, sr).map_err(|e| e.to_string())?;
     AudioFile::open(&path).map_err(|e| e.to_string())
 }
 
@@ -1199,5 +1367,70 @@ mod tests {
         settle(&mut q, &mut s);
         assert!(q.tracks[t].regions.is_empty());
         settle(&mut p, &mut s);
+    }
+
+    #[test]
+    fn vocal_sculpt_tightens_drift_preserves_vibrato_and_formant_locks_shift() {
+        let frame_hz = 100.0f32;
+        let n = 400; // 4.0 s contour
+        let mut true_drift = Vec::with_capacity(n);
+        let mut true_vibrato = Vec::with_capacity(n);
+        let mut contour = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / frame_hz;
+            let drift = 45.0 * (2.0 * std::f32::consts::PI * 0.35 * t).sin();
+            let vib = 25.0 * (2.0 * std::f32::consts::PI * 5.5 * t).sin();
+            true_drift.push(drift);
+            true_vibrato.push(vib);
+            contour.push(20.0 + drift + vib);
+        }
+
+        // Synthesize a 0.6 s harmonic vocal carrier at 220 Hz.
+        let sr = 44_100.0f32;
+        let audio_len = (0.6 * sr) as usize;
+        let audio: Vec<f32> = (0..audio_len)
+            .map(|i| {
+                let t = i as f32 / sr;
+                0.55 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                    + 0.30 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.15 * (2.0 * std::f32::consts::PI * 660.0 * t).sin()
+            })
+            .collect();
+
+        let params = VocalSculptParams {
+            center_correction: 1.0,
+            drift_scale: 0.0,
+            vibrato_scale: 1.0,
+            formant_shift_semitones: 1.5,
+        };
+        let (sculpted, shifted) = apply_vocal_sculpt(&contour, frame_hz, &audio, sr, 3.0, params);
+
+        assert_eq!(sculpted.len(), n);
+        let parts = prowave_engine::flex::decompose_pitch_contour(&sculpted, frame_hz);
+        let rms = |v: &[f32]| -> f32 {
+            (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt()
+        };
+        let drift_reduction = 1.0 - (rms(&parts.drift_cents) / rms(&true_drift));
+        assert!(
+            drift_reduction > 0.80,
+            "drift must tighten by >80%, got {:.1}%",
+            drift_reduction * 100.0
+        );
+        let vib_ratio = rms(&parts.vibrato_cents) / rms(&true_vibrato);
+        assert!(
+            (0.75..=1.25).contains(&vib_ratio),
+            "natural vibrato must be preserved (ratio={vib_ratio:.2})"
+        );
+
+        assert_eq!(shifted.len(), audio.len());
+        assert!(shifted.iter().all(|s| s.is_finite() && s.abs() <= 2.0));
+        assert!(rms(&shifted) > 0.1, "shifted audio must retain energy");
+
+        // Verify the Flex Pitch Vocal Sculpt inspector UI renders without panicking.
+        let mut h = crate::ui_test::Harness::new(400.0, 260.0);
+        let mut ui_params = params;
+        h.frame(vec![], |ui| {
+            let _ = show_vocal_sculpt_inspector(ui, &mut ui_params);
+        });
     }
 }

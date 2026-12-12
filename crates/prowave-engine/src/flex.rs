@@ -549,6 +549,470 @@ pub fn detect_notes(mono: &[f32], sample_rate: u32, onsets: &[f64]) -> Vec<Detec
     notes
 }
 
+// ------------------------------------------------------------------ Melodyne-class vocal tuning
+
+/// In-place radix-2 Cooley-Tukey FFT (`inverse = false`) or IFFT (`inverse = true`).
+#[allow(dead_code)]
+fn fft_in_place(re: &mut [f32], im: &mut [f32], inverse: bool) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0f32 } else { -1.0f32 };
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle = sign * std::f32::consts::TAU / len as f32;
+        let wlen_re = angle.cos();
+        let wlen_im = angle.sin();
+        let mut i = 0;
+        while i < n {
+            let mut w_re = 1.0f32;
+            let mut w_im = 0.0f32;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_w_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_w_re;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / n as f32;
+        for i in 0..n {
+            re[i] *= inv_n;
+            im[i] *= inv_n;
+        }
+    }
+}
+
+/// Detects unvoiced consonants (`s/t/k/f/sh/ch`) and breath frames using zero-crossing rate
+/// (ZCR) and high-frequency energy ratio (`> 4 kHz` vs total AC spectral energy).
+///
+/// Unvoiced frames should bypass pitch shifting so sibilance and breath transients stay crisp.
+#[allow(dead_code)]
+pub fn is_unvoiced_frame(frame: &[f32], sample_rate: f32) -> bool {
+    let n = frame.len();
+    if n < 4 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return false;
+    }
+    let mut energy = 0.0f32;
+    let mut crossings = 0usize;
+    let mut prev = if frame[0].is_finite() { frame[0] } else { 0.0 };
+    energy += prev * prev;
+    for &raw in &frame[1..] {
+        let cur = if raw.is_finite() { raw } else { 0.0 };
+        energy += cur * cur;
+        if (prev >= 0.0) != (cur >= 0.0) {
+            crossings += 1;
+        }
+        prev = cur;
+    }
+    let mean_energy = energy / n as f32;
+    if mean_energy < 1e-10 {
+        return false;
+    }
+
+    let zcr_hz = (crossings as f32 / (n - 1) as f32) * (sample_rate * 0.5);
+
+    // Hann-windowed FFT to measure > 4 kHz energy vs total AC energy.
+    let n_fft = n.next_power_of_two().clamp(64, 4096);
+    let take = n.min(n_fft);
+    let mut re = vec![0.0f32; n_fft];
+    let mut im = vec![0.0f32; n_fft];
+    let denom = (take.saturating_sub(1)).max(1) as f32;
+    for i in 0..take {
+        let s = if frame[i].is_finite() { frame[i] } else { 0.0 };
+        let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / denom).cos();
+        re[i] = s * w;
+    }
+    fft_in_place(&mut re, &mut im, false);
+
+    let nyquist_bin = n_fft / 2;
+    let bin_hz = sample_rate / n_fft as f32;
+    let cutoff_bin = ((4000.0 / bin_hz).ceil() as usize).clamp(1, nyquist_bin + 1);
+    let mut total_spec = 0.0f32;
+    let mut hf_spec = 0.0f32;
+    for k in 1..=nyquist_bin {
+        let p = re[k] * re[k] + im[k] * im[k];
+        total_spec += p;
+        if k >= cutoff_bin {
+            hf_spec += p;
+        }
+    }
+    let hf_ratio = if total_spec > 1e-12 {
+        hf_spec / total_spec
+    } else {
+        0.0
+    };
+
+    (hf_ratio > 0.45 && zcr_hz > 2500.0)
+        || hf_ratio > 0.65
+        || (zcr_hz > 4500.0 && hf_ratio > 0.25)
+}
+
+/// Decomposed vocal pitch contour in cents: mean pitch center, slow drift (`< 2.5 Hz`),
+/// and natural vibrato (`4.0–8.0 Hz`).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PitchContourParts {
+    pub center_cents: f32,
+    pub drift_cents: Vec<f32>,
+    pub vibrato_cents: Vec<f32>,
+}
+
+/// Zero-phase forward-backward 2nd-order Butterworth low-pass filter with odd-symmetric
+/// boundary reflection so linear pitch drifts have minimal edge distortion.
+#[allow(dead_code)]
+fn zero_phase_lowpass(signal: &[f32], fs: f32, fc: f32) -> Vec<f32> {
+    let n = signal.len();
+    if n <= 2 || !fs.is_finite() || fs <= 0.0 || !fc.is_finite() || fc <= 0.0 {
+        return signal.to_vec();
+    }
+    let fs64 = f64::from(fs);
+    let fc64 = f64::from(fc).clamp(0.01, 0.45 * fs64);
+    let w0 = std::f64::consts::TAU * fc64 / fs64;
+    let cos_w0 = w0.cos();
+    let sin_w0 = w0.sin();
+    let alpha = sin_w0 * std::f64::consts::FRAC_1_SQRT_2;
+    let a0 = 1.0 + alpha;
+    let b0 = ((1.0 - cos_w0) * 0.5) / a0;
+    let b1 = (1.0 - cos_w0) / a0;
+    let b2 = b0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha) / a0;
+
+    let pad = ((fs64 / fc64).round() as usize * 2)
+        .min(n - 1)
+        .min(256);
+    let mut buf = Vec::with_capacity(n + 2 * pad);
+    let first = f64::from(signal[0]);
+    for k in (1..=pad).rev() {
+        buf.push(2.0 * first - f64::from(signal[k]));
+    }
+    for &x in signal {
+        buf.push(f64::from(x));
+    }
+    let last = f64::from(signal[n - 1]);
+    for k in 1..=pad {
+        buf.push(2.0 * last - f64::from(signal[n - 1 - k]));
+    }
+
+    let filter_pass = |data: &mut [f64]| {
+        let init = data[0];
+        let (mut x1, mut x2) = (init, init);
+        let (mut y1, mut y2) = (init, init);
+        for v in data.iter_mut() {
+            let x0 = *v;
+            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+            *v = y0;
+        }
+    };
+
+    filter_pass(&mut buf);
+    buf.reverse();
+    filter_pass(&mut buf);
+    buf.reverse();
+
+    buf[pad..pad + n].iter().map(|&v| v as f32).collect()
+}
+
+/// Separates a note's pitch contour (in cents) into its mean `center_cents`, slow `< 2.5 Hz`
+/// `drift_cents`, and `4.0–8.0 Hz` `vibrato_cents`.
+#[allow(dead_code)]
+pub fn decompose_pitch_contour(cents: &[f32], frame_hz: f32) -> PitchContourParts {
+    let n = cents.len();
+    if n == 0 {
+        return PitchContourParts {
+            center_cents: 0.0,
+            drift_cents: Vec::new(),
+            vibrato_cents: Vec::new(),
+        };
+    }
+    let clean: Vec<f32> = cents
+        .iter()
+        .map(|&x| if x.is_finite() { x } else { 0.0 })
+        .collect();
+    let center_cents = clean.iter().sum::<f32>() / n as f32;
+    let centered: Vec<f32> = clean.iter().map(|&x| x - center_cents).collect();
+
+    if !frame_hz.is_finite() || frame_hz <= 0.0 || n <= 2 {
+        return PitchContourParts {
+            center_cents,
+            drift_cents: vec![0.0; n],
+            vibrato_cents: vec![0.0; n],
+        };
+    }
+
+    // Slow drift (< 2.5 Hz, 4th-order zero-phase Butterworth at 2.2 Hz).
+    let drift_cents = zero_phase_lowpass(&centered, frame_hz, 2.2);
+
+    // Band-limited vibrato (4.0–8.0 Hz passband: drift removed, then low-passed at 11.0 Hz).
+    let after_drift: Vec<f32> = centered
+        .iter()
+        .zip(&drift_cents)
+        .map(|(c, d)| c - d)
+        .collect();
+    let vibrato_cents = zero_phase_lowpass(&after_drift, frame_hz, 11.0);
+
+    PitchContourParts {
+        center_cents,
+        drift_cents,
+        vibrato_cents,
+    }
+}
+
+/// Sculpts a pitch contour independently by pitch center correction (`0.0` = original center,
+/// `1.0` = centered at `0` cents), drift scale (`0.0` = flat drift, `1.0` = original drift),
+/// and vibrato scale (`1.0` = natural vibrato 100% intact, `0.0` = flattened vibrato).
+#[allow(dead_code)]
+pub fn sculpt_pitch_contour(
+    cents: &[f32],
+    frame_hz: f32,
+    center_correction: f32,
+    drift_scale: f32,
+    vibrato_scale: f32,
+) -> Vec<f32> {
+    if cents.is_empty() {
+        return Vec::new();
+    }
+    let parts = decompose_pitch_contour(cents, frame_hz);
+    let cc = if center_correction.is_finite() {
+        center_correction
+    } else {
+        0.0
+    };
+    let ds = if drift_scale.is_finite() {
+        drift_scale
+    } else {
+        1.0
+    };
+    let vs = if vibrato_scale.is_finite() {
+        vibrato_scale
+    } else {
+        1.0
+    };
+    let new_center = parts.center_cents * (1.0 - cc);
+    cents
+        .iter()
+        .enumerate()
+        .map(|(i, &raw)| {
+            let x = if raw.is_finite() { raw } else { 0.0 };
+            let residual = (x - parts.center_cents) - parts.drift_cents[i] - parts.vibrato_cents[i];
+            new_center
+                + parts.drift_cents[i] * ds
+                + (parts.vibrato_cents[i] + residual) * vs
+        })
+        .collect()
+}
+
+/// Computes the smooth log-magnitude spectral envelope of a Hann-windowed FFT spectrum
+/// via real-cepstrum liftering.
+#[allow(dead_code)]
+fn cepstral_log_envelope(re: &[f32], im: &[f32], sample_rate: f32) -> Vec<f32> {
+    let n_fft = re.len();
+    let nyquist = n_fft / 2;
+    let mut cep_re = vec![0.0f32; n_fft];
+    let mut cep_im = vec![0.0f32; n_fft];
+    for k in 0..=nyquist {
+        let mag = (re[k] * re[k] + im[k] * im[k]).sqrt();
+        let lm = (mag + 1e-6).ln();
+        cep_re[k] = lm;
+        if k > 0 && k < nyquist {
+            cep_re[n_fft - k] = lm;
+        }
+    }
+    fft_in_place(&mut cep_re, &mut cep_im, true);
+
+    // Lifter low quefrencies (vocal-tract formants) with a smooth raised-cosine roll-off.
+    let q_max = ((sample_rate / 700.0).round() as usize).clamp(8, (nyquist / 4).max(8));
+    let mut liftered_re = vec![0.0f32; n_fft];
+    let mut liftered_im = vec![0.0f32; n_fft];
+    liftered_re[0] = cep_re[0];
+    for q in 1..q_max {
+        let w = 0.5 + 0.5 * (std::f32::consts::PI * q as f32 / q_max as f32).cos();
+        liftered_re[q] = cep_re[q] * w;
+        liftered_re[n_fft - q] = cep_re[n_fft - q] * w;
+    }
+    fft_in_place(&mut liftered_re, &mut liftered_im, false);
+    liftered_re[..=nyquist].to_vec()
+}
+
+/// Formant-preserving mono pitch shifter with unvoiced sibilance/breath bypass.
+///
+/// Unvoiced frames detected by [`is_unvoiced_frame`] pass through untouched so sibilants and
+/// breaths keep their natural energy without metallic distortion, while voiced frames are
+/// pitch-shifted by `semitones` and compensated with a cepstral spectral-envelope formant lock
+/// (shifted independently by `formant_shift_semitones`).
+#[allow(dead_code)]
+pub fn pitch_shift_formant_locked(
+    input: &[f32],
+    sample_rate: f32,
+    semitones: f32,
+    formant_shift_semitones: f32,
+) -> Vec<f32> {
+    let len = input.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let clean: Vec<f32> = input
+        .iter()
+        .map(|&x| if x.is_finite() { x } else { 0.0 })
+        .collect();
+    if !sample_rate.is_finite() || sample_rate <= 0.0 || !semitones.is_finite() {
+        return clean;
+    }
+    let semis = semitones.clamp(-24.0, 24.0);
+    let formant_semis = if formant_shift_semitones.is_finite() {
+        formant_shift_semitones.clamp(-12.0, 12.0)
+    } else {
+        0.0
+    };
+    if semis.abs() < 1e-4 && formant_semis.abs() < 1e-4 {
+        return clean;
+    }
+
+    // 1. Pitch-shift mono audio via WSOLA + resampling.
+    let shifted: Vec<f32> = if semis.abs() >= 1e-4 {
+        let mut stereo = Vec::with_capacity(len * 2);
+        for &s in &clean {
+            stereo.push(s);
+            stereo.push(s);
+        }
+        let sr = f64::from(sample_rate);
+        let factor = 2f64.powf(f64::from(semis) / 12.0);
+        let stretched_frames = ((len as f64 * factor).round() as usize).max(1);
+        let stretched = wsola(&stereo, sr, stretched_frames, FlexMode::Monophonic, |t| {
+            t / factor
+        });
+        (0..len)
+            .map(|j| frame_lerp(&stretched, j as f64 * factor).0)
+            .collect()
+    } else {
+        clean.clone()
+    };
+
+    // 2. STFT overlap-add with unvoiced bypass & cepstral formant envelope locking.
+    let n_fft = 1024usize;
+    let hop = n_fft / 4;
+    let pad = n_fft / 2;
+    let nyquist = n_fft / 2;
+    let formant_ratio = 2f32.powf(formant_semis / 12.0);
+
+    let hann: Vec<f32> = (0..n_fft)
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n_fft as f32).cos())
+        .collect();
+
+    let padded_len = len + 2 * pad;
+    let mut pad_src = vec![0.0f32; padded_len];
+    let mut pad_sh = vec![0.0f32; padded_len];
+    pad_src[pad..pad + len].copy_from_slice(&clean);
+    pad_sh[pad..pad + len].copy_from_slice(&shifted);
+
+    let mut out = vec![0.0f32; padded_len + n_fft];
+    let mut norm = vec![0.0f32; padded_len + n_fft];
+
+    let mut src_re = vec![0.0f32; n_fft];
+    let mut src_im = vec![0.0f32; n_fft];
+    let mut sh_re = vec![0.0f32; n_fft];
+    let mut sh_im = vec![0.0f32; n_fft];
+
+    let mut pos = 0usize;
+    while pos + n_fft <= padded_len + hop {
+        let end = (pos + n_fft).min(padded_len);
+        let avail = end.saturating_sub(pos);
+        if avail == 0 {
+            break;
+        }
+        let src_slice = &pad_src[pos..end];
+        let sh_slice = &pad_sh[pos..end];
+
+        if is_unvoiced_frame(src_slice, sample_rate) {
+            // Bypass pitch shift on unvoiced sibilants/breaths with exact COLA windowing.
+            for i in 0..avail {
+                let w2 = hann[i] * hann[i];
+                out[pos + i] += src_slice[i] * w2;
+                norm[pos + i] += w2;
+            }
+        } else {
+            src_re.fill(0.0);
+            src_im.fill(0.0);
+            sh_re.fill(0.0);
+            sh_im.fill(0.0);
+            for i in 0..avail {
+                let w = hann[i];
+                src_re[i] = src_slice[i] * w;
+                sh_re[i] = sh_slice[i] * w;
+            }
+            fft_in_place(&mut src_re, &mut src_im, false);
+            fft_in_place(&mut sh_re, &mut sh_im, false);
+
+            let env_src = cepstral_log_envelope(&src_re, &src_im, sample_rate);
+            let env_sh = cepstral_log_envelope(&sh_re, &sh_im, sample_rate);
+
+            for k in 0..=nyquist {
+                let src_bin = (k as f32 / formant_ratio).clamp(0.0, nyquist as f32);
+                let b0 = (src_bin.floor() as usize).min(nyquist);
+                let b1 = (b0 + 1).min(nyquist);
+                let frac = src_bin - b0 as f32;
+                let target_env = env_src[b0] + (env_src[b1] - env_src[b0]) * frac;
+                let gain = (target_env - env_sh[k]).clamp(-1.8, 1.8).exp();
+                sh_re[k] *= gain;
+                sh_im[k] *= gain;
+                if k > 0 && k < nyquist {
+                    sh_re[n_fft - k] *= gain;
+                    sh_im[n_fft - k] *= gain;
+                }
+            }
+
+            fft_in_place(&mut sh_re, &mut sh_im, true);
+
+            for i in 0..avail {
+                let w = hann[i];
+                out[pos + i] += sh_re[i] * w;
+                norm[pos + i] += w * w;
+            }
+        }
+        pos += hop;
+    }
+
+    let mut result = Vec::with_capacity(len);
+    for i in 0..len {
+        let n_val = norm[pad + i];
+        let v = if n_val > 1e-6 {
+            out[pad + i] / n_val
+        } else {
+            clean[i]
+        };
+        result.push(if v.is_finite() { v.clamp(-2.0, 2.0) } else { 0.0 });
+    }
+    result
+}
+
 // ------------------------------------------------------------------ writing
 
 /// Writes interleaved stereo as a 32-bit float WAV.
@@ -879,5 +1343,206 @@ mod tests {
         let back = f.read_stereo().unwrap();
         assert_eq!(back.len(), s.len());
         assert!(back.iter().zip(&s).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+
+    /// Deterministic high-passed white noise burst (> `cutoff_hz`), modelling an unvoiced sibilant.
+    fn highpass_noise(len: usize, sr: f32, cutoff_hz: f32, amp: f32) -> Vec<f32> {
+        let mut state: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut white = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = ((state >> 40) as f32 / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+            white.push(u * amp);
+        }
+        // 2nd-order Butterworth high-pass filter.
+        let w0 = std::f64::consts::TAU * f64::from(cutoff_hz) / f64::from(sr);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 * std::f64::consts::FRAC_1_SQRT_2;
+        let a0 = 1.0 + alpha;
+        let b0 = ((1.0 + cos_w0) * 0.5) / a0;
+        let b1 = -(1.0 + cos_w0) / a0;
+        let b2 = b0;
+        let a1 = (-2.0 * cos_w0) / a0;
+        let a2 = (1.0 - alpha) / a0;
+
+        let mut out = Vec::with_capacity(len);
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for &s in &white {
+            let x0 = f64::from(s);
+            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+            out.push(y0 as f32);
+        }
+        out
+    }
+
+    fn rms(xs: &[f32]) -> f32 {
+        if xs.is_empty() {
+            return 0.0;
+        }
+        (xs.iter().map(|x| x * x).sum::<f32>() / xs.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn unvoiced_guard_distinguishes_voiced_tones_from_sibilant_noise() {
+        let sr = SR as f32;
+        let n = 1024usize;
+        // Pure 220 Hz sine -> voiced (false).
+        let sine220: Vec<f32> = (0..n)
+            .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / sr).sin() * 0.5)
+            .collect();
+        assert!(
+            !is_unvoiced_frame(&sine220, sr),
+            "220 Hz sine must be classified as voiced"
+        );
+
+        // Pure 220 Hz sawtooth -> voiced (false).
+        let saw220: Vec<f32> = (0..n)
+            .map(|i| {
+                let phase = (220.0 * i as f32 / sr).fract();
+                (2.0 * phase - 1.0) * 0.5
+            })
+            .collect();
+        assert!(
+            !is_unvoiced_frame(&saw220, sr),
+            "220 Hz sawtooth must be classified as voiced"
+        );
+
+        // High-passed noise burst (> 5 kHz) -> unvoiced (true).
+        let sibilant = highpass_noise(n, sr, 5500.0, 0.5);
+        assert!(
+            is_unvoiced_frame(&sibilant, sr),
+            "> 5 kHz noise burst must be classified as unvoiced"
+        );
+
+        // Silence -> false.
+        assert!(!is_unvoiced_frame(&vec![0.0; n], sr));
+    }
+
+    #[test]
+    fn contour_decomposition_and_sculpting_preserves_vibrato_while_removing_drift() {
+        let frame_hz = 100.0f32;
+        let n = 200usize; // 2.0 seconds of a sung 220 Hz note contour in cents
+        let center_offset = -18.0f32;
+        let mut true_drift = Vec::with_capacity(n);
+        let mut true_vibrato = Vec::with_capacity(n);
+        let mut contour = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / frame_hz;
+            // +25c slow linear drift across the note (-12.5c -> +12.5c)
+            let drift = 25.0 * (i as f32 / (n - 1) as f32 - 0.5);
+            // ±40c 5.5 Hz natural vocal vibrato
+            let vibrato = 40.0 * (std::f32::consts::TAU * 5.5 * t).sin();
+            true_drift.push(drift);
+            true_vibrato.push(vibrato);
+            contour.push(center_offset + drift + vibrato);
+        }
+
+        let parts = decompose_pitch_contour(&contour, frame_hz);
+        assert!(
+            (parts.center_cents - center_offset).abs() < 2.0,
+            "center_cents={}",
+            parts.center_cents
+        );
+
+        // Sculpt: fix pitch center (1.0), flatten drift (0.0), keep natural vibrato (1.0).
+        let sculpted = sculpt_pitch_contour(&contour, frame_hz, 1.0, 0.0, 1.0);
+        assert_eq!(sculpted.len(), n);
+
+        // Re-decompose sculpted contour to measure remaining drift vs preserved vibrato.
+        let sculpted_parts = decompose_pitch_contour(&sculpted, frame_hz);
+        let orig_drift_rms = rms(&true_drift);
+        let rem_drift_rms = rms(&sculpted_parts.drift_cents);
+        let drift_reduction = 1.0 - (rem_drift_rms / orig_drift_rms);
+        assert!(
+            drift_reduction > 0.80,
+            "expected > 80% drift reduction, got {:.1}% (orig_rms={orig_drift_rms:.2}, rem_rms={rem_drift_rms:.2})",
+            drift_reduction * 100.0
+        );
+
+        let orig_vib_rms = rms(&true_vibrato);
+        let sculpted_vib_rms = rms(&sculpted);
+        let vib_retention = sculpted_vib_rms / orig_vib_rms;
+        assert!(
+            vib_retention > 0.85 && vib_retention < 1.15,
+            "expected > 85% vibrato RMS retention, got {:.1}% (orig={orig_vib_rms:.2}, sculpted={sculpted_vib_rms:.2})",
+            vib_retention * 100.0
+        );
+
+        // Identity sculpting (center=0, drift=1, vibrato=1) reproduces input.
+        let identity = sculpt_pitch_contour(&contour, frame_hz, 0.0, 1.0, 1.0);
+        let max_err = contour
+            .iter()
+            .zip(&identity)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(max_err < 1e-4, "identity max_err={max_err}");
+    }
+
+    #[test]
+    fn formant_locked_pitch_shift_shifts_voiced_and_preserves_sibilance() {
+        let sr = SR as f32;
+        let voiced_len = (0.45 * sr) as usize;
+        let sibilant_len = (0.25 * sr) as usize;
+
+        // Voiced 220 Hz vowel-like harmonic tone (fundamental + 2nd + 3rd harmonics).
+        let mut signal = Vec::with_capacity(voiced_len + sibilant_len);
+        for i in 0..voiced_len {
+            let t = i as f32 / sr;
+            let s = 0.35 * (std::f32::consts::TAU * 220.0 * t).sin()
+                + 0.20 * (std::f32::consts::TAU * 440.0 * t).sin()
+                + 0.10 * (std::f32::consts::TAU * 660.0 * t).sin();
+            signal.push(s);
+        }
+        // Append > 5 kHz unvoiced sibilant burst.
+        let sibilant = highpass_noise(sibilant_len, sr, 5500.0, 0.35);
+        signal.extend_from_slice(&sibilant);
+
+        let shifted = pitch_shift_formant_locked(&signal, sr, 3.0, 0.0);
+        assert_eq!(shifted.len(), signal.len());
+        assert!(
+            shifted.iter().all(|x| x.is_finite() && x.abs() <= 2.0),
+            "output must be finite and bounded"
+        );
+
+        // Voiced middle region should be shifted up +3 semitones (~261.63 Hz).
+        let voiced_mid = &shifted[4410..voiced_len - 4410];
+        let mut pitches: Vec<f32> = pitch_track(voiced_mid, SR)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(!pitches.is_empty(), "voiced shifted section should track pitch");
+        pitches.sort_by(f32::total_cmp);
+        let median_hz = pitches[pitches.len() / 2];
+        let want_hz = 220.0 * 2f32.powf(3.0 / 12.0);
+        assert!(
+            (median_hz - want_hz).abs() / want_hz < 0.03,
+            "expected ~{want_hz:.1} Hz, got {median_hz:.1} Hz"
+        );
+
+        // Sibilant interior should bypass pitch shift and preserve energy cleanly.
+        let sib_start = voiced_len + 2048;
+        let sib_end = signal.len() - 2048;
+        let orig_sib_rms = rms(&signal[sib_start..sib_end]);
+        let out_sib_rms = rms(&shifted[sib_start..sib_end]);
+        let energy_ratio = out_sib_rms / orig_sib_rms.max(1e-6);
+        assert!(
+            (0.85..=1.15).contains(&energy_ratio),
+            "sibilant energy ratio out of range: {energy_ratio:.3} (orig={orig_sib_rms:.4}, out={out_sib_rms:.4})"
+        );
+        // Sample-level fidelity in bypassed sibilant interior should be near-exact.
+        let max_sib_diff = signal[sib_start..sib_end]
+            .iter()
+            .zip(&shifted[sib_start..sib_end])
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            max_sib_diff < 1e-3,
+            "sibilant interior should bypass cleanly without distortion, max_diff={max_sib_diff}"
+        );
     }
 }

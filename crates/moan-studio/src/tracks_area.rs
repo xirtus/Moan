@@ -1230,6 +1230,9 @@ enum CtxAction {
     },
     ToggleRegionMute(usize, usize),
     ToggleReverse(usize, usize),
+    VocalSyncAlignAbove(usize, usize),
+    ExtractPolyphonicMidi(usize, usize),
+    PaulstretchAmbient(usize, usize),
     ToggleTakeFolder(usize, usize),
     FlattenTakeFolder(usize, usize),
     Normalize(usize, usize),
@@ -1348,6 +1351,27 @@ fn region_items(
             tr("Normalize Region Gain"),
             "",
             CtxAction::Normalize(ti, ri),
+            picked,
+        );
+        pick(
+            ui,
+            "VocalSync: Align to Track Above",
+            "",
+            CtxAction::VocalSyncAlignAbove(ti, ri),
+            picked,
+        );
+        pick(
+            ui,
+            "Extract Polyphonic MIDI",
+            "",
+            CtxAction::ExtractPolyphonicMidi(ti, ri),
+            picked,
+        );
+        pick(
+            ui,
+            "Paulstretch Ambient (8x)",
+            "",
+            CtxAction::PaulstretchAmbient(ti, ri),
             picked,
         );
         ui.menu_button(tr("Smart Tempo"), |ui| {
@@ -1585,6 +1609,38 @@ fn apply_ctx(action: CtxAction, p: &mut Project, s: &mut UiState, lanes_w: f32) 
                 region.params.reverse = !region.params.reverse;
                 // The engine plays a clip's edits only after the song is rebuilt.
                 p.song_rev += 1;
+            }
+        }
+        CtxAction::VocalSyncAlignAbove(t, r) => {
+            match crate::vocalsync_ui::align_region_to_track_above(
+                p,
+                t,
+                r,
+                crate::vocalsync_ui::DEFAULT_TIGHTNESS,
+                crate::vocalsync_ui::DEFAULT_MAX_SHIFT_MS,
+            ) {
+                Ok(msg) | Err(msg) => s.status = Some(msg),
+            }
+        }
+        CtxAction::ExtractPolyphonicMidi(t, r) => {
+            match crate::audio_dna_ui::extract_midi_from_audio_region(p, t, r) {
+                Ok(new_track) => {
+                    s.status = Some(format!(
+                        "Extract Polyphonic MIDI: created '{}'",
+                        p.tracks[new_track].name
+                    ));
+                }
+                Err(msg) => s.status = Some(msg),
+            }
+        }
+        CtxAction::PaulstretchAmbient(t, r) => {
+            match crate::audio_dna_ui::paulstretch_audio_region(
+                p,
+                t,
+                r,
+                crate::audio_dna_ui::DEFAULT_PAULSTRETCH_FACTOR,
+            ) {
+                Ok(msg) | Err(msg) => s.status = Some(msg),
             }
         }
         CtxAction::Normalize(t, r) => start_normalize(p, s, t, r),

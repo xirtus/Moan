@@ -22,7 +22,7 @@ pub mod drum_machine;
 pub mod dustbowl;
 pub mod epiano;
 mod flac;
-mod flex;
+pub mod flex;
 mod fx;
 mod gain_smoothing;
 pub mod hydrogen;
@@ -44,6 +44,7 @@ mod soundfont;
 mod synth;
 mod tempo_map;
 mod triple;
+pub mod vocalsync;
 #[cfg(windows)]
 mod wasapi;
 

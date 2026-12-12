@@ -6,6 +6,7 @@
 static ALLOC_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 mod apple_loops;
+mod audio_dna_ui;
 mod audio_prefs;
 mod audio_rec;
 mod automation;
@@ -104,6 +105,7 @@ mod undo;
 mod undo_history;
 mod updater;
 mod vamp;
+mod vocalsync_ui;
 mod widgets;
 mod window_chrome;
 

@@ -25,7 +25,7 @@ use crate::no_std_math::{F64Ext, FloatExt};
 
 use core::f32::consts::{PI, TAU};
 
-use symp_model::{midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
+use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable};
 
 use crate::primitives::{Adaa1Tanh, PlateReverb, SrDcBlocker};
 use crate::rng::DetRng;
@@ -915,6 +915,9 @@ struct ObxVoice {
     filt_env: AdsrEnv,
     filter: ObxMorphFilter,
     drift: ObxThermalDrift,
+    mpe_pressure: f32,
+    mpe_pitch_offset: f32,
+    mpe_timbre: f32,
 }
 
 impl ObxVoice {
@@ -934,6 +937,9 @@ impl ObxVoice {
             filt_env: AdsrEnv::new(),
             filter: ObxMorphFilter::new(),
             drift: ObxThermalDrift::new(rng),
+            mpe_pressure: 0.0,
+            mpe_pitch_offset: 0.0,
+            mpe_timbre: 0.0,
         }
     }
 
@@ -956,6 +962,9 @@ impl ObxVoice {
         self.filt_env.reset();
         self.filter.clear();
         self.drift.reset();
+        self.mpe_pressure = 0.0;
+        self.mpe_pitch_offset = 0.0;
+        self.mpe_timbre = 0.0;
     }
 }
 
@@ -1060,6 +1069,7 @@ pub struct SympObxEngine {
     voice_counter: u64,
     pitch_bend_semi: f32,
     mod_wheel: f32,
+    tuning: TuningTable,
     lfo_phase: f32,
     rng: DetRng,
     rng_init: DetRng,
@@ -1091,6 +1101,7 @@ impl SympObxEngine {
             voice_counter: 0,
             pitch_bend_semi: 0.0,
             mod_wheel: 0.0,
+            tuning: TuningTable::default(),
             lfo_phase: 0.0,
             rng,
             rng_init,
@@ -1105,6 +1116,16 @@ impl SympObxEngine {
 
     pub fn active_preset(&self) -> usize {
         self.preset_index
+    }
+
+    /// Install a Scala `.scl` or custom 128-note microtuning table (zero-alloc, RT-safe).
+    pub fn set_tuning(&mut self, tuning: TuningTable) {
+        self.tuning = tuning;
+    }
+
+    /// Read the active 128-note microtuning table.
+    pub fn tuning(&self) -> &TuningTable {
+        &self.tuning
     }
 
     pub fn active_voice_count(&self) -> usize {
@@ -1197,6 +1218,9 @@ impl SympObxEngine {
         v.note = note;
         v.velocity = vel;
         v.age = self.voice_counter;
+        v.mpe_pressure = 0.0;
+        v.mpe_pitch_offset = 0.0;
+        v.mpe_timbre = 0.0;
         // Free-running analog-style phase offset using deterministic PRNG
         v.phase1 = (self.rng.next_bipolar() * 0.5 + 0.5).clamp(0.0, 0.9999);
         v.phase2 = (self.rng.next_bipolar() * 0.5 + 0.5).clamp(0.0, 0.9999);
@@ -1227,6 +1251,30 @@ impl SympObxEngine {
             SympEventKind::PitchBend { semitones } => {
                 self.pitch_bend_semi = semitones.clamp(-24.0, 24.0);
             }
+            SympEventKind::PolyPressure { note, pressure } => {
+                let p = pressure.clamp(0.0, 1.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_pressure = p;
+                    }
+                }
+            }
+            SympEventKind::NotePitchOffset { note, semitones } => {
+                let st = semitones.clamp(-48.0, 48.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_pitch_offset = st;
+                    }
+                }
+            }
+            SympEventKind::NoteTimbre { note, value } => {
+                let t = value.clamp(-1.0, 1.0);
+                for v in &mut self.voices {
+                    if v.active && v.note == note {
+                        v.mpe_timbre = t;
+                    }
+                }
+            }
             SympEventKind::ControlChange { cc, value } => {
                 let v = value.clamp(0.0, 1.0);
                 match cc {
@@ -1256,7 +1304,6 @@ impl SympObxEngine {
                     self.set_param(spec.id, val);
                 }
             }
-            _ => {}
         }
     }
 }
@@ -1454,14 +1501,19 @@ impl SympInstrument for SympObxEngine {
                     continue;
                 }
 
-                // Per-voice vintage detune spread (±18 cents max) + organic thermal drift
+                // Per-voice vintage detune spread (±18 cents max) + organic thermal drift + Scala/MPE
                 let drift = v.drift.next(sr, &mut self.rng) * tol;
                 let spread_cents = VOICE_DETUNE_PROFILE[v_idx] * voice_spread * 18.0 + drift * 3.5;
-                let note_f = v.note as f32
-                    + self.pitch_bend_semi
+                let tuned_hz = self.tuning.note_to_hz(v.note);
+                let pitch_semi = self.pitch_bend_semi
+                    + v.mpe_pitch_offset
                     + lfo_pitch_semi
                     + spread_cents * 0.01;
-                let f1_base = midi_note_to_hz(note_f);
+                let f1_base = if pitch_semi.abs() > 1e-6 {
+                    tuned_hz * 2.0_f32.powf(pitch_semi / 12.0)
+                } else {
+                    tuned_hz
+                };
                 let f2 = (f1_base * osc2_ratio_base).clamp(10.0, sr * 0.46);
                 let dt2 = (f2 / sr).clamp(1e-6, 0.46);
 
@@ -1504,26 +1556,32 @@ impl SympInstrument for SympObxEngine {
 
                 let osc_sum = osc1_sig * (1.0 - osc_mix) + osc2_sig * osc_mix;
 
-                // Keyboard tracking + per-voice analog cutoff variance + organic drift + Filter Env + LFO
+                // Keyboard tracking + per-voice analog cutoff variance + organic drift + Filter Env + LFO + MPE
                 let kbd_oct = ((v.note as f32 - 60.0) / 12.0) * 0.35;
                 let voice_fc_scale = 1.0 + VOICE_CUTOFF_PROFILE[v_idx] * tol + drift * 0.025;
-                let mod_oct = fenv * filt_env_amt * 5.5 + lfo_filt_oct + kbd_oct;
+                let mpe_cut_oct = v.mpe_pressure * 1.5 + v.mpe_timbre * 1.0;
+                let mod_oct = fenv * filt_env_amt * 5.5 + lfo_filt_oct + kbd_oct + mpe_cut_oct;
                 let cutoff = (base_cutoff * voice_fc_scale * 2.0_f32.powf(mod_oct))
                     .clamp(20.0, sr * 0.44);
+                let voice_morph = (morph + v.mpe_timbre * 0.25).clamp(0.0, 1.0);
 
                 let filtered = v.filter.process(
                     osc_sum,
                     cutoff,
                     reso,
-                    morph,
+                    voice_morph,
                     filter_bp,
                     filter_4pole,
                     drive,
                     sr,
                 );
 
-                // Velocity-sensitive voice gain with polyphonic headroom
-                let voice_sig = filtered * amp * (0.35 + 0.65 * v.velocity) * 0.32;
+                // Velocity-sensitive voice gain with polyphonic headroom + MPE pressure lift
+                let voice_sig = filtered
+                    * amp
+                    * (0.35 + 0.65 * v.velocity)
+                    * (1.0 + v.mpe_pressure * 0.35)
+                    * 0.32;
                 if v.amp_env.stage == EnvStage::Attack {
                     v.sleep_gate.wake();
                 } else if v.amp_env.stage == EnvStage::Release || amp <= 1e-4 {
@@ -1816,5 +1874,183 @@ mod tests {
         engine.process(&note_on, &mut l, &mut r);
         assert_eq!(engine.active_voice_count(), 1);
         assert!(l.iter().any(|&s| s.abs() > 1e-3), "Expected immediate wake on NoteOn");
+    }
+
+    fn estimate_fundamental_hz(samples: &[f32], sample_rate: f32) -> f32 {
+        let start = samples.len() / 4;
+        let mut crossings = 0usize;
+        let mut first_idx = None;
+        let mut last_idx = 0usize;
+        for i in (start + 1)..samples.len() {
+            if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+                if first_idx.is_none() {
+                    first_idx = Some(i);
+                } else {
+                    crossings += 1;
+                }
+                last_idx = i;
+            }
+        }
+        let first = first_idx.expect("expected zero crossings in steady-state signal");
+        assert!(crossings >= 4, "expected at least 4 cycles, got {crossings}");
+        let avg_period = (last_idx - first) as f32 / crossings as f32;
+        sample_rate / avg_period
+    }
+
+    #[test]
+    fn obx_scl_microtuning_shifts_pitch_accurately_zero_alloc() {
+        let sr = 48_000.0_f32;
+        let scl_ji = "\
+! 5-limit JI
+5-limit Just Intonation
+ 7
+ 9/8
+ 5/4
+ 4/3
+ 3/2
+ 5/3
+ 15/8
+ 2/1
+";
+        let ji_table = TuningTable::from_scl(scl_ji, 60, 261.62558).unwrap();
+
+        let render_note_hz = |tuning: Option<TuningTable>| -> f32 {
+            let mut engine = Box::new(SympObxEngine::new(sr));
+            engine.load_preset(1);
+            engine.set_param(0, ObxWave::Tri as u8 as f32);
+            engine.set_param(2, 0.0); // Osc 1 only
+            engine.set_param(6, 0.0); // X-Mod off
+            engine.set_param(7, 0.0); // Sync off
+            engine.set_param(8, 0.0); // Voice spread 0
+            engine.set_param(9, 0.0); // Pan center
+            engine.set_param(13, 12_000.0); // Open filter
+            engine.set_param(14, 0.0); // No resonance
+            engine.set_param(15, 0.0); // No filter env
+            engine.set_param(16, 0.0); // No drive
+            engine.set_param(17, 0.002); // Fast attack
+            engine.set_param(19, 1.0); // Full sustain
+            engine.set_param(26, 0.0); // LFO off
+            engine.set_param(28, 0.0); // Chorus off
+            engine.set_param(29, 0.0); // Reverb off
+            engine.reset();
+            if let Some(t) = tuning {
+                engine.set_tuning(t);
+            }
+            let ev = [SympEvent {
+                sample_offset: 0,
+                kind: SympEventKind::NoteOn { note: 61, velocity: 0.9 },
+            }];
+            let mut l = vec![0.0_f32; 8192];
+            let mut r = vec![0.0_f32; 8192];
+            crate::tests::assert_zero_allocs("obx_scl", || {
+                engine.process(&ev, &mut l, &mut r);
+            });
+            estimate_fundamental_hz(&l, sr)
+        };
+
+        let hz_12tet = render_note_hz(None);
+        let hz_ji = render_note_hz(Some(ji_table));
+
+        // 12-TET MIDI 61 = 277.18 Hz; 5-limit JI degree 1 (9/8 above C4) = 294.33 Hz
+        assert!(
+            (hz_12tet - 277.18).abs() < 2.0,
+            "expected ~277.18 Hz in 12-TET, got {hz_12tet:.2} Hz"
+        );
+        assert!(
+            (hz_ji - 294.33).abs() < 2.0,
+            "expected ~294.33 Hz in 5-limit JI (9/8), got {hz_ji:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn obx_mpe_per_note_expression_isolation_zero_alloc() {
+        let sr = 48_000.0_f32;
+        let setup = |engine: &mut SympObxEngine| {
+            engine.load_preset(1);
+            engine.set_param(8, 0.0); // Voice spread 0
+            engine.set_param(9, 0.0); // Pan center
+            engine.set_param(13, 800.0);
+            engine.set_param(15, 0.0);
+            engine.set_param(26, 0.0); // LFO off
+            engine.set_param(28, 0.0); // Chorus off
+            engine.set_param(29, 0.0); // Reverb off
+            engine.reset();
+        };
+
+        // 1. Voice-level isolation with 2 simultaneous notes + zero-alloc check
+        let mut engine = Box::new(SympObxEngine::new(sr));
+        setup(&mut engine);
+        let events = [
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+            SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 67, velocity: 0.85 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 5.0 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::NoteTimbre { note: 67, value: 0.75 } },
+            SympEvent { sample_offset: 16, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.6 } },
+        ];
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        crate::tests::assert_zero_allocs("obx_mpe", || {
+            engine.process(&events, &mut l, &mut r);
+        });
+
+        let v60 = engine.voices.iter().find(|v| v.active && v.note == 60).unwrap();
+        let v67 = engine.voices.iter().find(|v| v.active && v.note == 67).unwrap();
+        assert_eq!(v60.mpe_pitch_offset, 0.0);
+        assert_eq!(v60.mpe_timbre, 0.0);
+        assert_eq!(v60.mpe_pressure, 0.0);
+        assert!((v67.mpe_pitch_offset - 5.0).abs() < 1e-6);
+        assert!((v67.mpe_timbre - 0.75).abs() < 1e-6);
+        assert!((v67.mpe_pressure - 0.6).abs() < 1e-6);
+
+        // 2. Audio-level isolation: MPE for note 67 does NOT alter note 60; MPE for note 60 DOES alter it
+        let mut eng_base = Box::new(SympObxEngine::new(sr));
+        let mut eng_other = Box::new(SympObxEngine::new(sr));
+        let mut eng_target = Box::new(SympObxEngine::new(sr));
+        setup(&mut eng_base);
+        setup(&mut eng_other);
+        setup(&mut eng_target);
+
+        let mut lb = vec![0.0_f32; 2048];
+        let mut rb = vec![0.0_f32; 2048];
+        let mut lo = vec![0.0_f32; 2048];
+        let mut ro = vec![0.0_f32; 2048];
+        let mut lt = vec![0.0_f32; 2048];
+        let mut rt = vec![0.0_f32; 2048];
+
+        eng_base.process(
+            &[SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } }],
+            &mut lb,
+            &mut rb,
+        );
+        eng_other.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 67, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 67, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 67, pressure: 0.9 } },
+            ],
+            &mut lo,
+            &mut ro,
+        );
+        eng_target.process(
+            &[
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.85 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NotePitchOffset { note: 60, semitones: 7.0 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::NoteTimbre { note: 60, value: 0.9 } },
+                SympEvent { sample_offset: 0, kind: SympEventKind::PolyPressure { note: 60, pressure: 0.9 } },
+            ],
+            &mut lt,
+            &mut rt,
+        );
+
+        assert_eq!(lb, lo, "MPE targeting note 67 must not affect note 60 audio");
+        let max_diff = lb
+            .iter()
+            .zip(lt.iter())
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_diff > 0.05,
+            "MPE targeting note 60 must audibly change output (max_diff={max_diff})"
+        );
     }
 }

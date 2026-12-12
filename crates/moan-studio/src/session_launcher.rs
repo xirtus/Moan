@@ -171,6 +171,28 @@ struct TrackRuntime {
     pending: Option<PendingTrackAction>,
 }
 
+/// Lightweight events emitted by [`SessionState`] when clips transition to `Playing`,
+/// tracks stop, or a scene overrides tempo. Consumed by the live engine loop in `main.rs`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionEvents {
+    /// `(track, scene)` pairs that transitioned to [`ClipPlayState::Playing`].
+    pub launched: Vec<(usize, usize)>,
+    /// Track indices that stopped playing (via `stop_track`, `stop_all`, empty-slot launch, or follow action).
+    pub stopped_tracks: Vec<usize>,
+    /// Optional scene tempo override in BPM.
+    pub tempo_override: Option<f64>,
+}
+
+impl SessionEvents {
+    /// Returns `true` when no launches, track stops, or tempo overrides were emitted.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.launched.is_empty()
+            && self.stopped_tracks.is_empty()
+            && self.tempo_override.is_none()
+    }
+}
+
 /// Complete Session Launcher state for desktop `moan-studio`.
 #[derive(Clone, Debug)]
 pub struct SessionState {
@@ -185,6 +207,7 @@ pub struct SessionState {
     pub pending_tempo_bpm: Option<f32>,
     track_rt: Vec<TrackRuntime>,
     pending_scene: Option<(usize, f64)>,
+    pending_events: SessionEvents,
     rng_state: u64,
     seeded_from_project: bool,
 }
@@ -213,6 +236,7 @@ impl SessionState {
             pending_tempo_bpm: None,
             track_rt,
             pending_scene: None,
+            pending_events: SessionEvents::default(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
             seeded_from_project: false,
         }
@@ -410,23 +434,31 @@ impl SessionState {
         self.pending_scene = None;
         for t in 0..self.clips.len() {
             self.track_rt[t].pending = None;
-            self.track_rt[t].playing_scene = None;
+            if self.track_rt[t].playing_scene.take().is_some() {
+                self.pending_events.stopped_tracks.push(t);
+            }
             for clip in self.clips[t].iter_mut().flatten() {
                 clip.state = ClipPlayState::Stopped;
             }
         }
     }
 
+    /// Drains all accumulated [`SessionEvents`] since the last drain or [`SessionState::advance_beat`].
+    pub fn drain_events(&mut self) -> SessionEvents {
+        std::mem::take(&mut self.pending_events)
+    }
+
     /// Advance the session clock to `beat`, committing any due quantized launches,
-    /// stops, scene overrides, and per-clip follow actions in chronological order.
-    pub fn advance_beat(&mut self, beat: f64) {
+    /// stops, scene overrides, and per-clip follow actions in chronological order, and returning
+    /// all [`SessionEvents`] emitted since the last drain.
+    pub fn advance_beat(&mut self, beat: f64) -> SessionEvents {
         if !beat.is_finite() {
-            return;
+            return self.drain_events();
         }
         if beat < self.current_beat - BEAT_EPS {
             // Transport rewound or cycle-looped back.
             self.current_beat = beat;
-            return;
+            return self.drain_events();
         }
 
         // Process every scheduled event in chronological order up to `beat`.
@@ -477,6 +509,7 @@ impl SessionState {
         }
 
         self.current_beat = beat;
+        self.drain_events()
     }
 
     // --- Internal execution helpers ---
@@ -511,6 +544,7 @@ impl SessionState {
         if let Some(s) = self.scenes.get(scene) {
             if let Some(bpm) = s.tempo_bpm {
                 self.pending_tempo_bpm = Some(bpm);
+                self.pending_events.tempo_override = Some(f64::from(bpm));
             }
         }
     }
@@ -531,6 +565,7 @@ impl SessionState {
         }
         self.track_rt[track].playing_scene = Some(scene);
         self.track_rt[track].play_start_beat = beat;
+        self.pending_events.launched.push((track, scene));
     }
 
     fn execute_track_stop(&mut self, track: usize) {
@@ -538,6 +573,7 @@ impl SessionState {
             if let Some(prev_clip) = self.clips[track][prev].as_mut() {
                 prev_clip.state = ClipPlayState::Stopped;
             }
+            self.pending_events.stopped_tracks.push(track);
         }
     }
 
@@ -665,6 +701,60 @@ impl SessionState {
         let len_beats = (clip.length_bars.max(1) as f64) * self.beats_per_bar.max(1.0);
         let elapsed = (current_beat - rt.play_start_beat).max(0.0);
         Some(((elapsed % len_beats) / len_beats) as f32)
+    }
+}
+
+/// Applies live [`SessionEvents`] to `project`:
+/// - Applies any scene tempo override
+/// - Unmutes tracks whose clips transitioned to `Playing` and solos their mapped `region_idx`
+/// - Mutes tracks stopped by `stop_track` / `stop_all` when no clip is playing on that track
+pub fn apply_session_events(
+    project: &mut Project,
+    session: &SessionState,
+    events: &SessionEvents,
+) {
+    if events.is_empty() {
+        return;
+    }
+    if let Some(bpm) = events.tempo_override {
+        project.tempo = (bpm as f32).clamp(20.0, 300.0);
+    }
+
+    let mut song_dirty = false;
+    for &(track_idx, scene_idx) in &events.launched {
+        let Some(track) = project.tracks.get_mut(track_idx) else {
+            continue;
+        };
+        track.mute = false;
+        let target_region = session
+            .clips
+            .get(track_idx)
+            .and_then(|row| row.get(scene_idx))
+            .and_then(|slot| slot.as_ref())
+            .and_then(|clip| clip.region_idx);
+        if let Some(r_idx) = target_region {
+            if r_idx < track.regions.len() {
+                for (idx, reg) in track.regions.iter_mut().enumerate() {
+                    let want_mute = idx != r_idx;
+                    if reg.params.mute != want_mute {
+                        reg.params.mute = want_mute;
+                        song_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for &track_idx in &events.stopped_tracks {
+        if session.playing_scene(track_idx).is_none() {
+            if let Some(track) = project.tracks.get_mut(track_idx) {
+                track.mute = true;
+            }
+        }
+    }
+
+    if song_dirty {
+        project.song_rev += 1;
     }
 }
 
@@ -1209,5 +1299,96 @@ mod tests {
         st.advance_beat(8.0);
         assert_eq!(st.playing_scene(1), None);
         assert_eq!(st.clip_state(1, 1), Some(ClipPlayState::Stopped));
+    }
+
+    #[test]
+    fn clip_launch_emits_exact_track_scene_event() {
+        let mut st = SessionState::new(2, 3);
+        st.quant = LaunchQuant::Bar1;
+        st.beats_per_bar = 4.0;
+        st.set_clip(0, 1, SessionClip::new("Lead Hook", 2, Color32::LIGHT_BLUE));
+        st.set_clip(1, 2, SessionClip::new("Sub Bass", 1, Color32::LIGHT_GREEN));
+        st.scenes[2] = SessionScene::new("Drop").with_tempo(132.0);
+
+        // Queue track 0, scene 1 at beat 1.25 -> no event until bar boundary (beat 4.0)
+        assert!(st.advance_beat(1.25).is_empty());
+        st.launch_clip(0, 1);
+        assert!(st.advance_beat(3.75).is_empty());
+
+        let ev = st.advance_beat(4.0);
+        assert_eq!(ev.launched, vec![(0, 1)]);
+        assert!(ev.stopped_tracks.is_empty());
+        assert_eq!(ev.tempo_override, None);
+
+        // Subsequent advance with no transitions yields empty events
+        assert!(st.advance_beat(5.0).is_empty());
+
+        // Launch scene 2 (track 0 empty -> stops track 0; track 1 has clip -> launches (1, 2); tempo -> 132)
+        st.launch_scene(2);
+        let ev2 = st.advance_beat(8.0);
+        assert_eq!(ev2.launched, vec![(1, 2)]);
+        assert_eq!(ev2.stopped_tracks, vec![0]);
+        assert_eq!(ev2.tempo_override, Some(132.0));
+
+        // stop_all emits stopped_tracks for active track 1
+        st.stop_all();
+        let ev3 = st.drain_events();
+        assert!(ev3.launched.is_empty());
+        assert_eq!(ev3.stopped_tracks, vec![1]);
+    }
+
+    #[test]
+    fn apply_session_events_unmutes_launched_region_and_mutes_stopped_track() {
+        let mut p = Project::empty();
+        // Ensure track 0 has two regions and starts muted
+        p.tracks[0].mute = true;
+        p.tracks[0].regions.push(crate::model::Region {
+            name: "Intro".into(),
+            start_bar: 1.0,
+            len_bars: 2.0,
+            notes: Vec::new(),
+            controls: Vec::new(),
+            folder: None,
+            audio: None,
+            params: crate::model::RegionParams::default(),
+            generated: None,
+        });
+        p.tracks[0].regions.push(crate::model::Region {
+            name: "Verse".into(),
+            start_bar: 3.0,
+            len_bars: 2.0,
+            notes: Vec::new(),
+            controls: Vec::new(),
+            folder: None,
+            audio: None,
+            params: crate::model::RegionParams::default(),
+            generated: None,
+        });
+
+        let mut st = SessionState::new(1, 2);
+        st.quant = LaunchQuant::Immediate;
+        let mut clip0 = SessionClip::new("Intro", 2, Color32::RED);
+        clip0.region_idx = Some(0);
+        let mut clip1 = SessionClip::new("Verse", 2, Color32::BLUE);
+        clip1.region_idx = Some(1);
+        st.set_clip(0, 0, clip0);
+        st.set_clip(0, 1, clip1);
+
+        let rev_before = p.song_rev;
+        st.launch_clip(0, 1);
+        let ev = st.drain_events();
+        assert_eq!(ev.launched, vec![(0, 1)]);
+        apply_session_events(&mut p, &st, &ev);
+
+        assert!(!p.tracks[0].mute);
+        assert!(p.tracks[0].regions[0].params.mute);
+        assert!(!p.tracks[0].regions[1].params.mute);
+        assert!(p.song_rev > rev_before);
+
+        st.stop_track(0);
+        let stop_ev = st.drain_events();
+        assert_eq!(stop_ev.stopped_tracks, vec![0]);
+        apply_session_events(&mut p, &st, &stop_ev);
+        assert!(p.tracks[0].mute);
     }
 }

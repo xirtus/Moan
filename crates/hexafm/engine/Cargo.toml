@@ -1,0 +1,15 @@
+[package]
+name = "symp-hexafm"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP HexaFM: a pure-Rust port of the Dexed / MSFA six-operator FM engine (no_std + alloc)"
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+symp-model = { path = "../../symp-model", default-features = false }
+libm = "0.2"

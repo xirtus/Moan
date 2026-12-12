@@ -990,6 +990,7 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
                     }
                 }),
             modular: None,
+            hosted_instrument: None,
             drums: drums_of(t),
             icon: t
                 .icon

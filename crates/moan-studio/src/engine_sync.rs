@@ -69,6 +69,8 @@ pub struct EngineSync {
     vibe_forges: Vec<Option<crate::model::VibeForgeTrackUse>>,
     /// The EuropaRack modular patch each track was last given (`None`: none), by track.
     modulars: Vec<Option<crate::model::EuropaRackTrackUse>>,
+    /// The hosted CLAP/VST3/AU instrument each track was last given (`None`: none), by track.
+    hosted_instruments: Vec<Option<crate::model::PluginSlot>>,
     /// Which tracks the engine was told are external, by track.
     externals: Vec<bool>,
     /// The controller changes the engine has.
@@ -93,6 +95,230 @@ pub struct EngineSync {
     /// The plug-in revision the chains were last built for (see `plugins::revision`): when a
     /// missing plug-in is installed again, the strips that use hosted plug-ins are rebuilt.
     plugin_rev: u64,
+}
+
+/// Audio-thread sink interface for [`HostedInstrumentBridge`], implemented for
+/// [`prowave_plugin_host::Processor`] and mockable in unit tests without loading a `.clap` binary.
+pub trait HostedInstrumentSink: Send {
+    fn queue_midi(&mut self, event: prowave_plugin_host::MidiEvent);
+    fn process_with_midi(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        midi: &[prowave_plugin_host::MidiEvent],
+    );
+    fn set_param_norm(&mut self, index: usize, norm: f32);
+    fn reset(&mut self);
+    fn is_instrument(&self) -> bool;
+}
+
+impl HostedInstrumentSink for prowave_plugin_host::Processor {
+    #[inline]
+    fn queue_midi(&mut self, event: prowave_plugin_host::MidiEvent) {
+        prowave_plugin_host::Processor::queue_midi(self, event);
+    }
+
+    #[inline]
+    fn process_with_midi(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        midi: &[prowave_plugin_host::MidiEvent],
+    ) {
+        prowave_plugin_host::Processor::process_with_midi(self, left, right, midi);
+    }
+
+    #[inline]
+    fn set_param_norm(&mut self, index: usize, norm: f32) {
+        prowave_plugin_host::Processor::set_param_norm(self, index, norm);
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        prowave_plugin_host::Processor::reset(self);
+    }
+
+    #[inline]
+    fn is_instrument(&self) -> bool {
+        prowave_plugin_host::Processor::is_instrument(self)
+    }
+}
+
+/// Zero-allocation-in-`render_block` [`prowave_engine::BlockInstrument`] adapter wrapping a
+/// [`prowave_plugin_host::Processor`] (CLAP / VST3 / AU instrument such as `PMS.clap` / `pms-nih`).
+///
+/// Constructed off the audio thread; every [`prowave_engine::BlockInstrument`] method runs on the
+/// audio thread with zero heap allocations.
+pub struct HostedInstrumentBridge<P = prowave_plugin_host::Processor> {
+    processor: P,
+    channel: u8,
+    held_notes: [bool; 128],
+}
+
+impl<P: HostedInstrumentSink> HostedInstrumentBridge<P> {
+    /// Wraps `processor` on MIDI channel 0.
+    pub fn new(processor: P) -> Self {
+        Self::with_channel(processor, 0)
+    }
+
+    /// Wraps `processor` on MIDI `channel` (`0..=15`, masked to 4 bits).
+    pub fn with_channel(processor: P, channel: u8) -> Self {
+        Self {
+            processor,
+            channel: channel & 0x0F,
+            held_notes: [false; 128],
+        }
+    }
+
+    /// Returns whether the wrapped plug-in processor reports instrument capabilities.
+    #[inline]
+    pub fn is_instrument(&self) -> bool {
+        self.processor.is_instrument()
+    }
+
+    /// Borrows the underlying processor sink.
+    #[inline]
+    pub fn processor(&self) -> &P {
+        &self.processor
+    }
+
+    /// Encodes a MIDI Note On event for `channel` (`0..=15`), `pitch` (`0..=127`), `vel` (`1..=127`).
+    #[inline]
+    pub fn encode_note_on(channel: u8, pitch: u8, vel: u8) -> prowave_plugin_host::MidiEvent {
+        prowave_plugin_host::MidiEvent::NoteOn {
+            sample_offset: 0,
+            channel: channel & 0x0F,
+            key: pitch.min(127),
+            velocity: vel.clamp(1, 127),
+        }
+    }
+
+    /// Encodes a MIDI Note Off event for `channel` (`0..=15`), `pitch` (`0..=127`).
+    #[inline]
+    pub fn encode_note_off(channel: u8, pitch: u8) -> prowave_plugin_host::MidiEvent {
+        prowave_plugin_host::MidiEvent::NoteOff {
+            sample_offset: 0,
+            channel: channel & 0x0F,
+            key: pitch.min(127),
+            velocity: 0,
+        }
+    }
+
+    /// Encodes a MIDI CC (`0..=127`) or Pitch Bend (`prowave_engine::PITCH_BEND_CONTROL`) event.
+    #[inline]
+    pub fn encode_control(
+        channel: u8,
+        number: u8,
+        value: u16,
+    ) -> Option<prowave_plugin_host::MidiEvent> {
+        let ch = channel & 0x0F;
+        if number == prowave_engine::PITCH_BEND_CONTROL {
+            Some(prowave_plugin_host::MidiEvent::PitchBend {
+                sample_offset: 0,
+                channel: ch,
+                value: value.min(16_383),
+            })
+        } else if number <= 127 {
+            Some(prowave_plugin_host::MidiEvent::ControlChange {
+                sample_offset: 0,
+                channel: ch,
+                controller: number,
+                value: value.min(127) as u8,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl<P: HostedInstrumentSink> prowave_engine::BlockInstrument for HostedInstrumentBridge<P> {
+    fn note_on(&mut self, pitch: u8, vel: u8) {
+        let key = pitch.min(127);
+        self.held_notes[key as usize] = true;
+        self.processor
+            .queue_midi(Self::encode_note_on(self.channel, key, vel));
+    }
+
+    fn note_off(&mut self, pitch: u8) {
+        let key = pitch.min(127);
+        self.held_notes[key as usize] = false;
+        self.processor
+            .queue_midi(Self::encode_note_off(self.channel, key));
+    }
+
+    fn control(&mut self, number: u8, value: u16) {
+        if number == 120 || number == 123 {
+            self.all_notes_off();
+        }
+        if let Some(ev) = Self::encode_control(self.channel, number, value) {
+            self.processor.queue_midi(ev);
+        }
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        if value.is_finite() {
+            self.processor.set_param_norm(index, value.clamp(0.0, 1.0));
+        }
+    }
+
+    fn load_preset(&mut self, _preset: usize) {
+        // Hosted plug-in state/presets are loaded off the audio thread via `Instance::load_state`.
+    }
+
+    fn all_notes_off(&mut self) {
+        for key in 0u8..128 {
+            if self.held_notes[key as usize] {
+                self.held_notes[key as usize] = false;
+                self.processor
+                    .queue_midi(Self::encode_note_off(self.channel, key));
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.all_notes_off();
+        self.processor.reset();
+    }
+
+    fn render_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let total = left.len().min(right.len());
+        left[..total].fill(0.0);
+        right[..total].fill(0.0);
+        let mut offset = 0;
+        while offset < total {
+            let n = (total - offset).min(prowave_engine::PLUGIN_BLOCK);
+            self.processor.process_with_midi(
+                &mut left[offset..offset + n],
+                &mut right[offset..offset + n],
+                &[],
+            );
+            offset += n;
+        }
+    }
+}
+
+/// Loads a hosted instrument plug-in (e.g. `PMS.clap` / `pms-nih`) in-process so its
+/// [`prowave_plugin_host::Processor`] supports real-time MIDI note/CC delivery.
+fn instantiate_hosted_instrument(
+    slot: &crate::model::PluginSlot,
+    sample_rate: f32,
+) -> Result<HostedInstrumentBridge, String> {
+    let instance = prowave_plugin_host::load(
+        &slot.info,
+        f64::from(sample_rate),
+        prowave_engine::PLUGIN_BLOCK,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(state) = slot.state.as_deref() {
+        instance.load_state(state);
+    }
+    let mut processor = instance.processor();
+    for &(idx, norm) in &slot.params {
+        if norm.is_finite() {
+            processor.set_param_norm(idx, norm.clamp(0.0, 1.0));
+        }
+    }
+    Ok(HostedInstrumentBridge::new(processor))
 }
 
 /// Real-time `BlockInstrument` adapter wrapping a pre-compiled EuropaRack (`moan-modular`)
@@ -806,6 +1032,7 @@ impl EngineSync {
             symps: Vec::new(),
             vibe_forges: Vec::new(),
             modulars: Vec::new(),
+            hosted_instruments: Vec::new(),
             externals: Vec::new(),
             controls: Vec::new(),
             mtc: None,
@@ -1018,10 +1245,16 @@ impl EngineSync {
             let want_symp = if external { None } else { t.symp.as_ref() };
             let want_vf = if external { None } else { t.vibe_forge.as_ref() };
             let want_modular = if external { None } else { t.modular.as_ref() };
+            let want_hosted_inst = if external {
+                None
+            } else {
+                t.hosted_instrument.as_ref()
+            };
             let sent_piano = self.pianos.get(i).copied().flatten();
             let sent_symp = self.symps.get(i).and_then(|s| s.as_ref());
             let sent_vf = self.vibe_forges.get(i).and_then(|v| v.as_ref());
             let sent_modular = self.modulars.get(i).and_then(|m| m.as_ref());
+            let sent_hosted_inst = self.hosted_instruments.get(i).and_then(|h| h.as_ref());
             let same_symp_id = match (sent_symp, want_symp) {
                 (Some(a), Some(b)) => a.id == b.id,
                 (None, None) => true,
@@ -1033,16 +1266,50 @@ impl EngineSync {
                 _ => false,
             };
             let same_modular = sent_modular == want_modular;
+            let same_hosted_inst = match (sent_hosted_inst, want_hosted_inst) {
+                (Some(a), Some(b)) => {
+                    a.info == b.info && a.hosted == b.hosted && a.state == b.state
+                }
+                (None, None) => true,
+                _ => false,
+            };
             let same_sound = match self.soundfonts.get(i) {
                 Some(sent) => sent.as_ref() == want,
                 None => want.is_none(),
             } && sent_piano.is_some() == want_piano.is_some()
                 && same_symp_id
                 && same_vf_bundle
-                && same_modular;
+                && same_modular
+                && same_hosted_inst;
             if same_sound && !force {
-                // Live 64-parameter Vibe Forge updates without re-instantiating.
-                if let (Some(prev), Some(next)) = (sent_vf.cloned(), want_vf) {
+                // Live parameter updates for hosted CLAP/VST3/AU instruments without re-instantiating.
+                if let (Some(prev), Some(next)) = (sent_hosted_inst.cloned(), want_hosted_inst) {
+                    let mut failed = false;
+                    for &(idx, v) in &next.params {
+                        let prev_v = prev
+                            .params
+                            .iter()
+                            .find(|&&(pi, _)| pi == idx)
+                            .map(|&(_, pv)| pv);
+                        if prev_v != Some(v)
+                            && !self.send(Command::SetInstrumentParam {
+                                track: i as u16,
+                                index: idx as u32,
+                                value: v,
+                            })
+                        {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                    if self.hosted_instruments.len() <= i {
+                        self.hosted_instruments.resize(i + 1, None);
+                    }
+                    self.hosted_instruments[i] = Some(next.clone());
+                } else if let (Some(prev), Some(next)) = (sent_vf.cloned(), want_vf) {
                     if prev.preset != next.preset
                         && !self.send(Command::LoadInstrumentPreset {
                             track: i as u16,
@@ -1118,8 +1385,21 @@ impl EngineSync {
                 }
                 continue;
             }
-            // Vibe Forge wins over EuropaRack, which wins over Project SYMP, Electric Piano, then SoundFont.
-            let player = if let Some(vf) = want_vf {
+            // Hosted CLAP/VST3/AU instrument wins over Vibe Forge, EuropaRack, Project SYMP, Electric Piano, then SoundFont.
+            let player = if let Some(slot) = want_hosted_inst {
+                match instantiate_hosted_instrument(slot, sample_rate) {
+                    Ok(inst) => Some(Box::new(SfPlayer::instrument(Box::new(inst), sample_rate))),
+                    Err(e) => {
+                        tracing::warn!(
+                            plugin = %slot.info.name,
+                            track = %t.name,
+                            error = %e,
+                            "hosted instrument not loaded"
+                        );
+                        None
+                    }
+                }
+            } else if let Some(vf) = want_vf {
                 moan_vibe_forge::MoanForgeBundle::from_json_bytes(vf.bundle_json.as_bytes())
                     .ok()
                     .and_then(|bundle| {
@@ -1196,6 +1476,10 @@ impl EngineSync {
                 self.modulars.resize(i + 1, None);
             }
             self.modulars[i] = want_modular.cloned();
+            if self.hosted_instruments.len() <= i {
+                self.hosted_instruments.resize(i + 1, None);
+            }
+            self.hosted_instruments[i] = want_hosted_inst.cloned();
         }
         // External MIDI tracks: their notes go out as MIDI instead of sounding here.
         for (i, t) in p.tracks.iter().enumerate().take(MAX_TRACKS) {
@@ -1814,6 +2098,7 @@ mod tests {
             symp: None,
             vibe_forge: None,
             modular: None,
+            hosted_instrument: None,
             drums: None,
             summing_stack: false,
             freeze_mode: crate::model::FreezeMode::PreFader,
@@ -2429,5 +2714,155 @@ mod tests {
             peak > 0.01,
             "EuropaRack track should render finite non-silent audio through EngineSync (peak={peak})"
         );
+    }
+
+    #[test]
+    fn hosted_instrument_bridge_encodes_midi_and_implements_block_instrument() {
+        use prowave_engine::BlockInstrument;
+        use prowave_plugin_host::MidiEvent;
+
+        fn assert_block_instrument<T: BlockInstrument>() {}
+        assert_block_instrument::<HostedInstrumentBridge<prowave_plugin_host::Processor>>();
+
+        #[derive(Default)]
+        struct MockProcessor {
+            queued: Vec<MidiEvent>,
+            delivered_blocks: Vec<(usize, Vec<MidiEvent>)>,
+            params: Vec<(usize, f32)>,
+            resets: usize,
+        }
+
+        impl HostedInstrumentSink for MockProcessor {
+            fn queue_midi(&mut self, event: MidiEvent) {
+                self.queued.push(event);
+            }
+
+            fn process_with_midi(
+                &mut self,
+                left: &mut [f32],
+                right: &mut [f32],
+                midi: &[MidiEvent],
+            ) {
+                // Verify render_block zeroed buffers before handing them to the plug-in.
+                assert!(left.iter().all(|&s| s == 0.0));
+                assert!(right.iter().all(|&s| s == 0.0));
+                assert!(left.len() <= prowave_engine::PLUGIN_BLOCK);
+
+                let mut batch = std::mem::take(&mut self.queued);
+                batch.extend_from_slice(midi);
+                self.delivered_blocks.push((left.len(), batch));
+
+                // Synthesize a simple non-silent test signal.
+                for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                    *l = 0.25;
+                    *r = -0.25;
+                }
+            }
+
+            fn set_param_norm(&mut self, index: usize, norm: f32) {
+                self.params.push((index, norm));
+            }
+
+            fn reset(&mut self) {
+                self.resets += 1;
+            }
+
+            fn is_instrument(&self) -> bool {
+                true
+            }
+        }
+
+        let mut bridge = HostedInstrumentBridge::with_channel(MockProcessor::default(), 2);
+        assert!(bridge.is_instrument());
+
+        bridge.note_on(60, 110);
+        bridge.note_on(64, 0); // velocity clamps to 1
+        bridge.control(1, 96);
+        bridge.control(prowave_engine::PITCH_BEND_CONTROL, 12_000);
+        bridge.note_off(60);
+        bridge.set_param(3, 0.75);
+        bridge.set_param(4, 1.5); // clamps to 1.0
+        bridge.set_param(5, f32::NAN); // ignored
+
+        // Render a block larger than PLUGIN_BLOCK to verify chunking & buffer zeroing.
+        let mut l = [9.0f32; 200];
+        let mut r = [-9.0f32; 200];
+        bridge.render_block(&mut l, &mut r);
+
+        assert!(l.iter().all(|&s| (s - 0.25).abs() < 1e-6));
+        assert!(r.iter().all(|&s| (s + 0.25).abs() < 1e-6));
+
+        let mock = bridge.processor();
+        assert_eq!(mock.params, vec![(3, 0.75), (4, 1.0)]);
+        assert_eq!(mock.delivered_blocks.len(), 2);
+        assert_eq!(mock.delivered_blocks[0].0, prowave_engine::PLUGIN_BLOCK);
+        assert_eq!(mock.delivered_blocks[1].0, 200 - prowave_engine::PLUGIN_BLOCK);
+        assert_eq!(
+            mock.delivered_blocks[0].1,
+            vec![
+                MidiEvent::NoteOn {
+                    sample_offset: 0,
+                    channel: 2,
+                    key: 60,
+                    velocity: 110,
+                },
+                MidiEvent::NoteOn {
+                    sample_offset: 0,
+                    channel: 2,
+                    key: 64,
+                    velocity: 1,
+                },
+                MidiEvent::ControlChange {
+                    sample_offset: 0,
+                    channel: 2,
+                    controller: 1,
+                    value: 96,
+                },
+                MidiEvent::PitchBend {
+                    sample_offset: 0,
+                    channel: 2,
+                    value: 12_000,
+                },
+                MidiEvent::NoteOff {
+                    sample_offset: 0,
+                    channel: 2,
+                    key: 60,
+                    velocity: 0,
+                },
+            ]
+        );
+        assert!(mock.delivered_blocks[1].1.is_empty());
+
+        // CC 123 (All Notes Off) should release the still-held note 64 and forward CC 123.
+        bridge.control(123, 0);
+        let mut l2 = [0.0f32; 32];
+        let mut r2 = [0.0f32; 32];
+        bridge.render_block(&mut l2, &mut r2);
+        assert_eq!(
+            bridge.processor().delivered_blocks[2].1,
+            vec![
+                MidiEvent::NoteOff {
+                    sample_offset: 0,
+                    channel: 2,
+                    key: 64,
+                    velocity: 0,
+                },
+                MidiEvent::ControlChange {
+                    sample_offset: 0,
+                    channel: 2,
+                    controller: 123,
+                    value: 0,
+                },
+            ]
+        );
+
+        bridge.reset();
+        assert_eq!(bridge.processor().resets, 1);
+
+        // Also verify it plugs cleanly into SfPlayer::instrument as Box<dyn BlockInstrument>.
+        let mut player = SfPlayer::instrument(Box::new(bridge), 48_000.0);
+        player.note_on(67, 100);
+        let (sl, sr) = player.render();
+        assert!((sl - 0.25).abs() < 1e-6 && (sr + 0.25).abs() < 1e-6);
     }
 }

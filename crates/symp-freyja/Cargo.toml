@@ -1,0 +1,17 @@
+[package]
+name = "symp-freyja"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SYMP Freyja: a faithful pure-Rust port of the Odin 2 synthesizer engine (TheWaveWarden, GPL-3.0-or-later)"
+
+
+[features]
+default = ["std"]
+std = ["symp-model?/std"]
+# SympInstrument adapter for Moan / Project SYMP.
+symp = ["dep:symp-model"]
+
+[dependencies]
+libm = "0.2"
+symp-model = { path = "../symp-model", optional = true, default-features = false }

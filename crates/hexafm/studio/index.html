@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SYMP HexaFM</title>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later. Engine: Rust port of Dexed (GPL-3) / MSFA (Apache-2.0); see ../PORTING.md -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..800&display=swap">
+<style>
+html,body{margin:0;height:100%;background:#07080a;overflow:hidden;font-family:Geist,system-ui,sans-serif;color:#d8dde6;user-select:none;-webkit-user-select:none}
+#stage{position:absolute;left:50%;top:50%;width:1440px;height:1040px;transform-origin:50% 50%}
+#panel{position:absolute;inset:0;display:block}
+#scope{position:absolute;pointer-events:none}
+svg text{pointer-events:none}
+.knob,.fader,.btn,.wheel{outline:none}
+.knob:focus-visible circle,.btn:focus-visible rect{stroke:#7dffd4}
+
+.lb{font:600 9.5px Geist,sans-serif;letter-spacing:.12em;fill:#9aa0ad;text-anchor:middle}
+.vl{font:500 11px Geist,sans-serif;fill:#d8dde6;text-anchor:middle}
+.tag{font:700 10px Geist,sans-serif;letter-spacing:.24em;fill:#e8eaee}
+.brand{font:700 24px Geist,sans-serif;letter-spacing:9px;fill:#d4d7dc}
+.tagl{font:500 9.5px Geist,sans-serif;letter-spacing:2.4px;fill:#9a9ea3}
+.symp{font:800 12px Geist,sans-serif;letter-spacing:5px;fill:#d4d7dc}
+.vfd{font:500 19px Geist,sans-serif;letter-spacing:2px;fill:#7dffd4;filter:url(#vfdglow)}
+.vfd.n{font-weight:400;letter-spacing:3.5px}
+.vfda{font:500 9px Geist,sans-serif;letter-spacing:2px;fill:#ffb44a;text-anchor:end;filter:url(#vfdglow)}
+.lcd{font:600 24px Geist,sans-serif;letter-spacing:.08em;fill:#7dffd4;filter:drop-shadow(0 0 6px rgba(45,240,192,.7))}
+.lcds{font:600 11px Geist,sans-serif;letter-spacing:.12em;fill:#5fd9b5}
+.seg{font:600 10.5px Geist,sans-serif;letter-spacing:1.4px;fill:#9aa0ad;text-anchor:middle}
+.seg.on{fill:#eef1f6}
+.node{font:800 20px Geist,sans-serif;text-anchor:middle}
+.opn{font:800 34px Geist,sans-serif}
+.big{font:700 20px Geist,sans-serif;text-anchor:middle;fill:#eef1f6;letter-spacing:.02em}
+
+.hd{cursor:grab}
+.btn{cursor:pointer}
+#lib{position:fixed;inset:0;background:rgba(3,4,6,.72);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;z-index:5}
+#lib[hidden]{display:none}
+.libbox{width:min(1100px,94vw);height:min(720px,88vh);display:flex;flex-direction:column;gap:10px;padding:16px 18px;border-radius:6px;
+ background:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px),linear-gradient(#26272b,#141518);
+ border:1px solid #000;box-shadow:0 30px 80px #000,inset 0 1px 0 #4a4c52}
+.libtop{display:flex;gap:8px;align-items:center}
+.libtop .t{font:italic 800 18px Geist;letter-spacing:.14em;color:#f2f3f5;margin-right:10px}
+#libSearch{flex:1;background:#05090b;border:1px solid #000;border-radius:3px;padding:9px 12px;color:#7dffd4;font:600 15px Geist;letter-spacing:.06em;box-shadow:inset 0 2px 6px #000;outline:none}
+.mb{background:linear-gradient(#3c3e44,#1c1d21);border:1px solid #000;border-radius:3px;color:#e8eaee;font:700 11px Geist;letter-spacing:.18em;padding:10px 14px;cursor:pointer}
+.mb:hover{background:linear-gradient(#4a4d55,#26272b)}
+#libBanks{display:flex;flex-wrap:wrap;gap:4px}
+.chip{background:#101114;border:1px solid #000;border-radius:2px;color:#8a909c;font:700 10.5px Geist;letter-spacing:.08em;padding:5px 8px;cursor:pointer}
+.chip.on{color:#05090b;background:linear-gradient(90deg,#ff3b5c,#ff9f1c,#ffe14d,#3ef08a,#33c9ff,#a77bff)}
+#libGrid{flex:1;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px;align-content:start;padding-right:4px}
+.cell{display:flex;align-items:center;gap:8px;background:#0c0d10;border:1px solid #000;border-radius:2px;color:#cfd4dc;font:600 13px Geist;letter-spacing:.06em;padding:8px 9px 15px;cursor:pointer;text-align:left;position:relative}
+.cell i{width:6px;height:6px;border-radius:50%;flex:none;box-shadow:0 0 6px currentColor}
+.cell em{position:absolute;right:7px;bottom:3px;font:500 9px Geist;color:#5d616b;font-style:normal}
+.cell:hover{background:#16181d}
+.cell.on{background:#05090b;color:#7dffd4;box-shadow:inset 0 0 0 1px #2df0c0,0 0 10px rgba(45,240,192,.3)}
+#libMsg{font:600 12px Geist;color:#5fd9b5;letter-spacing:.08em;min-width:120px;text-align:right}
+</style>
+</head>
+<body>
+<div id="stage">
+<svg id="panel" width="1440" height="1040" viewBox="0 0 1440 1040" xmlns="http://www.w3.org/2000/svg" role="application" aria-label="SYMP HexaFM synthesizer">
+<defs>
+<radialGradient id="skirt" cx=".5" cy=".35" r=".7"><stop offset="0" stop-color="#3a3d45"/><stop offset=".7" stop-color="#16181d"/><stop offset="1" stop-color="#08090b"/></radialGradient>
+<radialGradient id="cap" cx=".4" cy=".3" r=".8"><stop offset="0" stop-color="#f4f5f7"/><stop offset=".45" stop-color="#b9bcc4"/><stop offset="1" stop-color="#5d616b"/></radialGradient>
+<pattern id="brush" width="3" height="3" patternUnits="userSpaceOnUse"><path d="M0 1.5h3" stroke="#000" stroke-opacity=".25" stroke-width=".6"/></pattern>
+<linearGradient id="fcap" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e9ebef"/><stop offset=".5" stop-color="#9da1aa"/><stop offset="1" stop-color="#5a5e67"/></linearGradient>
+<linearGradient id="panel" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#101114" stop-opacity=".55"/><stop offset="1" stop-color="#08090a" stop-opacity=".7"/></linearGradient>
+<linearGradient id="metal" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4a4c52"/><stop offset=".012" stop-color="#26272b"/><stop offset=".5" stop-color="#1c1d20"/><stop offset="1" stop-color="#151618"/></linearGradient>
+<linearGradient id="wood" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#3a1f12"/><stop offset=".3" stop-color="#6b3a20"/><stop offset=".55" stop-color="#4b2716"/><stop offset=".8" stop-color="#70401f"/><stop offset="1" stop-color="#2c170c"/></linearGradient>
+<pattern id="grain" width="40" height="120" patternUnits="userSpaceOnUse"><path d="M6 0 C10 40 2 80 8 120 M18 0 C22 50 14 70 20 120 M30 0 C26 30 34 90 29 120" stroke="#000" stroke-opacity=".22" fill="none"/></pattern>
+<radialGradient id="crt" cx=".5" cy=".45" r=".75"><stop offset="0" stop-color="#0c1518"/><stop offset=".8" stop-color="#05090b"/><stop offset="1" stop-color="#020304"/></radialGradient>
+<pattern id="gridp" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0V24M0 24H24" stroke="#2df0c0" stroke-opacity=".08"/></pattern>
+<linearGradient id="white" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d9dadd"/><stop offset=".85" stop-color="#f7f7f5"/><stop offset="1" stop-color="#bdbec2"/></linearGradient>
+<linearGradient id="black" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2c31"/><stop offset=".85" stop-color="#0d0e11"/><stop offset="1" stop-color="#3a3c42"/></linearGradient>
+<linearGradient id="wheel" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a0b0d"/><stop offset=".5" stop-color="#4a4d55"/><stop offset="1" stop-color="#0a0b0d"/></linearGradient>
+<linearGradient id="rainbow" x1="0" y1="0" x2="1" y2="0"><stop offset="0.00" stop-color="#ff3b5c"/><stop offset="0.20" stop-color="#ff9f1c"/><stop offset="0.40" stop-color="#ffe14d"/><stop offset="0.60" stop-color="#3ef08a"/><stop offset="0.80" stop-color="#33c9ff"/><stop offset="1.00" stop-color="#a77bff"/></linearGradient>
+<filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="glowS" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="glowL" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="6" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<pattern id="brushed" width="400" height="9" patternUnits="userSpaceOnUse"><path d="M0 .5H400" stroke="#fff" stroke-opacity=".035"/><path d="M0 2.5H260" stroke="#000" stroke-opacity=".28"/><path d="M120 4.5H400" stroke="#fff" stroke-opacity=".028"/><path d="M0 6.5H180M230 6.5H400" stroke="#000" stroke-opacity=".22"/><path d="M60 8H340" stroke="#fff" stroke-opacity=".02"/></pattern>
+<linearGradient id="cheek" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#050506"/><stop offset=".25" stop-color="#2b2c31"/><stop offset=".5" stop-color="#141518"/><stop offset="1" stop-color="#060607"/></linearGradient>
+<linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#3a3c42"/></linearGradient>
+<linearGradient id="fblack" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3c3e44"/><stop offset=".15" stop-color="#1c1d21"/><stop offset="1" stop-color="#0a0a0c"/></linearGradient>
+<linearGradient id="vfdglass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#05110f"/><stop offset=".5" stop-color="#030a09"/><stop offset="1" stop-color="#061412"/></linearGradient>
+<linearGradient id="vglare" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".09"/><stop offset=".35" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<pattern id="mesh" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0,0H4M0,0V4" stroke="#000" stroke-opacity=".55" stroke-width=".8"/></pattern>
+<filter id="vfdglow" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<linearGradient id="keyface" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a3d40"/><stop offset="1" stop-color="#222427"/></linearGradient>
+<filter id="soft"><feGaussianBlur stdDeviation="3"/></filter>
+</defs>
+</svg>
+<canvas id="scope"></canvas>
+</div>
+<div id="lib" hidden>
+ <div class="libbox" role="dialog" aria-label="Voice library">
+  <div class="libtop"><span class="t">VOICES</span><input id="libSearch" placeholder="Search 1,056 voices" autocomplete="off" spellcheck="false">
+   <button class="mb" id="libLoad" title="Load a DX7 .syx cartridge or single voice">LOAD .SYX</button>
+   <button class="mb" id="libSave" title="Save the current voice as DX7 SysEx">SAVE VOICE</button>
+   <span id="libMsg"></span><button class="mb" id="libClose" aria-label="Close">✕</button></div>
+  <div id="libBanks"></div>
+  <div id="libGrid"></div>
+  <input type="file" id="syxFile" accept=".syx,.SYX,.bin" hidden>
+ </div>
+</div>
+<script src="hexafm.js"></script>
+</body>
+</html>

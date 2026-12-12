@@ -266,6 +266,7 @@ impl Riptide {
             SympEventKind::ControlChange { cc, value } => s.channel_controller(0, cc as i32, (value.clamp(0.0, 1.0) * 127.0).round() as i32),
             SympEventKind::ChannelPressure { pressure } => s.channel_aftertouch(0, (pressure.clamp(0.0, 1.0) * 127.0).round() as i32),
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 }

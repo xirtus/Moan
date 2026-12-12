@@ -427,6 +427,7 @@ impl SympHalcyonEngine {
             },
             SympEventKind::ChannelPressure { pressure } => self.pressure = pressure.clamp(0.0, 1.0),
             SympEventKind::ParamSet { .. } => {}
+            _ => {}
         }
     }
 

@@ -1558,12 +1558,26 @@ impl eframe::App for App {
             let map = self.project.tempo_map();
             self.project.position_beats = map.advance(self.project.position_beats, dt);
         }
-        if self.project.playing {
-            self.ui.session.advance_beat(self.project.position_beats);
-            if let Some(bpm) = self.ui.session.pending_tempo_bpm.take() {
-                self.project.tempo = bpm.clamp(20.0, 300.0);
-            }
+        let session_events = if self.project.playing {
+            let ev = self.ui.session.advance_beat(self.project.position_beats);
             ctx.request_repaint();
+            ev
+        } else {
+            self.ui.session.drain_events()
+        };
+        if !session_events.is_empty() {
+            session_launcher::apply_session_events(
+                &mut self.project,
+                &self.ui.session,
+                &session_events,
+            );
+            if !session_events.launched.is_empty() {
+                self.project.playing = true;
+                ctx.request_repaint();
+            }
+        }
+        if let Some(bpm) = self.ui.session.pending_tempo_bpm.take() {
+            self.project.tempo = bpm.clamp(20.0, 300.0);
         }
         let master_peaks = self.sync.as_mut().map(|s| s.master_peaks());
         let mut meters = match self.sync.as_mut() {

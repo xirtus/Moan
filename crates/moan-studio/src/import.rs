@@ -100,6 +100,7 @@ pub fn import_audio(p: &mut Project, path: &Path, ctx: &egui::Context) -> Result
         symp: None,
         vibe_forge: None,
         modular: None,
+        hosted_instrument: None,
         drums: None,
         icon: None,
         midi_channel: 1,

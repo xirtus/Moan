@@ -923,6 +923,9 @@ pub struct Track {
     pub vibe_forge: Option<VibeForgeTrackUse>,
     /// A EuropaRack (`moan-modular`) modular synthesizer patch assigned to this track (wins over SYMP).
     pub modular: Option<EuropaRackTrackUse>,
+    /// A hosted third-party CLAP/VST3/AU instrument plug-in (e.g. `PMS.clap` / `pms-nih`)
+    /// assigned to this track (wins over built-in instruments).
+    pub hosted_instrument: Option<PluginSlot>,
     /// The Drum Machine the track plays: sixteen pads on the keys 36 to 51 (it wins over the
     /// Sampler and a SoundFont).
     pub drums: Option<crate::drum_kit::DrumsUse>,
@@ -955,6 +958,43 @@ impl SamplerUse {
             source,
             params: prowave_engine::sampler::defaults(),
         }
+    }
+}
+
+/// A hosted third-party instrument plug-in (e.g. a CLAP instrument such as `PMS.clap` / `pms-nih`)
+/// assigned to a software-instrument track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSlot {
+    /// Plug-in identity and bundle path from `prowave_plugin_host` (format, id, name, vendor, path).
+    pub info: prowave_plugin_host::PluginInfo,
+    /// Optional rack slot index in `crate::hosted_plugins` (`0` if instantiated directly from `info`).
+    pub hosted: u32,
+    /// Optional serialized plug-in state blob (from `prowave_plugin_host::Instance::save_state`).
+    pub state: Option<Vec<u8>>,
+    /// Normalized parameter overrides `(index, norm_0_to_1)` synced live without re-instantiating.
+    pub params: Vec<(usize, f32)>,
+}
+
+impl PluginSlot {
+    /// Creates a hosted instrument slot from a scanned [`prowave_plugin_host::PluginInfo`].
+    pub fn from_info(info: prowave_plugin_host::PluginInfo) -> Self {
+        Self {
+            info,
+            hosted: 0,
+            state: None,
+            params: Vec::new(),
+        }
+    }
+
+    /// Creates a hosted instrument slot referencing an existing `crate::hosted_plugins` rack slot.
+    pub fn from_hosted(hosted: u32) -> Option<Self> {
+        let info = crate::hosted_plugins::info(hosted)?;
+        Some(Self {
+            info,
+            hosted,
+            state: None,
+            params: Vec::new(),
+        })
     }
 }
 
@@ -1072,6 +1112,7 @@ impl Track {
             symp: None,
             vibe_forge: None,
             modular: None,
+            hosted_instrument: None,
             drums: None,
             icon: None,
             midi_channel: 1,
@@ -1370,6 +1411,7 @@ impl Project {
             symp: None,
             vibe_forge: None,
             modular: None,
+            hosted_instrument: None,
             drums: None,
             icon: None,
             summing_stack: false,
@@ -1444,6 +1486,7 @@ impl Project {
             symp: None,
             vibe_forge: None,
             modular: None,
+            hosted_instrument: None,
             drums: None,
             icon: None,
             summing_stack: false,

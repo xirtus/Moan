@@ -3,7 +3,7 @@ name = "moan-symp"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Bridge connecting Project SYMP (55 pure-Rust instruments + 11 studio FX + Liquid Glass UI skins) into Moan Studio and prowave-engine."
+description = "Bridge connecting Project SYMP (pure-Rust instruments + studio FX + Liquid Glass UI skins) into Moan Studio and prowave-engine."
 
 [dependencies]
 prowave-engine = { path = "../prowave-engine" }
@@ -11,6 +11,7 @@ symp-model = { path = "../symp-model" }
 symp-dsp = { path = "../symp-dsp" }
 symp-halcyon = { path = "../symp-halcyon" }
 symp-freyja = { path = "../symp-freyja", features = ["symp"] }
+symp-chimera = { path = "../symp-chimera" }
 symp-mutable = { path = "../symp-mutable" }
 symp-riptide = { path = "../riptide/engine" }
 symp-hexafm = { path = "../hexafm/engine" }

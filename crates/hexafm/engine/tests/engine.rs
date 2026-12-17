@@ -129,3 +129,20 @@ fn filter_and_engines_stay_finite() {
         assert!(l.iter().all(|x| x.is_finite() && x.abs() < 8.0));
     }
 }
+
+#[test]
+fn channel_volume_tracks_host_offset() {
+    let mut synth = HexaFm::new(48000.0);
+    let mut l = vec![0.0; 4096];
+    let mut r = l.clone();
+    let events = [
+        SympEvent { sample_offset: 0, kind: SympEventKind::NoteOn { note: 60, velocity: 0.9 } },
+        SympEvent { sample_offset: 1871, kind: SympEventKind::ControlChange { cc: 7, value: 0.0 } },
+    ];
+    synth.process(&events, &mut l, &mut r);
+    assert!(l[..1871].iter().any(|x| x.abs() > 1e-4));
+    assert!(l[2110..].iter().chain(&r[2110..]).all(|x| *x == 0.0));
+    synth.process(&[SympEvent { sample_offset: 11, kind: SympEventKind::ControlChange { cc: 7, value: 1.0 } }], &mut l, &mut r);
+    assert!(l[..11].iter().all(|x| *x == 0.0));
+    assert!(l[251..].iter().any(|x| x.abs() > 1e-4));
+}

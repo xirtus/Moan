@@ -97,7 +97,8 @@ pub use crate::routing::{
     MAX_AUTO_POINTS, MAX_BUSES, MAX_SENDS,
 };
 pub use crate::soundfont::{
-    PresetInfo, SfPlayer, SoundFontBank, MAX_SOUNDFONT_BYTES, PITCH_BEND_CONTROL,
+    PresetInfo, SfPlayer, SoundFontBank, CHANNEL_PRESSURE_CONTROL, MAX_SOUNDFONT_BYTES,
+    PITCH_BEND_CONTROL,
 };
 pub use crate::synth::{Kit, SynthPatch, VoiceKind, Wave};
 pub use crate::tempo_map::{

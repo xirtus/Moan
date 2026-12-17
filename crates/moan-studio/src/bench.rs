@@ -384,9 +384,10 @@ pub enum ShotOutcome {
     TimedOut,
 }
 
-/// One picture of the whole window at its current size (see the module docs).
+/// One picture of the window or the focused instrument at its current size.
 pub struct Screenshot {
     file: PathBuf,
+    synth_only: bool,
     frames: u32,
     /// Set by the screenshot callback once it has an outcome.
     outcome: std::sync::Arc<std::sync::Mutex<Option<ShotOutcome>>>,
@@ -400,7 +401,7 @@ pub struct Screenshot {
 }
 
 impl Screenshot {
-    pub fn new(file: PathBuf) -> Self {
+    pub fn new(file: PathBuf, synth_only: bool) -> Self {
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watchdog = finished.clone();
         // The frame deadline cannot fire if frames stop; this can. A failure to spawn leaves
@@ -416,6 +417,7 @@ impl Screenshot {
             });
         Self {
             file,
+            synth_only,
             frames: 0,
             outcome: Default::default(),
             requested: false,
@@ -437,8 +439,18 @@ impl Screenshot {
             self.requested = true;
             let file = self.file.clone();
             let outcome = self.outcome.clone();
+            let synth_only = self.synth_only;
+            let bounds = synth_only.then(|| ctx.data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::unique("symp_focus_bounds"))
+            })).flatten();
+            let viewport = ctx.viewport_rect();
             ctx.request_screenshot(move |image| {
-                let result = save_png(&file, &image);
+                let result = if synth_only {
+                    bounds.and_then(|rect| crop_synth(&image, viewport, rect))
+                        .map_or_else(|| ShotOutcome::Failed("Focused instrument was outside the viewport".into()), |crop| save_png(&file, &crop))
+                } else {
+                    save_png(&file, &image)
+                };
                 if let Ok(mut slot) = outcome.lock() {
                     *slot = Some(result);
                 }
@@ -460,6 +472,20 @@ impl Screenshot {
         }
         None
     }
+}
+
+fn crop_synth(image: &egui::ColorImage, viewport: egui::Rect, rect: egui::Rect) -> Option<egui::ColorImage> {
+    let rect = rect.intersect(viewport);
+    if !rect.is_positive() || !viewport.is_positive() {
+        return None;
+    }
+    let scale = egui::vec2(image.width() as f32 / viewport.width(), image.height() as f32 / viewport.height());
+    let start = (rect.min - viewport.min) * scale;
+    let end = (rect.max - viewport.min) * scale;
+    let [x, y] = [start.x.ceil() as usize, start.y.ceil() as usize];
+    let right = (end.x.floor() as usize).min(image.width());
+    let bottom = (end.y.floor() as usize).min(image.height());
+    (right > x && bottom > y).then(|| image.region_by_pixels([x, y], [right - x, bottom - y]))
 }
 
 /// Writes `image` to `file` as PNG, or says why it could not.
@@ -494,6 +520,19 @@ pub fn report_without_window(out: &std::path::Path, error: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synth_crop_uses_viewport_points_and_clips_edges() {
+        let pixels = (0..48).map(|index| egui::Color32::from_gray(index)).collect();
+        let image = egui::ColorImage::new([8, 6], pixels);
+        let viewport = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(4.0, 3.0));
+        let rect = egui::Rect::from_min_max(egui::pos2(11.0, 21.0), egui::pos2(15.0, 22.0));
+        let crop = crop_synth(&image, viewport, rect).unwrap();
+        assert_eq!(crop.size, [6, 2]);
+        assert_eq!(crop.pixels[0], egui::Color32::from_gray(18));
+        assert_eq!(crop.pixels[11], egui::Color32::from_gray(31));
+        assert!(crop_synth(&image, viewport, egui::Rect::ZERO).is_none());
+    }
 
     #[test]
     fn the_bench_flag_takes_the_report_file() {

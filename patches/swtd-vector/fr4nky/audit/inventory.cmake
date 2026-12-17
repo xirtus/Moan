@@ -1,0 +1,7 @@
+juce_add_console_app(Fr4nkyInventory PRODUCT_NAME "Fr4nkyInventory")
+set(probe_sources ${FR4NKY_SOURCES})
+list(REMOVE_ITEM probe_sources src/PluginEditor.cpp)
+target_sources(Fr4nkyInventory PRIVATE "${CMAKE_CURRENT_LIST_DIR}/inventory.cpp" ${probe_sources})
+target_include_directories(Fr4nkyInventory PRIVATE dsp src)
+target_compile_definitions(Fr4nkyInventory PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1 JUCE_ALSA=0 JUCE_JACK=0 JucePlugin_Build_Standalone=0)
+target_link_libraries(Fr4nkyInventory PRIVATE Fr4nkyData juce::juce_audio_utils juce::juce_recommended_config_flags)

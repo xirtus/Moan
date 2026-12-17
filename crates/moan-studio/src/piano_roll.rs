@@ -356,6 +356,10 @@ pub enum Audition {
     Off {
         pitch: u8,
     },
+    OffTrack {
+        pitch: u8,
+        track: u16,
+    },
     /// A controller played live on a track: its number (128 is the pitch bend) and value.
     Control {
         track: u16,

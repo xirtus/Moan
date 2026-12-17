@@ -153,3 +153,62 @@ pub fn parse(bytes: &[u8]) -> Option<OdinPatch> {
     read_node(&mut c, &mut out, 0)?;
     Some(out)
 }
+
+#[cfg(feature = "symp")]
+impl OdinPatch {
+    /// Encode the flat Odin ValueTree stored in a portable .odin patch.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        fn count(out: &mut Vec<u8>, value: usize) {
+            let bytes = (value as u32).to_le_bytes();
+            let len = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |i| i + 1);
+            out.push(len as u8);
+            out.extend_from_slice(&bytes[..len]);
+        }
+        fn text(out: &mut Vec<u8>, value: &str) {
+            out.extend(value.bytes().filter(|byte| *byte != 0));
+            out.push(0);
+        }
+        fn number(out: &mut Vec<u8>, value: f64) {
+            count(out, 9);
+            out.push(4); // JUCE var double
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        fn string(out: &mut Vec<u8>, value: &str) {
+            count(out, 2 + value.bytes().filter(|byte| *byte != 0).count());
+            out.push(5); // JUCE var string
+            text(out, value);
+        }
+        let mut bytes = Vec::new();
+        text(&mut bytes, "Odin");
+        count(&mut bytes, 0);
+        count(&mut bytes, self.params.len() + self.nodes.len());
+        for (id, value) in &self.params {
+            text(&mut bytes, "PARAM");
+            count(&mut bytes, 2);
+            text(&mut bytes, "id");
+            string(&mut bytes, id);
+            text(&mut bytes, "value");
+            number(&mut bytes, f64::from(*value));
+            count(&mut bytes, 0);
+        }
+        for (node, properties) in &self.nodes {
+            text(&mut bytes, node);
+            count(&mut bytes, properties.iter().filter(|(_, v)| *v != Var::Other).count());
+            for (key, value) in properties {
+                match value {
+                    Var::Num(n) => {
+                        text(&mut bytes, key);
+                        number(&mut bytes, *n);
+                    }
+                    Var::Str(s) => {
+                        text(&mut bytes, key);
+                        string(&mut bytes, s);
+                    }
+                    Var::Other => {}
+                }
+            }
+            count(&mut bytes, 0);
+        }
+        bytes
+    }
+}

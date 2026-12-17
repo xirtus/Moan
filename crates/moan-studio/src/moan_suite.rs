@@ -240,13 +240,18 @@ fn bars_to_frames(bars: u32, bpm: f32) -> usize {
     ((secs * RATE as f64) as usize).clamp(RATE as usize, (RATE as usize) * 60)
 }
 
-pub fn show_windows(ctx: &egui::Context, project: &mut Project, suite: &mut MoanSuite) {
+pub fn show_windows(
+    ctx: &egui::Context,
+    project: &mut Project,
+    suite: &mut MoanSuite,
+    audition: &mut Vec<crate::piano_roll::Audition>,
+) {
     show_muse_window(ctx, project, &mut suite.muse);
     show_ariel_window(ctx, project, &mut suite.ariel);
     show_rack_window(ctx, project, &mut suite.rack);
     crate::modular_rack_ui::show_vibe_forge_window(ctx, project, &mut suite.vibe_forge);
     crate::modular_rack_ui::show_mix_doctor_window(ctx, project, &mut suite.mix_doctor);
-    crate::symp_ui::show_symp_window(ctx, &mut suite.symp, project);
+    crate::symp_ui::show_symp_window(ctx, &mut suite.symp, project, audition);
 }
 
 fn show_muse_window(ctx: &egui::Context, project: &mut Project, muse: &mut MuseState) {
@@ -745,7 +750,7 @@ pub fn control_bar_pills(ui: &mut Ui, right_x: f32, cy: f32, suite: &mut MoanSui
             }
         }
         resp.on_hover_text(match i {
-            0 => "Project SYMP — 55 pure-Rust instruments + 11 studio FX with Liquid Glass hardware faceplates",
+            0 => "Project SYMP — Pure-Rust instruments and studio effects with Liquid Glass hardware faceplates",
             1 => "Muse AI Studio — prompt-to-track, 6-stem split, Studio Chat",
             2 => "Ariel — native parallel-formant vocal & singing synth",
             _ => "EuropaRack — 33-module polyphonic West Coast & Eurorack patchbay",

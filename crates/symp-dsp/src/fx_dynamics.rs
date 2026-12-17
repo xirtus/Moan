@@ -392,6 +392,7 @@ pub struct SympDynamics {
     sc_hpf_r: SidechainHpf,
 
     // FET feedback stage state (L/R)
+    fet_peaks: [f32; 2],
     fet_fb_l: f32,
     fet_fb_r: f32,
     fet_gr_l: f32,
@@ -442,6 +443,7 @@ impl SympDynamics {
             params: defaults,
             sc_hpf_l: SidechainHpf::new(),
             sc_hpf_r: SidechainHpf::new(),
+            fet_peaks: [0.0; 2],
             fet_fb_l: 0.0,
             fet_fb_r: 0.0,
             fet_gr_l: 0.0,
@@ -501,6 +503,16 @@ impl SympDynamics {
         // Feedback topology mixes 65% previous stage output + 35% sidechain input
         let det_l = (0.65 * self.fet_fb_l.abs() + 0.35 * sc_l.abs()).max(1e-6);
         let det_r = (0.65 * self.fet_fb_r.abs() + 0.35 * sc_r.abs()).max(1e-6);
+        // A fast rectifier with a discharge path keeps the detector
+        // charged across waveform zero crossings. The envelope below
+        // still controls program release and transient attack.
+        let discharge = coeff_from_ms(if all_buttons { 6.0 } else { 14.0 }, sr);
+        let follow = |prev: &mut f32, x: f32| {
+            *prev = x + (*prev - x).max(0.0) * discharge;
+            *prev
+        };
+        let det_l = follow(&mut self.fet_peaks[0], det_l);
+        let det_r = follow(&mut self.fet_peaks[1], det_r);
         let det_linked = det_l.max(det_r);
         let lvl_l = lin_to_db(det_l + link * (det_linked - det_l));
         let lvl_r = lin_to_db(det_r + link * (det_linked - det_r));
@@ -830,6 +842,7 @@ impl SympEffect for SympDynamics {
     fn reset(&mut self) {
         self.sc_hpf_l.clear();
         self.sc_hpf_r.clear();
+        self.fet_peaks = [0.0; 2];
         self.fet_fb_l = 0.0;
         self.fet_fb_r = 0.0;
         self.fet_gr_l = 0.0;
@@ -1143,5 +1156,37 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod compressor_tone {
+    use super::*;
+
+    #[test]
+    fn bass_does_not_drive_cycle_gain_ripple() {
+        let mut fx = SympDynamics::new(48000.0);
+        for (id,value) in [(0, DynamicsMode::FetFast.as_f32()), (1,-24.0), (2,8.0), (3,0.1),
+                           (4,40.0), (6,0.0), (10,0.0), (11,0.0), (12,0.0), (13,1.0), (15,1.0)] {
+            fx.set_param(id, value);
+        }
+        fx.reset();
+        let mut left: Vec<_> = (0..48000).map(|n| {
+            0.6 * (core::f32::consts::TAU * (n % 800) as f32 / 800.0).sin()
+        }).collect();
+        let mut right = left.clone();
+        fx.process_stereo(&mut left, &mut right);
+        let harmonic = |k: f64| {
+            let (mut re,mut im) = (0.0,0.0);
+            for (i, sample) in left[24000..].iter().enumerate() {
+                let angle = k * i as f64 * core::f64::consts::TAU / 800.0;
+                re += f64::from(*sample) * angle.cos();
+                im += f64::from(*sample) * angle.sin();
+            }
+            re.hypot(im)
+        };
+        let third = 20.0 * (harmonic(3.0) / harmonic(1.0)).log10();
+        eprintln!("60 Hz FET H3 {third:.2} dBc");
+        assert!(third < -38.0);
     }
 }

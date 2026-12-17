@@ -88,6 +88,12 @@ pub enum MidiEvent {
         controller: u8,
         value: u8,
     },
+    /// MIDI channel aftertouch (7-bit pressure).
+    ChannelPressure {
+        sample_offset: u32,
+        channel: u8,
+        pressure: u8,
+    },
     /// MIDI Pitch Bend (`channel` 0..=15, 14-bit unsigned `value` 0..=16383, center = 8192).
     PitchBend {
         sample_offset: u32,

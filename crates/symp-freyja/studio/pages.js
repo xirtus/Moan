@@ -15,15 +15,9 @@ function buildPages(svg) {
   const cp = el('clipPath', { id: 'pageclip' }, defs);
   el('rect', { x: 54, y: 131, width: 1332, height: 757 }, cp);
   const root = el('g', { 'clip-path': 'url(#pageclip)' }, svg);
-  const wrap = document.createElement('div');
-  Object.assign(wrap.style, { position: 'absolute', inset: '0', pointerEvents: 'none', clipPath: 'inset(131px 54px 152px 54px)' });
-  document.getElementById('stage').appendChild(wrap);
   PAGE_NAMES.forEach((name, index) => {
     const g = el('g', {}, root);
-    const div = document.createElement('div');
-    div.style.cssText = 'position:absolute;inset:0;pointer-events:none';
-    wrap.appendChild(div);
-    pages.push({ index, name, g, div, build: PAGE_BUILD[index] });
+    pages.push({ index, name, g, build: PAGE_BUILD[index] });
   });
   // page markers engraved down the left walnut cheek
   const y0 = 170, dy = 112;
@@ -81,10 +75,8 @@ let hideTimer = 0;
 function layoutPages(anim) {
   pages.forEach((p) => {
     const y = (p.index - curPage) * PAGE_H;
-    for (const e of [p.g, p.div]) {
-      e.style.transition = anim ? 'transform .5s cubic-bezier(.2,.8,.2,1)' : 'none';
-      e.style.transform = `translateY(${y}px)`;
-    }
+    p.g.style.transition = anim ? 'transform .5s cubic-bezier(.2,.8,.2,1)' : 'none';
+    p.g.style.transform = `translateY(${y}px)`;
   });
   pageMarks.forEach((m, i) => {
     const on = i === curPage;
@@ -100,11 +92,11 @@ function goPage(i) {
   if (i === curPage) return;
   const from = curPage;
   curPage = i;
-  pages.forEach((p) => { if (p.index === i || p.index === from) { p.g.style.visibility = ''; p.div.style.visibility = ''; } });
+  pages.forEach((p) => { if (p.index === i || p.index === from) p.g.style.visibility = ''; });
   layoutPages(true);
   refresh();
   clearTimeout(hideTimer);
-  hideTimer = setTimeout(() => pages.forEach((p) => { const v = p.index === curPage ? '' : 'hidden'; p.g.style.visibility = v; p.div.style.visibility = v; }), 540);
+  hideTimer = setTimeout(() => pages.forEach((p) => { p.g.style.visibility = p.index === curPage ? '' : 'hidden'; }), 540);
   try { localStorage.setItem('freyja.page', String(i)); } catch (_) { /* ignore */ }
 }
 function linkTo(p, x, y, w, h, page, ret) {
@@ -316,7 +308,7 @@ function buildFilterPage(pg) {
   const FC = [FIL_C[0], FIL_C[1], '#22d3ee'];
   for (let f = 0; f < 3; f++) {
     const x = 86 + f * 432, y = 136, w = 408, n = f + 1, c = FC[f], k = (s) => `fil${n}_${s}`, is = (...t) => () => t.includes(get(k('type')));
-    cardT(pg, x, y, w, 528, f === 2 ? 'FILTER 3 · STEREO' : `FILTER ${n}`, c);
+    cardT(pg, x, y, w, 540, f === 2 ? 'FILTER 3 · STEREO' : `FILTER ${n}`, c);
     sel(pg, x + w - 150, y + 10, 134, FIL_TYPES, () => get(k('type')), (v) => set(k('type'), v));
     filPageLens[f] = lens(pg, x + 14, y + 52, w - 28, 130);
     const r1 = y + 262, r2 = y + 380;
@@ -333,13 +325,13 @@ function buildFilterPage(pg) {
     g = grp(pg, is(30)); tog(g, x + 312, r2 - 18, 76, 'INVERT', () => get(k('comb_polarity')) > 0.5, () => set(k('comb_polarity'), get(k('comb_polarity')) > 0.5 ? 0 : 1), c);
     const r3 = y + 470;
     g = grp(pg, is(35));
-    selId(g, x + 214, r3 - 14, 82, VOWELS, k('vowel_left'), 'FROM');
-    selId(g, x + 308, r3 - 14, 82, VOWELS, k('vowel_right'), 'TO');
+    selId(g, x + 214, r3 + 31, 82, VOWELS, k('vowel_left'), 'FROM');
+    selId(g, x + 308, r3 + 31, 82, VOWELS, k('vowel_right'), 'TO');
     if (f < 2) {
       el('text', { x: x + 16, y: r3 + 7, class: 'lbs', 'text-anchor': 'start' }, pg).textContent = 'IN';
       [1, 2, 3].forEach((s, i) => togId(pg, x + 40 + i * 50, r3 - 14, 44, String(s), k(`osc${s}`), OSC_C[i]));
       if (f === 1) togId(pg, x + 190, r3 - 14, 44, 'F1', 'fil2_fil1', FIL_C[0]);
-      togId(pg, x + w - 92, y + 470 + (f === 1 ? 0 : 0) - 14 + (is(35)() ? 0 : 0), 76, 'TO AMP', `fil${n}_to_amp`, AMP_C);
+      togId(pg, x + w - 92, r3 - 14, 76, 'TO AMP', `fil${n}_to_amp`, AMP_C);
     }
   }
   // amp + distortion
@@ -354,7 +346,7 @@ function buildFilterPage(pg) {
   selId(pg, 846, y + 90, 150, [[1, 'CLAMP'], [2, 'FOLD'], [3, 'ZERO'], [4, 'SINE'], [5, 'CUBE']], 'dist_algo', 'SHAPE');
   kn(pg, 1104, y + 106, 70, 'BOOST', 'dist_boost', 0, 1, { c: RB[0] });
   kn(pg, 1240, y + 106, 70, 'MIX', 'dist_drywet', 0, 1, { c: RB[0] });
-  refreshHooks.push(() => { if (curPage === 2) for (let f = 0; f < 3; f++) laser(filPageLens[f], filterPts(f), { gain: 0.95, base: filPageLens[f].cv.height * 0.62, bright: get(`fil${f + 1}_type`) === 1 ? 0.35 : 1 }); });
+  refreshHooks.push(() => { if (curPage === 2) for (let f = 0; f < 3; f++) laser(filPageLens[f], filterPts(f), { gain: 0.95, base: filPageLens[f].h * 0.62, bright: get(`fil${f + 1}_type`) === 1 ? 0.35 : 1 }); });
 }
 
 // ------------------------------------------------------------------ MOD page (the whole 9-row matrix)
@@ -370,7 +362,7 @@ function buildModPage(pg) {
   const x = 86, y = 136;
   card(pg, x, y, 1268, 744);
   el('text', { x: x + 20, y: y + 28, class: 'ttl' }, pg).textContent = 'MODULATION';
-  const cols = [[x + 56, 180, 'SOURCE'], [x + 252, 190, 'DESTINATION'], [x + 458, 150, 'AMOUNT'], [x + 624, 190, 'DESTINATION 2'], [x + 830, 150, 'AMOUNT'], [x + 996, 120, 'SCALED BY'], [x + 1128, 120, 'AMOUNT']];
+  const cols = [[x + 56, 180, 'SOURCE'], [x + 252, 190, 'DESTINATION'], [x + 458, 150, 'AMOUNT'], [x + 624, 190, 'DESTINATION 2'], [x + 830, 150, 'AMOUNT'], [x + 996, 120, 'SCALED BY'], [x + 1128, 82, 'AMOUNT']];
   cols.forEach(([cx, w, t]) => el('text', { x: cx + w / 2, y: y + 56, class: 'lbs' }, pg).textContent = t);
   for (let r = 0; r < 9; r++) {
     const ry = y + 70 + r * 72, col = RB[r % RB.length], on = () => get(`source_row_${r}`) !== 0;
@@ -383,7 +375,16 @@ function buildModPage(pg) {
     selId(pg, cols[3][0], ry, 190, dstItems, `dest_2_row_${r}`, null, 4);
     hsl(pg, cols[4][0], ry + 16, 150, `amount_1_row_${r}`, -1, 1, col, 'Amount 2');
     selId(pg, cols[5][0], ry, 120, srcItems, `scale_row_${r}`, null, 3);
-    hsl(pg, cols[6][0], ry + 16, 120, `amount_2_row_${r}`, -1, 1, col, 'Scale amount');
+    hsl(pg, cols[6][0], ry + 16, cols[6][1], `amount_2_row_${r}`, -1, 1, col, 'Scale amount');
+    const clear = el('g', {}, pg);
+    el('rect', { x: x + 1220, y: ry, width: 32, height: 32, rx: 5, fill: '#0b0f16', stroke: '#2a3242' }, clear);
+    el('path', { d: `M${x + 1231} ${ry + 11}l10 10m0 -10l-10 10`, fill: 'none', stroke: '#8fa0bb', 'stroke-width': 1.8, 'stroke-linecap': 'round' }, clear);
+    clickable(clear, `Clear modulation row ${r + 1}`, () => {
+      for (const field of ['source', 'dest_1', 'dest_2', 'scale', 'amount_0', 'amount_1', 'amount_2']) {
+        set(`${field}_row_${r}`, 0);
+      }
+      refresh();
+    });
   }
 }
 

@@ -1,0 +1,32 @@
+diff --git a/tools/render/render.cpp b/tools/render/render.cpp
+index b973813..5d289ab 100644
+--- a/tools/render/render.cpp
++++ b/tools/render/render.cpp
+@@ -32,6 +32,27 @@ int main(int argc, char **argv)
+         }
+         shell.panel.tick();
+         shell.palette.tick();
++        if (std::getenv("UM_LAYOUT")) {
++            const auto visit = [&](auto&& self, juce::Component& parent, juce::String path) -> void {
++                int i = 0;
++                for (auto* child : parent.getChildren()) {
++                    const auto id = path + "/" + juce::String(i++);
++                    auto label = child->getName();
++                    int param = -1;
++                    if (auto* c = dynamic_cast<um_ui::Control*>(child)) { param=c->index(); label=c->label; }
++                    if (auto* c = dynamic_cast<um_ui::Encoder*>(child)) { if (c->param) param=c->param(); }
++                    if (auto* c = dynamic_cast<um_ui::Button*>(child)) { if (c->param) param=c->param(); label=c->name; }
++                    std::cout << id << '\t' << typeid(*child).name() << '\t'
++                              << label.replaceCharacter(10,' ') << '\t' << param << '\t'
++                              << child->getBounds().toString() << '\t' << child->isVisible() << '\n';
++                    self(self,*child,id);
++                }
++            };
++            visit(visit,shell,"");
++            for (auto sec : shell.panel.zoomSections()) std::cout << "zoom" << '\t' << sec.area.toString() << '\n';
++            for (int k = 1; k < um_ui::NSECT; ++k) for (const auto& pg : shell.pages((um_ui::Sect)k))
++                std::cout << keys[k] << '\t' << pg.title << '\t' << pg.p[0] << '\t' << pg.p[1] << '\t' << pg.p[2] << '\t' << pg.p[3] << '\n';
++        }
+         auto img = shell.createComponentSnapshot(shell.getLocalBounds(), true, scale);
+         juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(out);
+         f.deleteFile();

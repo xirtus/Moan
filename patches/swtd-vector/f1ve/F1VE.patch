@@ -1,0 +1,628 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -69,9 +69,6 @@ juce_add_binary_data(Fake5Data SOURCES
+     fonts/FiraSans-Bold.ttf
+     fonts/FiraSans-ExtraBold.ttf
+     fonts/AnonymousPro-Bold.ttf
+-    res/swtdr34mz-tag.png
+-    res/knob-take5.png
+-    res/cutoff-take5.png
+     swtd-hw/synths/sequential-take-5.json)
+ 
+ target_sources(Fake5 PRIVATE
+diff --git a/src/ui/Look.cpp b/src/ui/Look.cpp
+index c95f7ae..2968dbc 100644
+--- a/src/ui/Look.cpp
++++ b/src/ui/Look.cpp
+@@ -13,8 +13,6 @@ namespace f5ui
+ struct Store
+ {
+     juce::Typeface::Ptr t[4];
+-    juce::Image tag;
+-    std::map<int, juce::Image> coat[2];  /* the powder coat's tile, per pixel density: the panel's, the plates' */
+ };
+ static Store *store = nullptr;
+ static Store &get()
+@@ -26,7 +24,6 @@ static Store &get()
+         store->t[1] = juce::Typeface::createSystemTypefaceFor(BinaryData::FiraSansBold_ttf, BinaryData::FiraSansBold_ttfSize);
+         store->t[2] = juce::Typeface::createSystemTypefaceFor(BinaryData::FiraSansExtraBold_ttf, BinaryData::FiraSansExtraBold_ttfSize);
+         store->t[3] = juce::Typeface::createSystemTypefaceFor(BinaryData::AnonymousProBold_ttf, BinaryData::AnonymousProBold_ttfSize);
+-        store->tag = juce::ImageFileFormat::loadFrom(BinaryData::swtdr34mztag_png, BinaryData::swtdr34mztag_pngSize);
+     }
+     return *store;
+ }
+@@ -37,7 +34,6 @@ UiResources::~UiResources()
+     delete store;
+     store = nullptr;
+     juce::Typeface::clearTypefaceCache();
+-    juce::ImageCache::releaseUnusedImages();
+ }
+ 
+ juce::Font font(Face f, float height) { return juce::Font(juce::FontOptions(get().t[(int)f]).withHeight(height)); }
+@@ -105,27 +101,6 @@ static KGeo knobGeo(juce::Rectangle<float> r, KnobKind kind)
+     }
+     return k;
+ }
+-/* the small knobs are a photo of a real Take 5's knob (res/knob-take5.png, cut out): its foot circle and cap in the
+- * picture's fractions, so the drawn pointer and the wear sit where the photo's cap and skirt are */
+-static constexpr float SPR_FX = 0.5f, SPR_FY = 0.5f, SPR_R = 0.4776f;
+-static juce::Image knobPhoto() { return juce::ImageCache::getFromMemory(BinaryData::knobtake5_png, BinaryData::knobtake5_pngSize); }
+-static juce::Image cutoffPhoto() { return juce::ImageCache::getFromMemory(BinaryData::cutofftake5_png, BinaryData::cutofftake5_pngSize); }
+-static juce::Image photoOf(const KGeo &G) { return G.big ? cutoffPhoto() : knobPhoto(); }
+-static juce::Rectangle<float> photoRect(const KGeo &G)
+-{
+-    if (G.big) {   /* CUTOFF: its photo's bell (radius 0.4932 of the picture) on the dish's circle */
+-        const float W = G.rb / 0.4932f;
+-        return {G.c.x - 0.5007f * W, G.c.y - 0.5007f * W, W, W};
+-    }
+-    const float W = G.rs / SPR_R;
+-    return {G.cs.x - SPR_FX * W, G.cs.y - SPR_FY * W, W, W};
+-}
+-static void clipToPhoto(juce::Graphics &g, const KGeo &G)
+-{
+-    auto img = photoOf(G);
+-    auto rr = photoRect(G);
+-    g.reduceClipRegion(img, juce::AffineTransform::scale(rr.getWidth() / (float)img.getWidth()).translated(rr.getX(), rr.getY()));
+-}
+ /* the knurled skirt's outline: round, a narrow notch where each flute reaches the edge */
+ static juce::Path serrated(juce::Point<float> c, float r, int teeth, float depth, float sharp = 6.0f)
+ {
+@@ -144,16 +119,13 @@ static juce::Path serrated(juce::Point<float> c, float r, int teeth, float depth
+     return p;
+ }
+ 
+-void drawKnob(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, bool scale, bool photo)
++void drawKnob(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, bool scale, bool body)
+ {
+     using namespace juce;
+     const float d = jmin(r.getWidth(), r.getHeight()), R = d * 0.5f;
+     const Point<float> c = r.getCentre();
+     const bool big = kind == KnobKind::big;
+     const float rb = R * (big ? 0.66f : 0.70f);       /* the skirt's foot */
+-    const float ro = rb * (big ? 0.58f : 0.64f);      /* the chrome ring */
+-    const float rc = ro * 0.86f;                       /* the cap */
+-
+     if (big) {                                         /* CUTOFF's accent ring: a band and its rays */
+         g.setColour(col::orange);
+         Path ring;
+@@ -179,73 +151,38 @@ void drawKnob(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, bool s
+         g.setColour(Colours::black.withAlpha(0.13f - 0.018f * (float)i));
+         g.fillEllipse(Rectangle<float>(s * 2.0f, s * 2.0f).withCentre(c.translated(rb * (0.04f + 0.02f * (float)i), rb * (0.08f + 0.035f * (float)i))));
+     }
+-    const KGeo G = knobGeo(r, kind);
+-    juce::ignoreUnused(ro);
+-    if (!photo)
+-        return;                                        /* (the knob itself: drawKnobTurning) */
+-    if (!big) {
+-        g.setOpacity(1.0f);
+-        g.drawImage(knobPhoto(), photoRect(G), RectanglePlacement::stretchToFit);
+-        return;
+-    }
+-    if (big) {   /* CUTOFF: a photo of the real one from above, knob and bell, the pointer retouched out */
+-        g.setOpacity(1.0f);
+-        g.drawImage(cutoffPhoto(), photoRect(G), RectanglePlacement::stretchToFit);
+-        return;
+-    }
+-    const bool photoCutoff = true;
+-    if (big) {   /* CUTOFF's dish: a smooth black cup round the knob, its far wall in shade, its near wall catching light */
+-        auto dish = Rectangle<float>(rb * 2.0f, rb * 2.0f).withCentre(c);
+-        /* worked out point by point: a rounded lip (a quarter torus) running down into a smooth cup - the lamp at the
+-         * upper left lies on the lip as a soft glow that swells and fades with its curve, no edge anywhere */
+-        const float dens = jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+-        const int n = jmax(8, (int)std::ceil(rb * 2.0f * dens));
+-        Image im(Image::ARGB, n, n, true);
+-        {
+-            Image::BitmapData bd(im, Image::BitmapData::writeOnly);
+-            const float px = 2.0f * rb / (float)n, lamp = -2.36f;
+-            for (int y = 0; y < n; y++)
+-                for (int x = 0; x < n; x++) {
+-                    float dx = ((float)x + 0.5f) * px - rb, dy = ((float)y + 0.5f) * px - rb;
+-                    float rr = std::sqrt(dx * dx + dy * dy) / rb;
+-                    if (rr > 1.0f)
+-                        continue;
+-                    float cd = std::cos(std::atan2(dy, dx) - lamp);
+-                    /* a smooth black bell, as on the Take 5: from the panel it swells up toward the knob, steepest
+-                     * halfway - the slope facing the lamp (upper left) takes a broad soft sheen, the far slope falls
+-                     * into shade; no lip, no edge, the knob simply standing on it */
+-                    float u = jlimit(0.0f, 1.0f, (1.0f - rr) / 0.36f);              /* 0 at the panel, 1 at the knob */
+-                    float slope = std::pow(std::sin(u * MathConstants<float>::pi * 0.92f), 0.9f);
+-                    float v = 0.045f + 0.012f * u
+-                              + 0.30f * std::pow(jmax(0.0f, cd), 1.6f) * slope
+-                              + 0.05f * std::exp(-std::pow((u - 0.35f) / 0.2f, 2.0f)) * jmax(0.0f, cd)
+-                              - 0.035f * jmax(0.0f, -cd) * slope;
+-                    float edge = jlimit(0.0f, 1.0f, (1.0f - rr) * rb * dens / 1.2f);
+-                    float g8 = jlimit(0.0f, 1.0f, v);
+-                    bd.setPixelColour(x, y, Colour::fromFloatRGBA(g8, g8, g8 * 1.03f, edge));
+-                }
+-        }
+-        g.setOpacity(1.0f);
+-        g.drawImage(im, dish, RectanglePlacement::stretchToFit);
+-        g.setColour(Colours::black.withAlpha(0.85f));
+-        g.drawEllipse(dish, jmax(0.8f, d * 0.01f));
+-        {   /* the knob's shadow in the cup: one soft falloff, down and to the right */
+-            auto sc = G.cs.translated(G.rs * 0.05f, G.rs * 0.09f);
+-            ColourGradient sh(Colours::black.withAlpha(0.45f), sc.x, sc.y, Colours::black.withAlpha(0.0f), sc.x + G.rs * 1.22f, sc.y, true);
+-            sh.addColour(0.75, Colours::black.withAlpha(0.30f));
+-            g.setGradientFill(sh);
+-            g.fillEllipse(Rectangle<float>(G.rs * 2.56f, G.rs * 2.56f).withCentre(sc));
+-        }
+-    }
+-    if (photoCutoff) {
+-        g.setOpacity(1.0f);
+-        g.drawImage(knobPhoto(), photoRect(G), RectanglePlacement::stretchToFit);
+-        return;
++    if (body) drawKnobTurning(g, r, kind, 0.5f);
++}
++
++void drawKnobTurning(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, float pos)
++{
++    using namespace juce;
++    const auto G = knobGeo(r, kind);
++    const float d = jmin(r.getWidth(), r.getHeight());
++    const bool big = G.big;
++    const float turn = knobTurn(pos, kind);
++    if (big) {
++        auto bell = Rectangle<float>(2 * G.rb, 2 * G.rb).withCentre(G.c);
++        auto axis = Point<float>(-0.62f, -0.78f) * G.rb;
++        ColourGradient rim(Colour(0xff424346), G.c + axis, Colour(0xff070709), G.c - axis, false);
++        rim.addColour(0.19, Colour(0xff292b2e));
++        rim.addColour(0.62, Colour(0xff101113));
++        g.setGradientFill(rim);
++        g.fillEllipse(bell);
++        ColourGradient dish(Colour(0xd0000000), G.cs, Colour(0x88000000), G.cs.translated(G.rb, 0), true);
++        dish.addColour(0.69, Colour(0xb8000000));
++        dish.addColour(0.84, Colour(0x00000000));
++        g.setGradientFill(dish);
++        g.fillEllipse(bell);
++        g.setColour(Colour(0xc0000000));
++        g.drawEllipse(bell, 1.0f);
+     }
+     /* the skirt: soft-touch rubber, matte charcoal, a cone seen from above - broad flutes running down it, a notch
+      * where each meets the edge; no shine, the light only shading its slopes */
+     const int teeth = big ? 30 : 18;
++    const auto rotate = AffineTransform::rotation(turn, G.cs.x, G.cs.y);
+     Path sk = serrated(G.cs, G.rs, teeth, big ? 0.025f : 0.008f);
++    sk.applyTransform(rotate);
+     {
+         ColourGradient cg(Colour(0xff434448), G.cs.x - G.rs * 0.75f, G.cs.y - G.rs * 0.85f, Colour(0xff17181a), G.cs.x + G.rs * 0.7f, G.cs.y + G.rs * 0.85f, false);
+         g.setGradientFill(cg);
+@@ -256,10 +193,10 @@ void drawKnob(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, bool s
+         g.fillPath(sk);
+     }
+     for (int i = 0; i < teeth; i++) {
+-        float a = MathConstants<float>::twoPi * (float)i / (float)teeth;
++        float a = turn + MathConstants<float>::twoPi * (float)i / (float)teeth;
+         float lit = 0.5f + 0.5f * std::cos(a + 2.35f);
+         auto q0 = G.cc.getPointOnCircumference(G.rk * (big ? 1.2f : 1.28f), a), q1 = G.cs.getPointOnCircumference(G.rs * 0.95f, a);
+-        auto n = Point<float>(std::cos(a + 1.5708f), std::sin(a + 1.5708f));
++        auto n = Point<float>(std::cos(a), std::sin(a));
+         float w0 = d * 0.003f, w1 = d * (big ? 0.006f : 0.008f);
+         Path gr;
+         gr.startNewSubPath(q0 + n * w0);
+@@ -273,6 +210,8 @@ void drawKnob(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, bool s
+         g.drawLine(Line<float>(q0 + n * (w0 + 0.5f), q1 + n * (w1 + 0.6f)), jmax(0.5f, d * 0.008f));
+     }
+     {
++        Graphics::ScopedSaveState grainState(g);
++        g.addTransform(rotate);
+         Random grain(7);                               /* the soft-touch finish's fine tooth */
+         for (int i = 0; i < (int)(G.rs * G.rs * 0.6f); i++) {
+             auto p = G.cs.getPointOnCircumference(G.rk + (G.rs - G.rk) * grain.nextFloat(), grain.nextFloat() * 6.2832f);
+@@ -292,9 +231,9 @@ void drawKnob(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, bool s
+         Path cr = big ? serrated(cc, rk * 1.2f, teeth, 0.08f) : serrated(cc, rk * 1.28f, teeth, 0.13f, 10.0f);
+         ColourGradient cg(Colour(0xff47484c), cc.x - rk, cc.y - rk, Colour(0xff222326), cc.x + rk, cc.y + rk, false);
+         g.setGradientFill(cg);
+-        g.fillPath(cr);
++        g.fillPath(cr, rotate);
+         g.setColour(Colours::black.withAlpha(0.55f));
+-        g.strokePath(cr, PathStrokeType(jmax(0.5f, rk * 0.025f)));
++        g.strokePath(cr, PathStrokeType(jmax(0.5f, rk * 0.025f)), rotate);
+     }
+     g.setColour(Colour(0xff0c0c0e));                   /* the seat it sits in */
+     g.fillEllipse(cap.expanded(rk * 0.03f));
+@@ -329,117 +268,6 @@ float knobTurn(float pos, KnobKind kind)
+ }
+ juce::Point<float> knobCentre(juce::Rectangle<float> r, KnobKind kind) { return knobGeo(r, kind).cs; }
+ 
+-/* the photo split in two, once per size: its light (each ring averaged over a wide arc round the knob's centre: what
+- * the lamp does) and its structure (the rest: flutes, grain, dust). Turned, the structure moves, the light stays. */
+-namespace
+-{
+-struct TurnSrc {
+-    int W = 0;
+-    float cx = 0, cy = 0, rad = 0;
+-    std::vector<float> orig, base, det;   /* premultiplied RGBA */
+-};
+-float samp(const std::vector<float> &a, int W, float x, float y, int ch)
+-{
+-    x = juce::jlimit(0.0f, (float)W - 1.001f, x), y = juce::jlimit(0.0f, (float)W - 1.001f, y);
+-    int x0 = (int)x, y0 = (int)y;
+-    float fx = x - (float)x0, fy = y - (float)y0;
+-    auto at = [&](int xx, int yy) { return a[((size_t)yy * (size_t)W + (size_t)xx) * 4 + (size_t)ch]; };
+-    return (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+-}
+-std::shared_ptr<const TurnSrc> makeTurnSrc(const juce::Image &photo, int W, float cx, float cy, float rad)
+-{
+-    auto s = std::make_shared<TurnSrc>();
+-    s->W = W, s->cx = cx, s->cy = cy, s->rad = rad;
+-    const size_t n = (size_t)W * (size_t)W * 4;
+-    s->orig.assign(n, 0.0f), s->base.assign(n, 0.0f), s->det.assign(n, 0.0f);
+-    juce::Image im = photo.rescaled(W, W, juce::Graphics::highResamplingQuality);
+-    {
+-        juce::Image::BitmapData bd(im, juce::Image::BitmapData::readOnly);
+-        for (int y = 0; y < W; y++)
+-            for (int x = 0; x < W; x++) {
+-                auto c = bd.getPixelColour(x, y);
+-                float a = c.getFloatAlpha();
+-                size_t i = ((size_t)y * (size_t)W + (size_t)x) * 4;
+-                s->orig[i] = c.getFloatRed() * a, s->orig[i + 1] = c.getFloatGreen() * a, s->orig[i + 2] = c.getFloatBlue() * a, s->orig[i + 3] = a;
+-            }
+-    }
+-    const int K = 24;
+-    const float span = 1.1f;   /* (+-63 degrees: wider than any flute or speck, narrower than the lamp's light) */
+-    for (int y = 0; y < W; y++)
+-        for (int x = 0; x < W; x++) {
+-            size_t i = ((size_t)y * (size_t)W + (size_t)x) * 4;
+-            float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy, rr = std::sqrt(dx * dx + dy * dy);
+-            if (rr > rad || rr < 0.5f) {
+-                for (int ch = 0; ch < 4; ch++)
+-                    s->base[i + ch] = s->orig[i + ch];
+-                continue;
+-            }
+-            float a0 = std::atan2(dy, dx), acc[4] = {0, 0, 0, 0}, wsum = 0;
+-            for (int k = -K; k <= K; k++) {
+-                float t = (float)k / (float)K, wgt = 0.5f + 0.5f * std::cos(t * juce::MathConstants<float>::pi);
+-                float a = a0 + t * span;
+-                float sx = cx + rr * std::cos(a) - 0.5f, sy = cy + rr * std::sin(a) - 0.5f;
+-                for (int ch = 0; ch < 4; ch++)
+-                    acc[ch] += wgt * samp(s->orig, W, sx, sy, ch);
+-                wsum += wgt;
+-            }
+-            for (int ch = 0; ch < 4; ch++) {
+-                s->base[i + ch] = acc[ch] / wsum;
+-                s->det[i + ch] = s->orig[i + ch] - s->base[i + ch];
+-            }
+-        }
+-    return s;
+-}
+-} // namespace
+-
+-void drawKnobTurning(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, float pos)
+-{
+-    using namespace juce;
+-    const KGeo G = knobGeo(r, kind);
+-    const auto pr = photoRect(G);
+-    const float sc = jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+-    const int W = jlimit(8, 1024, (int)std::ceil(pr.getWidth() * sc));
+-    const float s = (float)W / pr.getWidth();
+-    const float cx = (G.cs.x - pr.getX()) * s, cy = (G.cs.y - pr.getY()) * s;
+-    const float rad = (G.big ? G.rs * 1.04f : G.rs * 1.06f) * s;   /* (the knob: CUTOFF's bell stays put) */
+-    /* the split is kept per photo and size (shared: every small knob the same) */
+-    static thread_local std::shared_ptr<const TurnSrc> cache[2];
+-    auto &src = cache[G.big ? 1 : 0];
+-    if (!src || src->W != W || std::abs(src->cx - cx) > 0.01f || std::abs(src->cy - cy) > 0.01f || std::abs(src->rad - rad) > 0.01f)
+-        src = makeTurnSrc(photoOf(G), W, cx, cy, rad);
+-    const TurnSrc &S = *src;
+-    const float a = knobTurn(pos, kind), ca = std::cos(-a), sa = std::sin(-a);
+-    Image im(Image::ARGB, W, W, true);
+-    {
+-        Image::BitmapData bd(im, Image::BitmapData::writeOnly);
+-        for (int y = 0; y < W; y++)
+-            for (int x = 0; x < W; x++) {
+-                size_t i = ((size_t)y * (size_t)W + (size_t)x) * 4;
+-                float A = S.orig[i + 3];
+-                if (A <= 0.0f)
+-                    continue;
+-                float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy, rr = std::sqrt(dx * dx + dy * dy);
+-                float px[4];
+-                if (rr > rad) {
+-                    for (int ch = 0; ch < 4; ch++)
+-                        px[ch] = S.orig[i + ch];
+-                } else {
+-                    float sx = cx + dx * ca - dy * sa - 0.5f, sy = cy + dx * sa + dy * ca - 0.5f;
+-                    float blend = jlimit(0.0f, 1.0f, (rad - rr) / jmax(1.0f, rad * 0.04f));   /* (no seam at the edge) */
+-                    for (int ch = 0; ch < 4; ch++) {
+-                        float turned = S.base[i + ch] + samp(S.det, W, sx, sy, ch);
+-                        px[ch] = turned * blend + S.orig[i + ch] * (1.0f - blend);
+-                    }
+-                }
+-                float al = jlimit(0.0f, 1.0f, A);
+-                float rr8 = jlimit(0.0f, al, px[0]), gg8 = jlimit(0.0f, al, px[1]), bb8 = jlimit(0.0f, al, px[2]);
+-                bd.setPixelColour(x, y, al > 0.0f ? Colour::fromFloatRGBA(rr8 / al, gg8 / al, bb8 / al, al) : Colours::transparentBlack);
+-            }
+-    }
+-    g.setOpacity(1.0f);
+-    g.drawImage(im, pr, RectanglePlacement::stretchToFit);
+-}
+-
+ void drawKnobPointer(juce::Graphics &g, juce::Rectangle<float> r, float pos, KnobKind kind)
+ {
+     using namespace juce;
+@@ -700,61 +528,20 @@ void drawSection(juce::Graphics &g, juce::Rectangle<float> r, const juce::String
+ /* The finish: a powder coat, a dense, even field of tiny round bumps lit from the upper left (a bright crown, a dark
+  * foot), the pigment's grain between them: at arm's length soft matte metal, close up a fine pebbling. Made at the
+  * pixel density it is shown at, kept per density, tiling seamlessly. */
+-static juce::Image makeCoat(float sc, float strength)
+-{
+-    using namespace juce;
+-    const int T = 512;
+-    std::vector<float> h((size_t)(T * T), 0.0f);
+-    Random rnd(7719);
+-    const float spacing = jmax(1.6f, 1.05f * sc);
+-    const int n = (int)((float)T / spacing);
+-    const float cell = (float)T / (float)n;
+-    for (int gy = 0; gy < n; gy++)
+-        for (int gx = 0; gx < n; gx++) {
+-            float cx = ((float)gx + 0.2f + 0.6f * rnd.nextFloat()) * cell, cy = ((float)gy + 0.2f + 0.6f * rnd.nextFloat()) * cell;
+-            float rad = cell * (0.42f + 0.18f * rnd.nextFloat()), amp = 0.7f + 0.5f * rnd.nextFloat();
+-            int x0 = (int)std::floor(cx - rad * 1.8f), x1 = (int)std::ceil(cx + rad * 1.8f);
+-            int y0 = (int)std::floor(cy - rad * 1.8f), y1 = (int)std::ceil(cy + rad * 1.8f);
+-            for (int y = y0; y <= y1; y++)
+-                for (int x = x0; x <= x1; x++) {
+-                    float dx = ((float)x - cx) / rad, dy = ((float)y - cy) / rad, e = dx * dx + dy * dy;
+-                    if (e < 3.2f)
+-                        h[(size_t)(((y % T + T) % T) * T + ((x % T + T) % T))] += amp * std::exp(-e);
+-                }
+-        }
+-    Image im(Image::ARGB, T, T, true);
+-    Image::BitmapData bd(im, Image::BitmapData::writeOnly);
+-    const float LX = -0.55f, LY = -0.68f, LZ = 0.48f, ln = std::sqrt(LX * LX + LY * LY + LZ * LZ);
+-    const float lx = LX / ln, ly = LY / ln, lz = LZ / ln, k = 0.9f;
+-    const float soft = jlimit(0.55f, 1.0f, sc * 0.5f) * strength;
+-    for (int y = 0; y < T; y++)
+-        for (int x = 0; x < T; x++) {
+-            float dx = h[(size_t)(y * T + (x + 1) % T)] - h[(size_t)(y * T + (x + T - 1) % T)];
+-            float dy = h[(size_t)(((y + 1) % T) * T + x)] - h[(size_t)(((y + T - 1) % T) * T + x)];
+-            float nx = -dx * k, ny = -dy * k, nl = std::sqrt(nx * nx + ny * ny + 1.0f);
+-            float v = (nx * lx + ny * ly + lz) / nl - lz + (rnd.nextFloat() - 0.5f) * 0.05f;
+-            Colour c = v > 0.0f ? Colour(0xffe8e6e0).withAlpha(soft * jmin(0.08f, v * 0.22f)) : Colours::black.withAlpha(soft * jmin(0.42f, -v * 0.75f));
+-            bd.setPixelColour(x, y, c);
+-        }
+-    return im;
+-}
+-
+ static void coat(juce::Graphics &g, juce::Rectangle<float> r, float sc, int which, const juce::Path *clip = nullptr)
+ {
+     using namespace juce;
+-    auto &cache = get().coat[which];
+-    int key = jlimit(4, 32, (int)std::lround(sc * 4.0f));
+-    auto it = cache.find(key);
+-    if (it == cache.end())
+-        it = cache.emplace(key, makeCoat((float)key / 4.0f, which ? 0.8f : 1.0f)).first;
+-    Graphics::ScopedSaveState ss(g);
+-    if (clip)
+-        g.reduceClipRegion(*clip);
+-    else
+-        g.reduceClipRegion(r.toNearestInt());
+-    float k = 4.0f / (float)key;
+-    g.setFillType(FillType(it->second, AffineTransform::scale(k).translated(r.getX(), r.getY())));
+-    g.fillRect(r);
++    Graphics::ScopedSaveState saved(g);
++    if (clip) g.reduceClipRegion(*clip);
++    else g.reduceClipRegion(r.toNearestInt());
++    Random noise(1763 + which);
++    float size = jlimit(0.56f, 1.0f, 0.92f / sc);
++    int count = (int)(r.getWidth() * r.getHeight() / 52.0f);
++    for (int i = 0; i < count; ++i) {
++        auto p = r.getRelativePoint(noise.nextFloat(), noise.nextFloat());
++        g.setColour(Colour(i % 2 ? 0x0fffffff : 0x49000000));
++        g.fillEllipse(p.x, p.y, size, size * 0.75f);
++    }
+ }
+ 
+ void drawPanelFace(juce::Graphics &g, juce::Rectangle<float> r, float sc)
+@@ -956,14 +743,46 @@ void drawScrew(juce::Graphics &g, juce::Point<float> c, float rr)
+ 
+ void drawTag(juce::Graphics &g, juce::Rectangle<float> r, juce::Colour c)
+ {
+-    const juce::Image &tag = get().tag;
+-    if (tag.isNull())
+-        return;
+-    auto fit = juce::RectanglePlacement(juce::RectanglePlacement::centred).appliedTo(tag.getBounds().toFloat(), r);
++    auto place = juce::RectanglePlacement(juce::RectanglePlacement::centred);
++    auto fit = place.appliedTo(juce::Rectangle<float>(900, 107), r);
++    juce::Graphics::ScopedSaveState saved(g);
++    g.addTransform(juce::AffineTransform::scale(fit.getWidth() / 600, fit.getHeight() / 73)
++                       .translated(fit.getX(), fit.getY()));
++    juce::Path frame;
++    for (float x : { 0.0f, 26.0f, 52.0f }) {
++        frame.startNewSubPath(x, 72);
++        frame.lineTo(x + 51, 1);
++        frame.lineTo(x + 69, 1);
++        frame.lineTo(x + 18, 72);
++        frame.closeSubPath();
++    }
++    frame.startNewSubPath(85, 69);
++    frame.lineTo(136, 4);
++    frame.lineTo(586, 4);
++    frame.quadraticTo(603, 4, 591, 24);
++    frame.lineTo(566, 69);
++    frame.closeSubPath();
+     g.setColour(c);
+-    g.drawImage(tag, fit, juce::RectanglePlacement::stretchToFit, true);
++    frame.startNewSubPath(99, 64); frame.lineTo(141, 8); frame.lineTo(586, 8);
++    frame.quadraticTo(596, 8, 585, 24); frame.lineTo(562, 64); frame.closeSubPath();
++    frame.setUsingNonZeroWinding(false);
++    g.fillPath(frame);
++    juce::Path letters;
++    letters.restoreFromString(
++        "m 46 0 l 6 0 0 6 0 20 5 25 33 25 33 31 0 31 0 42 41 42 47 36 47 21 42 16 14 16 14 11 46 11 z "
++        "m 47 0 l 60 0 67 23 74 0 86 0 93 23 99 0 112 0 99 42 87 42 80 20 73 42 61 42 z "
++        "m 114 0 l 154 0 154 11 141 11 141 42 127 42 127 11 114 11 z "
++        "m 158 0 l 195 0 202 7 202 35 195 42 158 42 z m 172 11 l 187 11 189 14 189 28 187 31 172 31 z "
++        "m 206 0 l 247 0 253 6 253 22 246 28 241 28 257 42 239 42 222 26 220 26 220 42 206 42 z m 220 11 l 239 11 239 17 220 17 z "
++        "m 258 0 l 297 0 303 6 303 16 299 21 303 25 303 36 297 42 258 42 258 31 289 31 289 26 268 26 268 16 289 16 289 11 258 11 z "
++        "m 306 26 l 326 0 343 0 343 24 350 24 350 34 343 34 343 42 330 42 330 34 306 34 z m 320 24 l 330 24 330 11 z "
++        "m 353 0 l 367 0 380 20 393 0 407 0 407 42 394 42 394 21 380 41 366 21 366 42 353 42 z "
++        "m 412 0 l 457 0 457 10 430 31 457 31 457 42 412 42 412 32 438 11 412 11 z");
++    letters.setUsingNonZeroWinding(false);
++    g.fillPath(letters, juce::AffineTransform(0.94f, -0.62f, 150, 0, 1, 15));
+ }
+ 
++
+ void drawLogo(juce::Graphics &g, juce::Rectangle<float> r, juce::Colour c)
+ {
+     using namespace juce;
+@@ -1048,7 +867,9 @@ void drawKnobWear(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, in
+     /* how much this one is turned: most a little, a few a lot (the ones every patch reaches for) */
+     const float used = 0.05f + 0.95f * std::pow(rnd.nextFloat(), 1.6f);
+     Graphics::ScopedSaveState clipSt(g);
+-    clipToPhoto(g, G);
++    Path mask;
++    mask.addEllipse(Rectangle<float>(G.rs * 2.0f, G.rs * 2.0f).withCentre(G.cs));
++    g.reduceClipRegion(mask);
+     const float dusty = (1.0f - used) * (0.4f + 0.6f * rnd.nextFloat());   /* the ones left alone gather dust */
+     {   /* the thumb's shine on the cap */
+         float a = rnd.nextFloat() * 6.283f;
+@@ -1149,26 +970,18 @@ juce::Image makeSheen(int w, int h, float density)
+     using namespace juce;
+     const int W = jmax(1, (int)std::ceil((float)w * density)), H = jmax(1, (int)std::ceil((float)h * density));
+     Image im(Image::ARGB, W, H, true);
+-    Image::BitmapData bd(im, Image::BitmapData::writeOnly);
+-    uint32_t seed = 0x9e3779b9u;
+-    auto rnd = [&seed] {
+-        seed ^= seed << 13;
+-        seed ^= seed >> 17;
+-        seed ^= seed << 5;
+-        return (float)(seed & 0xffffff) / 16777216.0f;
+-    };
+-    const float cx = 0.02f, cy = 0.40f;             /* (the reflection's middle, in the panel's fractions) */
+-    for (int y = 0; y < H; y++) {
+-        float fy = ((float)y / (float)H - cy) / 0.95f;
+-        for (int x = 0; x < W; x++) {
+-            float fx = ((float)x / (float)W - cx) / 0.55f;
+-            float lobe = std::exp(-(fx * fx + fy * fy));   /* the broad glow */
+-            float core = std::exp(-(fx * fx * 4.0f + fy * fy * 2.5f));   /* its brighter middle */
+-            /* a matte satin coat: the lamp a broad soft brightening, the coat's own grain barely breaking it up */
+-            float a = (0.085f * lobe + 0.055f * core) * (0.9f + 0.2f * rnd());
+-            bd.setPixelColour(x, y, Colour(0xfff4f2ee).withAlpha(jlimit(0.0f, 0.6f, a)));
+-        }
++    Graphics g(im);
++    Point<float> lamp((float)W * 0.02f, (float)H * 0.4f);
++    const float sx = (float)W * 0.55f, sy = (float)H * 0.95f;
++    g.addTransform(AffineTransform::scale(sx, sy).translated(lamp.x, lamp.y));
++    ColourGradient reflection(Colour(0x24f4f2ee), 0, 0, Colour(0x00f4f2ee), 2, 0, true);
++    for (int i = 1; i < 16; ++i) {
++        float d = (float)i / 8.0f;
++        float alpha = 0.085f * std::exp(-d * d) + 0.055f * std::exp(-3.3f * d * d);
++        reflection.addColour((double)d / 2.0, Colour(0xfff4f2ee).withAlpha(alpha));
+     }
++    g.setGradientFill(reflection);
++    g.fillRect(-1.0f, -1.0f, 3.0f, 3.0f);
+     return im;
+ }
+ 
+@@ -1182,26 +995,6 @@ void drawKnobLight(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, f
+     const KGeo G = knobGeo(r, kind);
+     const Point<float> c = G.cc;
+     const float rk = G.rk;
+-    {   /* the photo has its own rubber and light: only this knob's own grey, the lamp's strength here, dust */
+-        const float lx = (fx - 0.02f) / 0.75f, ly = (fy - 0.40f) / 1.1f;
+-        const float L = std::exp(-(lx * lx + ly * ly));
+-        Graphics::ScopedSaveState st(g);
+-        clipToPhoto(g, G);
+-        auto rr = photoRect(G);
+-        float t = rnd.nextFloat() - 0.5f;
+-        g.setColour((t > 0 ? Colour(0xfff2ece4) : Colour(0xff0a0c10)).withAlpha(std::fabs(t) * 0.10f));
+-        g.fillRect(rr);
+-        auto p = c.translated(-G.rb * 0.5f, -G.rb * 0.4f);   /* the lamp: a soft lift on the side toward it */
+-        g.setGradientFill(ColourGradient(Colours::white.withAlpha(0.02f + 0.05f * L), p.x, p.y, Colours::white.withAlpha(0.0f), p.x + G.rb * 1.6f, p.y, true));
+-        g.fillRect(rr);
+-        for (int i = 0, n = rnd.nextInt(3); i < n; i++) {
+-            auto q = G.c.getPointOnCircumference(G.rb * std::sqrt(rnd.nextFloat()), rnd.nextFloat() * 6.2832f);
+-            float sz = 0.4f + rnd.nextFloat() * 0.7f;
+-            g.setColour(Colour(0xffe2ddd3).withAlpha(0.2f + 0.3f * rnd.nextFloat()));
+-            g.fillEllipse(q.x, q.y, sz, sz);
+-        }
+-        return;
+-    }
+     auto cap = Rectangle<float>(rk * 2.0f, rk * 2.0f).withCentre(c);
+     /* the lamp's strength here (the panel mirror's lobe, a little wider: the caps stand up into it) */
+     const float lx = (fx - 0.02f) / 0.75f, ly = (fy - 0.40f) / 1.1f;
+@@ -1254,74 +1047,17 @@ void drawKnobLight(juce::Graphics &g, juce::Rectangle<float> r, KnobKind kind, f
+     rim.addCentredArc(c.x, c.y, rk * 0.95f, rk * 0.95f, 0.0f, m - 0.8f, m + 0.8f, true);
+     g.setColour(Colours::white.withAlpha(0.05f + 0.15f * L));
+     g.strokePath(rim, PathStrokeType(jmax(0.5f, rk * 0.035f), PathStrokeType::curved, PathStrokeType::rounded));
+-    /* the lamp on the rubber, worked out point by point: a cone of matte soft-touch - a broad soft sheen on the
+-     * slope facing the lamp, strongest halfway down, fading round to the far side's shade; the flutes' channels
+-     * stay dark, their crests take the light */
+-    const int teeth = G.big ? 30 : 18;
+-    /* rubber: a fine matte tooth at the screen's own pixels (stipple on two scales, a little mottling), the light
+-     * broken up by it - and more contrast: the lit slope a clear grey, the far side and the channels near black */
+-    const float dens = jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+-    const int n = jmax(8, (int)std::ceil(G.rs * 2.0f * dens));
+-    const uint32 sd = (uint32)seed * 2654435761u;
+-    auto hash = [sd](int x, int y) {
+-        uint32 h = (uint32)x * 374761393u + (uint32)y * 668265263u + sd;
+-        h = (h ^ (h >> 13)) * 1274126177u;
+-        return (float)((h ^ (h >> 16)) & 0xffff) / 65535.0f;
+-    };
+-    auto vnoise = [&hash](float x, float y) {
+-        int ix = (int)std::floor(x), iy = (int)std::floor(y);
+-        float fx = x - (float)ix, fy = y - (float)iy;
+-        fx = fx * fx * (3.0f - 2.0f * fx);
+-        fy = fy * fy * (3.0f - 2.0f * fy);
+-        float a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+-        return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+-    };
+-    Image im(Image::ARGB, n, n, true);
+-    {
+-        Image::BitmapData bd(im, Image::BitmapData::writeOnly);
+-        const float px = 2.0f * G.rs / (float)n;
+-        for (int y = 0; y < n; y++)
+-            for (int x = 0; x < n; x++) {
+-                float dx = ((float)x + 0.5f) * px - G.rs, dy = ((float)y + 0.5f) * px - G.rs;
+-                float rad = std::sqrt(dx * dx + dy * dy);
+-                float ex = G.cs.x + dx - G.cc.x, ey = G.cs.y + dy - G.cc.y;
+-                float rc = std::sqrt(ex * ex + ey * ey);
+-                if (rad > G.rs || rc < G.rk * 1.03f)
+-                    continue;
+-                float angc = std::atan2(ey, ex);
+-                float crownR = G.big ? G.rk * 1.2f * (1.0f - 0.08f * std::pow(jmax(0.0f, std::cos((float)teeth * angc)), 6.0f))
+-                                     : G.rk * 1.28f * (1.0f - 0.13f * std::pow(jmax(0.0f, std::cos((float)teeth * angc)), 10.0f));
+-                float t = jlimit(0.0f, 1.0f, (rc - crownR) / jmax(0.1f, G.rs - crownR));
+-                float ang = std::atan2(dy, dx), cd = std::cos(ang - dir);
+-                float diffuse = 0.5f + 0.5f * cd;
+-                /* the tooth: per pixel, a 2-3 px stipple, a soft mottle across the knob */
+-                float fine = hash(x, y) - 0.5f;
+-                float stip = vnoise((float)x * 0.45f, (float)y * 0.45f) - 0.5f;
+-                float mott = vnoise(dx / G.rs * 3.0f + 50.0f, dy / G.rs * 3.0f + 50.0f) - 0.5f;
+-                float rough = 1.0f + 0.6f * stip + 0.35f * fine;
+-                float spec = std::pow(jmax(0.0f, cd), 3.0f) * std::pow(std::sin(MathConstants<float>::pi * (0.12f + 0.76f * t)), 1.2f);
+-                float groove = std::pow(jmax(0.0f, std::cos((float)teeth * ang)), 12.0f);
+-                float crest = std::pow(jmax(0.0f, std::cos((float)teeth * ang + MathConstants<float>::pi)), 3.0f);
+-                float lum = (0.05f + L * 0.10f) * diffuse * jmax(0.0f, rough) + L * (0.26f * spec * (0.75f + 0.5f * crest)) * jmax(0.0f, rough) * (1.0f - (G.big ? 0.8f : 0.3f) * groove);
+-                float dark = 0.30f * (1.0f - diffuse) * (1.0f - 0.35f * t) + (G.big ? 0.40f : 0.10f) * groove + 0.22f * (1.0f - t) * (1.0f - t) * (1.0f - t);
+-                float v = lum - dark + 0.035f * fine + 0.05f * stip + 0.03f * mott;
+-                if (rc < crownR) {                     /* the crown: flat, facing up, its outer edge a small bevel */
+-                    float e = jlimit(0.0f, 1.0f, (rc - crownR + G.rk * 0.06f) / (G.rk * 0.06f));
+-                    v = 0.09f + L * 0.08f * diffuse + 0.04f * fine + 0.05f * stip + 0.03f * mott + e * 0.22f * cd * L - e * 0.10f * (1.0f - diffuse);
+-                }
+-                if (hash(x + 7919, y) > 0.9965f)        /* a speck of dust caught in the tooth */
+-                    v += 0.25f;
+-                float edge = jlimit(0.0f, 1.0f, (G.rs - rad) / (G.rs * 0.035f)) * jlimit(0.0f, 1.0f, (rc - G.rk * 1.03f) / (G.rk * 0.05f));
+-                if (v > 0.0f)
+-                    bd.setPixelColour(x, y, Colour(0xffd9d6d0).withAlpha(jmin(1.0f, v * edge)));
+-                else
+-                    bd.setPixelColour(x, y, Colours::black.withAlpha(jmin(1.0f, -v * edge)));
+-            }
+-    }
+-    Graphics::ScopedSaveState st(g);
+-    g.reduceClipRegion(serrated(G.cs, G.rs, teeth, G.big ? 0.025f : 0.008f));
+-    g.setOpacity(1.0f);                                /* (drawImage takes the last colour's alpha) */
+-    g.drawImage(im, Rectangle<float>(G.rs * 2.0f, G.rs * 2.0f).withCentre(G.cs), RectanglePlacement::stretchToFit);
++    // A stationary highlight over the moving ribs.
++    Graphics::ScopedSaveState saved(g);
++    Path rubber;
++    rubber.addEllipse(Rectangle<float>(G.rs * 2, G.rs * 2).withCentre(G.cs));
++    rubber.addEllipse(cap);
++    rubber.setUsingNonZeroWinding(false);
++    auto crest = G.cs + u * (G.rs * 0.78f);
++    ColourGradient sheen(Colours::white.withAlpha(0.12f * L), crest,
++                         Colours::transparentWhite, crest.translated(G.rs * 0.97f, 0), true);
++    g.setGradientFill(sheen);
++    g.fillPath(rubber);
+ }
+ 
+ } // namespace f5ui

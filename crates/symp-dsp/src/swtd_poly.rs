@@ -235,12 +235,12 @@ impl Ladder4Pole {
     }
 
     /// `slope`: 0 = 6 dB, 1 = 12 dB, 2 = 18 dB, 3 = 24 dB.
-    /// `res`: `0.0..=1.0` (self-oscillates cleanly near 0.92..1.0).
+    /// `res`: `0.0..=1.0` (small-signal loop gain tops out at 0.98).
     #[inline]
     fn process(&mut self, x: f32, cutoff_hz: f32, res: f32, slope: u8, drive: f32, sr: f32) -> f32 {
         self.denormal = -self.denormal;
         let fc = cutoff_hz.clamp(22.0, sr * 0.43);
-        let g = (PI * fc / sr).tan().min(0.92);
+        let g = (PI * fc / sr).tan();
         let g_inv = g / (1.0 + g);
         // Scale feedback for slope stability while preserving strong resonance in all modes
         let k = res.clamp(0.0, 1.0) * 3.92;
@@ -248,26 +248,21 @@ impl Ladder4Pole {
 
         // Zero-delay approximate feedback compensation (1-iteration implicit solve)
         let g4 = g_inv * g_inv * g_inv * g_inv;
-        let s_sum = g_inv * g_inv * g_inv * self.s[0]
-            + g_inv * g_inv * self.s[1]
-            + g_inv * self.s[2]
-            + self.s[3];
+        // Each trapezoidal stage contributes G*x + (1-G)*s. Only
+        // the input term passes all four stages in the current sample.
+        let s_sum = (1.0 - g_inv)
+            * (((self.s[0] * g_inv + self.s[1]) * g_inv + self.s[2]) * g_inv + self.s[3]);
         let u_lin = (x * drv - k * s_sum) / (1.0 + k * g4);
         let mut v = fast_tanh_pade(u_lin + self.denormal);
-
-        for i in 0..4 {
-            let y = (v - self.s[i]) * g_inv + self.s[i];
-            self.s[i] = y + (v - self.s[i]) * g_inv;
-            // Subtle per-stage transistor nonlinearity keeps self-oscillation bounded & warm
-            v = fast_tanh_pade(y);
+        let mut taps = [0.0; 4];
+        for (state, tap) in self.s.iter_mut().zip(taps.iter_mut()) {
+            let delta = (v - *state) * g_inv;
+            *tap = *state + delta;
+            *state = *tap + delta;
+            v = fast_tanh_pade(*tap);
         }
-
-        let raw = match slope {
-            0 => self.s[0],
-            1 => self.s[1],
-            2 => self.s[2],
-            _ => self.s[3],
-        };
+        // The stored state is one half-step ahead of the audible tap.
+        let raw = taps[slope.min(3) as usize];
 
         // Post-filter MultiDrive asymmetric FET/OTA saturation
         if drive > 0.01 {
@@ -818,7 +813,7 @@ pub struct SympOffworldEngine {
     cutoff_smooth: Smoother,
     gain_smooth: Smoother,
     voices: [OffworldVoice; POLY_VOICES],
-    last_note: f32,
+    last_note: Option<f32>,
     age_counter: u64,
     pitch_bend_semi: f32,
     expression: f32,
@@ -842,7 +837,7 @@ impl SympOffworldEngine {
             cutoff_smooth: Smoother::new(OFFWORLD_PRESETS[0].values[8], 8.0, sr),
             gain_smooth: Smoother::new(OFFWORLD_PRESETS[0].values[19], 6.0, sr),
             voices: [OffworldVoice::new(); POLY_VOICES],
-            last_note: 60.0,
+            last_note: None,
             age_counter: 0,
             pitch_bend_semi: 0.0,
             expression: 1.0,
@@ -874,8 +869,8 @@ impl SympOffworldEngine {
         let pan_pos = ((idx as f32 / (POLY_VOICES - 1) as f32) - 0.5) * 0.7;
         let angle = (pan_pos + 0.5) * (PI * 0.5);
         let glide = self.params[16];
-        let start_note = if glide > 0.005 { self.last_note } else { note as f32 };
-        self.last_note = note as f32;
+        let start_note = if glide > 0.005 { self.last_note.unwrap_or(note as f32) } else { note as f32 };
+        self.last_note = Some(note as f32);
 
         let v = &mut self.voices[idx];
         v.active = true;
@@ -971,7 +966,7 @@ impl SympInstrument for SympOffworldEngine {
         for v in &mut self.voices {
             v.reset();
         }
-        self.last_note = 60.0;
+        self.last_note = None;
         self.age_counter = 0;
         self.pitch_bend_semi = 0.0;
         self.expression = 1.0;
@@ -1689,6 +1684,7 @@ pub struct SympSub37Engine {
     gain_smooth: Smoother,
     held_notes: [u8; 8],
     held_count: usize,
+    has_pitch: bool,
     curr_note1: f32,
     curr_note2: f32,
     target_note1: f32,
@@ -1720,6 +1716,7 @@ impl SympSub37Engine {
             gain_smooth: Smoother::new(SUB37_PRESETS[0].values[17], 5.0, sr),
             held_notes: [0; 8],
             held_count: 0,
+            has_pitch: false,
             curr_note1: 48.0,
             curr_note2: 48.0,
             target_note1: 48.0,
@@ -1780,7 +1777,8 @@ impl SympSub37Engine {
         }
         self.velocity = velocity.clamp(0.05, 1.0);
         self.update_targets();
-        if was_empty && self.params[16] < 0.004 {
+        if !self.has_pitch || (was_empty && self.params[16] < 0.004) {
+            self.has_pitch = true;
             self.curr_note1 = self.target_note1;
             self.curr_note2 = self.target_note2;
         }
@@ -1867,6 +1865,7 @@ impl SympInstrument for SympSub37Engine {
     }
     fn reset(&mut self) {
         self.held_count = 0;
+        self.has_pitch = false;
         self.curr_note1 = 48.0;
         self.curr_note2 = 48.0;
         self.target_note1 = 48.0;
@@ -3253,6 +3252,59 @@ impl SympInstrument for SympAcid101Engine {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ladder_extreme_sweep_stays_bounded() {
+        for slope in 0..=3 {
+            let mut filter = Ladder4Pole::new();
+            for i in 0..48000 {
+                let x = (0.16 * i as f32).sin() * 2.;
+                let cutoff = 22. + 20600. * (0.004 * i as f32).sin().abs();
+                let y = filter.process(x, cutoff, 1., slope, 1., 48000.);
+                assert!(y.abs() <= 1.0);
+                assert!(filter.s.iter().all(|s| s.abs() < 8.));
+            }
+        }
+    }
+
+    #[test]
+    fn ladder_taps_track_bilinear_response() {
+        for sr in [44100., 48000., 96000., 192000.] {
+            for slope in 0..=3 {
+                for resonance in [0.0, 0.6] {
+                    let mut filter = Ladder4Pole::new();
+                    // At fc the per-pole gain is sqrt(1/2) with -45 degrees
+                    // phase. Four cascaded poles give loop gain -k/4.
+                    let mut energy = 0.0;
+                    for i in 0..4096 {
+                        let x = 0.0001 * (PI * 0.5 * i as f32).sin();
+                        let y = filter.process(x, sr * 0.25, resonance, slope, 0., sr);
+                        if i >= 2048 { energy += y*y; }
+                    }
+                    let gain = (energy / 1024.0_f32).sqrt() / 0.0001;
+                    let expected = 0.5_f32.powf((slope as f32 + 1.) * 0.5)
+                        / (1.0 - 3.92 * resonance / 4.);
+                    assert!((gain - expected).abs() < 0.001,
+                            "sr {sr} slope {slope} res {resonance} gain {gain}, expected {expected}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sub37_glides_only_from_real_notes() {
+        let mut e = SympSub37Engine::new(48000.);
+        e.params[16] = 0.2;
+        e.note_on(36, 1.);
+        assert_eq!(e.curr_note1, 36.);
+        e.note_on(55, 1.);
+        assert_eq!(e.curr_note1, 36.);
+        assert_eq!(e.target_note1, 55.);
+        e.reset();
+        e.note_on(69, 1.);
+        assert_eq!(e.curr_note1, 69.);
+    }
+
     #[allow(unused_imports)]
     use std::{vec};
     use super::*;

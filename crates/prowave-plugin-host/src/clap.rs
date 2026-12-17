@@ -932,6 +932,23 @@ fn encode_midi_event(ev: MidiEvent, frames: u32, use_clap_notes: bool) -> ClapEv
                 data: [0xB0 | (channel & 0x0F), controller & 0x7F, value & 0x7F],
             },
         },
+        MidiEvent::ChannelPressure {
+            sample_offset,
+            channel,
+            pressure,
+        } => ClapEvent {
+            midi: ClapMidiEvent {
+                header: EventHeader {
+                    size: std::mem::size_of::<ClapMidiEvent>() as u32,
+                    time: clamp_time(sample_offset),
+                    space: CORE_EVENT_SPACE,
+                    kind: EVENT_MIDI,
+                    flags: 0,
+                },
+                port_index: 0,
+                data: [0xD0 | (channel & 0x0F), pressure.min(127), 0],
+            },
+        },
         MidiEvent::PitchBend {
             sample_offset,
             channel,
@@ -1625,6 +1642,23 @@ mod tests {
         assert_eq!(m.header.kind, EVENT_MIDI);
         assert_eq!(m.header.time, 5);
         assert_eq!(m.data, [0x93, 64, 100]);
+
+        for native_notes in [true, false] {
+            let pressure = encode_midi_event(
+                MidiEvent::ChannelPressure {
+                    sample_offset: 7,
+                    channel: 3,
+                    pressure: 94,
+                },
+                64,
+                native_notes,
+            );
+            // SAFETY: channel pressure always uses the MIDI variant.
+            let event = unsafe { pressure.midi };
+            assert_eq!(event.header.kind, EVENT_MIDI);
+            assert_eq!(event.header.time, 7);
+            assert_eq!(event.data, [0xD3, 94, 0]);
+        }
 
         // CC and PitchBend always encode as CLAP_EVENT_MIDI
         let cc = encode_midi_event(

@@ -1655,9 +1655,9 @@ pub struct SympFami8Engine {
     macro_note: u8,
     drum_tri_hz: f32,
     drum_tri_drop: f32,
-    arp_phase: f32,
+    arp_phase: f64,
     arp_step: usize,
-    vib_phase: f32,
+    vib_phase: f64,
 
     // Analog output stage
     dc_blocker: SrDcBlocker,
@@ -2694,7 +2694,7 @@ impl SympInstrument for SympFami8Engine {
                 let mut pitch_dirty = false;
 
                 if arp_mode != Fami8ArpMode::Off {
-                    self.arp_phase += arp_rate * inv_sr;
+                    self.arp_phase += f64::from(arp_rate * inv_sr);
                     if self.arp_phase >= 1.0 {
                         self.arp_phase -= 1.0;
                         self.arp_step = self.arp_step.wrapping_add(1);
@@ -2704,9 +2704,9 @@ impl SympInstrument for SympFami8Engine {
 
                 let vib_depth = self.vibrato_depth_st + self.mod_wheel * 0.45;
                 let vib_st = if vib_depth > 1e-4 {
-                    self.vib_phase = (self.vib_phase + self.vibrato_rate_hz * inv_sr).fract();
+                    self.vib_phase = (self.vib_phase + f64::from(self.vibrato_rate_hz * inv_sr)) % 1.0;
                     pitch_dirty = true;
-                    (self.vib_phase * TAU).sin() * vib_depth
+                    (self.vib_phase as f32 * TAU).sin() * vib_depth
                 } else {
                     0.0
                 };

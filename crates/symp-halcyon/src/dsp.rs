@@ -76,8 +76,15 @@ impl Dco {
         out
     }
 
+    /// Both oscillators emit before advancing. A wrap during this interval
+    /// affects the next sample, with only the time after the crossing left.
     #[inline]
-    pub fn hard_reset(&mut self) { self.phase = 0.0; }
+    pub fn sync_to(&mut self, master: &Dco, dt: f32, master_dt: f32) {
+        if master.wrapped && master_dt > 0.0 {
+            let remaining = (master.phase / master_dt.min(0.45)).min(1.0);
+            self.phase = dt.clamp(0.0, 0.45) * remaining;
+        }
+    }
 }
 
 /// Zero-delay-feedback 24 dB/oct ladder with a soft-saturating input stage.
@@ -190,7 +197,7 @@ impl Adsr {
 pub struct Chorus {
     buf: [f32; Self::LEN],
     w: usize,
-    phase: f32,
+    phase: f64,
     lp_l: f32,
     lp_r: f32,
 }
@@ -207,13 +214,18 @@ impl Chorus {
 
     #[inline]
     fn read(&self, delay: f32) -> f32 {
-        let pos = self.w as f32 - delay;
-        let pos = if pos < 0.0 { pos + Self::LEN as f32 } else { pos };
-        let i = pos as usize % Self::LEN;
-        let f = pos - pos.floor();
-        let a = self.buf[i];
-        let b = self.buf[(i + 1) % Self::LEN];
-        a + (b - a) * f
+        // Compute the fractional part before adding the write index.
+        // This avoids quantizing a slow sweep near the end of the buffer.
+        let whole = delay.floor();
+        let f = delay - whole;
+        let i = self.w.wrapping_sub(whole as usize);
+        let mask = Self::LEN - 1;
+        let a = self.buf[i.wrapping_add(1) & mask];
+        let b = self.buf[i & mask];
+        let c = self.buf[i.wrapping_sub(1) & mask];
+        let d = self.buf[i.wrapping_sub(2) & mask];
+        b + f * ((c - b) - (1.0 - f) *
+            ((2.0 - f) * (a - 2.0*b + c) + (1.0 + f) * (b - 2.0*c + d)) / 6.0)
     }
 
     /// mode 0 = off, 1 = I (slow, gentle), 2 = II (faster, deeper)
@@ -224,9 +236,9 @@ impl Chorus {
             (x, x)
         } else {
             let (rate, center, depth) = if mode == 1 { (0.42, 0.0055, 0.0017) } else { (0.78, 0.0050, 0.0026) };
-            self.phase += rate / sr;
+            self.phase += rate / sr as f64;
             if self.phase >= 1.0 { self.phase -= 1.0; }
-            let tri = 4.0 * (self.phase - 0.5).abs() - 1.0;
+            let tri = (4.0 * (self.phase - 0.5).abs() - 1.0) as f32;
             let dl = (center + depth * tri) * sr;
             let dr = (center - depth * tri) * sr;
             let wl = self.read(dl);
@@ -240,4 +252,55 @@ impl Chorus {
         self.w = (self.w + 1) % Self::LEN;
         out
     }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::{Dco, Rng};
+
+    #[test]
+    fn unison_sync_nulls_after_first_wrap() {
+        for sr in [44_100.0, 48_000.0, 96_000.0] {
+            let dt = 1760.0 / sr;
+            for wave in [1, 2, 3] {
+                let mut master = Dco::new(0.1);
+                let mut slave = Dco::new(0.7);
+                let mut rng = Rng(42);
+                let mut synced = false;
+                let mut energy = 0.0;
+                for _ in 0..4096 {
+                    let a = master.tick(dt, wave, &mut rng);
+                    let b = slave.tick(dt, wave, &mut rng);
+                    slave.sync_to(&master, dt, dt);
+                    if synced {
+                        energy += (a - b) * (a - b);
+                    }
+                    synced |= master.wrapped;
+                }
+                assert!(synced && energy < 1e-8, "sr={sr} wave={wave} energy={energy}");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_preserves_fraction_of_sample_after_wrap() {
+        let mut master = Dco::new(0.9375);
+        let mut slave = Dco::new(0.25);
+        let mut rng = Rng(42);
+        master.tick(0.125, 3, &mut rng);
+        slave.tick(0.1875, 3, &mut rng);
+        slave.sync_to(&master, 0.1875, 0.125);
+        assert_eq!(slave.phase, 0.09375);
+    }
+}
+
+
+#[test]
+fn chorus_fractional_delay_preserves_treble() {
+    let mut c = Chorus::new();
+    for (i, v) in c.buf.iter_mut().enumerate() {
+        *v = [1., 0., -1., 0.][i % 4];
+    }
+    assert!((c.read(4.5) - 0.625).abs() < 1e-6);
+    assert_eq!(c.read(4.0), 1.0);
 }

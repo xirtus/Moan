@@ -145,7 +145,9 @@ impl Default for Delay {
 
 fn read_lin(buf: &[f32], ri: f32) -> f32 {
     let len = buf.len() as i64;
-    let mut t = ri as i64;
+    // Negative positions occur on every wrap. Truncating toward zero
+    // extrapolates the following pair and amplifies feedback transients.
+    let mut t = libm::floorf(ri) as i64;
     let mut n = t + 1;
     let frac = ri - t as f32;
     while t < 0 {
@@ -283,20 +285,17 @@ impl Default for Chorus {
 }
 
 fn read_wrap(buf: &[f32], ri: f32) -> f32 {
-    let len = buf.len() as i64;
-    let mut t = libm::floorf(ri) as i64;
-    let frac = ri - t as f32;
-    let mut n = t + 1;
-    if t < 0 {
-        t += len;
-    }
-    if n < 0 {
-        n += len;
-    }
-    if n >= len {
-        n -= len;
-    }
-    (1.0 - frac) * buf[t.clamp(0, len - 1) as usize] + frac * buf[n.clamp(0, len - 1) as usize]
+    let base = libm::floorf(ri);
+    let f = ri - base;
+    let i = (base as i64).rem_euclid(buf.len() as i64) as usize;
+    // Four-point Lagrange interpolation keeps the upper partials audible
+    // between integer taps as the chorus sweeps.
+    let a = buf[(i + buf.len() - 1) % buf.len()];
+    let b = buf[i];
+    let c = buf[(i + 1) % buf.len()];
+    let d = buf[(i + 2) % buf.len()];
+    b + f * ((c - b) - (1.0 - f) *
+        ((2.0 - f) * (a - 2.0*b + c) + (1.0 + f) * (b - 2.0*c + d)) / 6.0)
 }
 
 /// Odin's parabolic LFO used in chorus, flanger and phaser (phase 0..2 or 0..1 + sign).
@@ -989,6 +988,14 @@ impl ZitaReverb {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delay_wrap_interpolates_across_the_ring() {
+        let buf = [1., 0., -1., 0.];
+        assert_eq!(super::read_lin(&buf, -0.5), 0.5);
+        assert_eq!(super::read_lin(&buf, -0.5), super::read_lin(&buf, 3.5));
+        assert!((super::read_wrap(&buf, -0.5) - 0.625).abs() < 1e-6);
+    }
+
     use super::*;
 
     #[test]

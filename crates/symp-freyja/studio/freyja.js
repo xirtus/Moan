@@ -107,7 +107,6 @@ let owner = 0;            // which rebuildable group the controls being built be
 function addUpd(fn) { updaters.push({ fn, owner }); }
 function dropOwner(o) {
   for (let i = updaters.length - 1; i >= 0; i--) if (updaters[i].owner === o) updaters.splice(i, 1);
-  for (let i = lenses.length - 1; i >= 0; i--) if (lenses[i].owner === o) { lenses[i].cv.remove(); lenses.splice(i, 1); }
 }
 const lin = (min, max) => ({ toT: (v) => (v - min) / (max - min), fromT: (t) => min + t * (max - min) });
 const logm = (min, max) => ({ toT: (v) => Math.log(Math.max(v, min) / min) / Math.log(max / min), fromT: (t) => min * Math.pow(max / min, t) });
@@ -215,9 +214,7 @@ function fader(p, x, y, h, opt) {
   return k;
 }
 
-// ------------------------------------------------------------------ glass lens + canvas laser
-const lenses = [];
-let PG = {};             // page being built: { index, g, div }
+// ------------------------------------------------------------------ glass lens and vector waveform
 const refreshHooks = [], animHooks = [];
 function card(p, x, y, w, h) {
   el('rect', { x, y, width: w, height: h, rx: 14, fill: 'url(#panelA)', stroke: '#262e3b' }, p);
@@ -235,46 +232,35 @@ function lens(p, x, y, w, h) {
   const grid = el('g', { opacity: .5 }, p);
   for (let i = 1; i < 8; i++) el('line', { x1: x + w * i / 8, x2: x + w * i / 8, y1: y + 4, y2: y + h - 4, stroke: '#16233a' }, grid);
   for (let i = 1; i < 4; i++) el('line', { x1: x + 4, x2: x + w - 4, y1: y + h * i / 4, y2: y + h * i / 4, stroke: '#16233a' }, grid);
-  const hi = el('rect', { x, y, width: w, height: h, rx: 12, fill: 'url(#glassHi)', 'pointer-events': 'none' }, p);
-  const cv = document.createElement('canvas');
-  cv.className = 'lens';
-  Object.assign(cv.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
-  cv.width = w * 2; cv.height = h * 2;
-  (PG.div || document.getElementById('stage')).appendChild(cv);
-  const L = { x, y, w, h, cv, ctx: cv.getContext('2d'), hi, page: PG.index ?? -1, owner };
-  lenses.push(L);
-  return L;
+  el('rect', { x, y, width: w, height: h, rx: 12, fill: 'url(#glassHi)', 'pointer-events': 'none' }, p);
+  const scope = el('svg', { x, y, width: w, height: h, viewBox: `0 0 ${w} ${h}`, overflow: 'hidden', 'pointer-events': 'none', 'aria-hidden': 'true' }, p);
+  const ribbon = el('g', { fill: 'none', 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, scope);
+  const halo = el('polyline', { 'stroke-width': 4.5, filter: 'url(#glowBig)' }, ribbon);
+  const strands = [-2.25, -0.75, 0.75, 2.25].map((offset) => el('polyline', { 'stroke-width': 1.1, transform: `translate(0 ${offset})` }, ribbon));
+  const core = el('polyline', { stroke: '#fff', 'stroke-width': 0.8 }, ribbon);
+  return { w, h, ribbon, halo, strands, core };
 }
-// Draws a bundle of rainbow strands along pts (x in 0..1, y in -1..1 up), like the concept's laser waves.
 function laser(L, pts, opt = {}) {
-  const c = L.ctx, w = L.cv.width, h = L.cv.height;
-  c.clearRect(0, 0, w, h);
-  if (!pts.length) return;
-  const pad = opt.pad ?? 14, amp = (h / 2 - pad * 2) * (opt.gain ?? 1), mid = opt.base !== undefined ? opt.base : h / 2;
-  const toX = (x) => pad * 1.6 + x * (w - pad * 3.2);
-  const grad = c.createLinearGradient(0, 0, w, 0);
-  const cols = opt.colors || RB;
-  cols.forEach((col, i) => grad.addColorStop(i / (cols.length - 1), col));
-  c.lineJoin = 'round'; c.lineCap = 'round';
-  const strand = (off, alpha, lw, blur) => {
-    c.beginPath();
-    for (let i = 0; i < pts.length; i++) {
-      const [px, py] = pts[i];
-      const X = toX(px), Y = mid - py * amp + off;
-      i ? c.lineTo(X, Y) : c.moveTo(X, Y);
-    }
-    c.globalAlpha = alpha; c.lineWidth = lw; c.shadowBlur = blur; c.shadowColor = opt.glow || '#8fb8ff';
-    c.strokeStyle = grad; c.stroke();
-  };
+  if (!pts.length) {
+    L.ribbon.setAttribute('display', 'none');
+    return;
+  }
+  L.ribbon.removeAttribute('display');
+  const pad = opt.pad ?? 7;
+  const amp = (L.h / 2 - pad * 2) * (opt.gain ?? 1);
+  const mid = opt.base ?? L.h / 2;
+  const points = pts.map(([x, y]) => `${(pad * 1.6 + x * (L.w - pad * 3.2)).toFixed(2)},${(mid - y * amp).toFixed(2)}`).join(' ');
   const bright = opt.bright ?? 1;
-  strand(0, 0.35 * bright, 9, 18);
-  for (const off of [-4.5, -1.5, 1.5, 4.5]) strand(off, 0.7 * bright, 2.2, 6);
-  c.shadowBlur = 0;
-  c.globalAlpha = 0.75 * bright; c.lineWidth = 1.6; c.strokeStyle = '#fff';
-  c.beginPath();
-  for (let i = 0; i < pts.length; i++) { const [px, py] = pts[i]; const X = toX(px), Y = mid - py * amp; i ? c.lineTo(X, Y) : c.moveTo(X, Y); }
-  c.stroke();
-  c.globalAlpha = 1;
+  L.halo.setAttribute('points', points);
+  L.halo.setAttribute('stroke', 'url(#waveRainbow)');
+  L.halo.setAttribute('opacity', 0.45 * bright);
+  for (const strand of L.strands) {
+    strand.setAttribute('points', points);
+    strand.setAttribute('stroke', opt.colors ? 'url(#waveLfo)' : 'url(#waveRainbow)');
+    strand.setAttribute('opacity', 0.7 * bright);
+  }
+  L.core.setAttribute('points', points);
+  L.core.setAttribute('opacity', 0.75 * bright);
 }
 
 // ------------------------------------------------------------------ waveforms for the oscillator lenses
@@ -439,8 +425,7 @@ function buildPanel() {
   RB.forEach((c, i) => el('rect', { x: 86, y: 118 + i * 1.3, width: 1268, height: .8, fill: c, opacity: .75 }, svg));
 
   buildPages(svg);
-  PG = pages[0];
-  const pg = PG.g;
+  const pg = pages[0].g;
   // ---------------- row 1: oscillators
   ui.osc = [];
   for (let o = 0; o < 3; o++) buildOsc(pg, o, 86 + o * 432, 136);
@@ -453,8 +438,7 @@ function buildPanel() {
   buildMod(pg, 400, 740);
   buildFx(pg, 946, 740);
   // the other pages (pages.js)
-  for (let i = 1; i < pages.length; i++) { PG = pages[i]; pages[i].build(pages[i].g); }
-  PG = {};
+  for (const page of pages.slice(1)) page.build(page.g);
   // ---------------- keyboard deck
   buildDeck(svg);
 }
@@ -682,8 +666,8 @@ const keyEls = {};
 function buildDeck(svg) {
   const y0 = 898;
   el('rect', { x: 54, y: y0, width: 1332, height: 118, rx: 10, fill: '#07090d', stroke: '#000' }, svg);
-  wheel(svg, 74, y0 + 10, 'BEND', true);
-  wheel(svg, 128, y0 + 10, 'MOD', false);
+  ui.bend = wheel(svg, 74, y0 + 10, 'BEND', true);
+  ui.modWheel = wheel(svg, 128, y0 + 10, 'MOD', false);
   // octave keys
   ui.octLeds = [];
   [['−', -1], ['+', 1]].forEach(([t, d], i) => {
@@ -696,7 +680,7 @@ function buildDeck(svg) {
   keyboard(svg, 244, y0 + 6, 1130, 106);
 }
 function wheel(p, wx, wy, lab, spring) {
-  const g = el('g', { class: 'fader', role: 'slider', 'aria-label': `${lab} wheel`, tabindex: 0 }, p);
+  const g = el('g', { class: 'fader', role: 'slider', 'aria-label': `${lab} wheel`, 'aria-valuemin': spring ? -1 : 0, 'aria-valuemax': spring ? 1 : 127, tabindex: 0 }, p);
   el('rect', { x: wx, y: wy, width: 40, height: 98, rx: 6, fill: '#050608', stroke: '#2a2e35' }, g);
   el('rect', { x: wx + 6, y: wy + 6, width: 28, height: 86, rx: 5, fill: 'url(#wheel)' }, g);
   const ribs = el('g', {}, g);
@@ -707,12 +691,33 @@ function wheel(p, wx, wy, lab, spring) {
     for (let k = 0; k < 12; k++) { const yy = wy + 9 + ((k * 7.4 + pos * 40) % 82); el('line', { x1: wx + 8, x2: wx + 32, y1: yy, y2: yy, stroke: '#000', 'stroke-opacity': .5 }, ribs); }
     mark.setAttribute('y', wy + 6 + 86 * (1 - pos) - 2.5);
   };
-  const apply = () => { if (spring) E.post({ t: 'bend', v: (pos - 0.5) * 2 }); else E.post({ t: 'mw', v: Math.round(pos * 127) }); };
+  const value = () => spring ? (pos - 0.5) * 2 : Math.round(pos * 127);
+  const send = () => E.post({ t: spring ? 'bend' : 'mw', v: value() });
+  const move = (next) => {
+    pos = clamp(next, 0, 1);
+    draw();
+    g.setAttribute('aria-valuenow', value().toFixed(spring ? 2 : 0));
+    send();
+  };
   draggable(g, {
-    onDelta(dx, dy) { pos = clamp(pos - dy / 86 / panelScale, 0, 1); draw(); apply(); },
-    onUp() { if (spring) { pos = 0.5; draw(); apply(); } },
+    onDelta(dx, dy) { move(pos - dy / 86 / panelScale); },
+    onUp() { if (spring) move(0.5); },
   });
-  draw();
+  g.addEventListener('keydown', (e) => {
+    const step = e.key === 'ArrowUp' ? 1 : e.key === 'ArrowDown' ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    startAudio();
+    move(pos + step * (e.shiftKey ? 1 / 127 : 8 / 127));
+  });
+  if (spring) {
+    g.addEventListener('keyup', (e) => {
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') move(0.5);
+    });
+    g.addEventListener('blur', () => move(0.5));
+  }
+  move(pos);
+  return { setValue: (v) => move(spring ? (v + 1) / 2 : v / 127), send };
 }
 const held = new Set();
 function noteOn(n, v = 100) { startAudio(); if (held.has(n)) return; held.add(n); E.post({ t: 'on', n, v }); paintKey(n, true); }
@@ -817,7 +822,7 @@ function refresh() {
 let staticSig = '';
 function drawStatic() {
   // filter curves + envelope shape only change with the patch
-  ui.fil.forEach((u, f) => laser(u.L, filterPts(f), { gain: 0.95, base: u.L.cv.height * 0.62, bright: get(`fil${f + 1}_type`) === 1 ? 0.35 : 1 }));
+  ui.fil.forEach((u, f) => laser(u.L, filterPts(f), { gain: 0.95, base: u.L.h * 0.62, bright: get(`fil${f + 1}_type`) === 1 ? 0.35 : 1 }));
   const a = get(`env${envSel}_attack`), d = get(`env${envSel}_decay`), s = get(`env${envSel}_sustain`), r = get(`env${envSel}_release`);
   const tw = (t) => 0.06 + 0.94 * Math.log10(1 + t * 100) / Math.log10(1001);
   const ta = tw(a), td = tw(d), tr = tw(r), hold = 0.5, tot = ta + td + hold + tr;
@@ -933,6 +938,16 @@ function buildLibrary() {
   search.onkeydown = (e) => { if (e.key === 'Enter') { const f = grid.querySelector('.cell'); if (f) { loadPreset(+f.dataset.i); closeLibrary(); } } };
   document.getElementById('libClose').onclick = closeLibrary;
   document.getElementById('lib').addEventListener('pointerdown', (e) => { if (e.target.id === 'lib') closeLibrary(); });
+  document.getElementById('libInit').onclick = () => {
+    if (edited.size && !window.confirm('Reset to the Odin init patch and discard your edits?')) return;
+    const len = E.ui.fr_init_patch();
+    const bytes = new Uint8Array(E.mem(), E.ui.fr_io_ptr(), len).slice();
+    if (loadOdinBytes(bytes, 'Init Patch')) {
+      ui.bend.setValue(0);
+      ui.modWheel.setValue(0);
+      closeLibrary();
+    }
+  };
   document.getElementById('libLoad').onclick = () => document.getElementById('odinFile').click();
   document.getElementById('odinFile').onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;
@@ -982,6 +997,8 @@ async function startAudio() {
     // bring the audio instance to the patch on screen, then replay edits
     if (curPreset >= 0) E.post({ t: 'pre', i: curPreset }); else if (curOdin) E.post({ t: 'odin', bytes: curOdin });
     for (const id of edited) E.post({ t: 'p', id, v: S[id] });
+    ui.bend.send();
+    ui.modWheel.send();
     for (const n of held) E.post({ t: 'on', n, v: 100 });
   } catch (err) {
     E.started = false;
@@ -996,10 +1013,10 @@ function initMidi() {
       const [st, a, b] = ev.data, t = st & 0xf0;
       if (t === 0x90 && b > 0) noteOn(a, b);
       else if (t === 0x80 || (t === 0x90 && b === 0)) noteOff(a);
-      else if (t === 0xb0 && a === 1) E.post({ t: 'mw', v: b });
+      else if (t === 0xb0 && a === 1) ui.modWheel.setValue(b);
       else if (t === 0xb0 && a === 64) E.post({ t: 'sus', v: b >= 64 ? 1 : 0 });
       else if (t === 0xb0 && (a === 120 || a === 123)) E.post({ t: 'panic' });
-      else if (t === 0xe0) E.post({ t: 'bend', v: (((b << 7) | a) - 8192) / 8192 });
+      else if (t === 0xe0) ui.bend.setValue((((b << 7) | a) - 8192) / 8192);
       else if (t === 0xd0) E.post({ t: 'at', v: a });
     }));
     bind(); m.onstatechange = bind;
@@ -1025,7 +1042,7 @@ async function main() {
   try { const s = localStorage.getItem('freyja.preset'); if (s !== null && E.meta.presets[+s]) first = +s; } catch (_) { /* ignore */ }
   loadPreset(Math.max(0, first));
   let pgi = 0; try { pgi = +(localStorage.getItem('freyja.page') || 0); } catch (_) { /* ignore */ }
-  pages.forEach((p) => { if (p.index !== 0) { p.g.style.visibility = 'hidden'; p.div.style.visibility = 'hidden'; } });
+  pages.forEach((p) => { if (p.index !== 0) p.g.style.visibility = 'hidden'; });
   if (pgi > 0) goPage(pgi);
   fit(); window.addEventListener('resize', fit);
   document.addEventListener('pointerdown', () => startAudio(), { once: true });

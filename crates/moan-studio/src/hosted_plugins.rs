@@ -36,6 +36,8 @@ struct Slot {
     /// `&'static str`, like the built-in effects).
     name: &'static str,
     instance: Option<Instance>,
+    // Automatically assigned inserts stay dormant until enabled in the mixer.
+    instrument_rack: bool,
     /// The sample rate `instance` was loaded at.
     rate: f32,
     /// The state from a project file, until the plug-in is loaded (and for good if it is not
@@ -194,12 +196,25 @@ pub fn add(info: &PluginInfo, saved: Option<Vec<u8>>) -> u32 {
         info: info.clone(),
         name: Box::leak(info.name.clone().into_boxed_str()),
         instance: None,
+        instrument_rack: false,
         rate: 0.0,
         saved,
         error: None,
         checked: None,
     });
     rack.slots.len() as u32
+}
+
+pub fn defer_instrument_rack(plugin: u32) {
+    with_slot(plugin, |s| {
+        if s.info.id == "org.xirtus.vril" && s.saved.is_none() {
+            s.instrument_rack = true;
+        }
+    });
+}
+
+pub fn dormant(plugin: u32) -> bool {
+    with_slot(plugin, |s| s.instrument_rack && s.instance.is_none()).unwrap_or(false)
 }
 
 fn with_slot<T>(plugin: u32, f: impl FnOnce(&mut Slot) -> T) -> Option<T> {
@@ -249,6 +264,9 @@ pub fn latency_samples(plugin: u32) -> usize {
 /// loaded gives an effect that passes the sound through.
 pub fn fx(plugin: u32, bypass: bool, sample_rate: f32) -> Fx {
     let loaded = with_slot(plugin, |slot| {
+        if bypass && slot.instrument_rack && slot.instance.is_none() {
+            return None;
+        }
         if slot.instance.is_none() || slot.rate != sample_rate {
             let state = match &slot.instance {
                 Some(old) => old.save_state(),
@@ -258,6 +276,11 @@ pub fn fx(plugin: u32, bypass: bool, sample_rate: f32) -> Fx {
                 Ok(instance) => {
                     if let Some(state) = &state {
                         instance.load_state(state);
+                    } else if slot.instrument_rack {
+                        // No guitar cabinet on a piano, horn or drum track by default.
+                        if let Some(index) = instance.params().iter().position(|p| p.name == "Insert Only") {
+                            instance.set_param(index, 1.0);
+                        }
                     }
                     slot.instance = Some(instance);
                     slot.error = None;
@@ -433,6 +456,11 @@ pub fn loaded() -> Vec<(String, Format, usize)> {
 /// The installed plug-ins found so far, sorted by vendor and name.
 pub fn catalog() -> Vec<PluginInfo> {
     rack().catalog.clone()
+}
+
+#[cfg(test)]
+pub(crate) fn test_catalog(entries: Vec<PluginInfo>) {
+    rack().catalog = entries;
 }
 
 pub fn scan_status() -> Scan {
@@ -899,6 +927,7 @@ mod tests {
             info,
             name: "Test",
             instance: None,
+            instrument_rack: false,
             rate: 0.0,
             saved: Some(vec![9]),
             error: error.map(str::to_string),

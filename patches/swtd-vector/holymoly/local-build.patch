@@ -1,0 +1,71 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 706f454..40ea7c5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -95,28 +95,9 @@ target_link_libraries(HolyMoly PRIVATE
+     juce::juce_audio_utils
+     PUBLIC
+     juce::juce_recommended_config_flags
+-    juce::juce_recommended_lto_flags
+     juce::juce_recommended_warning_flags)
+ 
+-
+-# CLAP (Bitwig, Reaper, FL Studio, Studio One ...) from the free-audio JUCE extension: the same plugin, one more format
+-include(FetchContent)
+-FetchContent_Declare(clap_juce_extensions
+-    GIT_REPOSITORY https://github.com/free-audio/clap-juce-extensions.git
+-    GIT_TAG 1a1f724153f7fe9960804b045d8d708f3eb29ac3)   # (main, 9.12.2026: the tags are older than JUCE 8)
+-FetchContent_MakeAvailable(clap_juce_extensions)
+-clap_juce_extensions_plugin(TARGET HolyMoly
+-    CLAP_ID "com.swtdr34mz.holymoly"
+-    CLAP_FEATURES instrument synthesizer stereo)
+-
+-# a picture of the editor, without a window (tools/snapshot.cpp): -DHOLYMOLY_SNAPSHOT=ON
+-option(HOLYMOLY_SNAPSHOT "build HolyMolyShot, the editor's picture" OFF)
+-if(HOLYMOLY_SNAPSHOT)
+-    juce_add_console_app(HolyMolyShot PRODUCT_NAME "HolyMolyShot")
+-    target_sources(HolyMolyShot PRIVATE tools/snapshot.cpp swtd-remote/SwtdRemote.cpp src/PluginProcessor.cpp src/PluginEditor.cpp src/StudioView.cpp src/ui/Look.cpp src/ui/Render.cpp
+-        dsp/Engine.cpp dsp/Params.cpp dsp/Presets.cpp dsp/SyxImport.cpp)
+-    target_include_directories(HolyMolyShot PRIVATE dsp src swtd-remote)
+-    target_compile_definitions(HolyMolyShot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
+-        JucePlugin_Build_Standalone=0)
+-    target_link_libraries(HolyMolyShot PRIVATE HolyMolyData juce::juce_audio_utils juce::juce_recommended_config_flags)
+-endif()
++juce_add_console_app(HolyMolyShot PRODUCT_NAME "HolyMolyShot")
++target_sources(HolyMolyShot PRIVATE tools/snapshot.cpp)
++target_include_directories(HolyMolyShot PRIVATE dsp src swtd-remote ${HOLYMOLY_JUCE_DIR}/modules)
++target_link_libraries(HolyMolyShot PRIVATE HolyMoly HolyMolyData)
+diff --git a/tools/snapshot.cpp b/tools/snapshot.cpp
+index a2eaead..4578a42 100644
+--- a/tools/snapshot.cpp
++++ b/tools/snapshot.cpp
+@@ -49,6 +49,20 @@ int main(int argc, char **argv)
+         for (auto *k : c->getChildren())
+             if (auto *lv = dynamic_cast<HolyMolyPanel::Live *>(k))
+                 lv->poll();
++    std::function<void(juce::Component&,juce::String)> inventory = [&](juce::Component &parent, juce::String path) {
++        int i = 0;
++        for (auto *child : parent.getChildren()) {
++            auto key = path + "/" + juce::String(i++);
++            std::printf("#%s %s %s %s %s visible=%d\n", key.toRawUTF8(), typeid(*child).name(),
++                        child->getName().toRawUTF8(), child->getTitle().toRawUTF8(),
++                        child->getBounds().toString().toRawUTF8(), (int)child->isVisible());
++            inventory(*child, key);
++        }
++    };
++    inventory(*ed, "");
++    for (auto *param : proc.getParameters())
++        std::printf("@%d %s %.8f\n",param->getParameterIndex(),param->getName(128).toRawUTF8(),param->getValue());
++    if (proc.uiView.load() == 0)
+     {
+         auto values = [&proc] {
+             std::vector<float> v;
+@@ -101,7 +115,7 @@ int main(int argc, char **argv)
+     juce::FileOutputStream os(f);
+     juce::PNGImageFormat().writeImageToStream(img, os);
+     std::printf("wrote %s (%d x %d)\n", f.getFullPathName().toRawUTF8(), img.getWidth(), img.getHeight());
+-    {
++    if (proc.uiView.load() == 0) {
+         auto src = juce::Desktop::getInstance().getMainMouseSource();
+         auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+         auto *vol = proc.apvts.getParameter("volume");

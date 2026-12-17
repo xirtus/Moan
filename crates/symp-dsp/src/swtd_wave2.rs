@@ -430,8 +430,8 @@ pub struct SympParaphonic4Engine {
     // Shared envelopes & LFOs
     amp_env: AdsrEnv,
     filt_env: AdsrEnv,
-    drift_phase: [f32; 4],
-    bbd_lfo_phase: f32,
+    drift_phase: [f64; 4],
+    bbd_lfo_phase: f64,
 
     // Dual stereo 24 dB ladder filters & drive
     sat_l: Adaa1Tanh,
@@ -774,11 +774,11 @@ impl SympInstrument for SympParaphonic4Engine {
 
             for o in 0..4 {
                 self.osc_freq[o] = self.osc_target_freq[o] + glide_c * (self.osc_freq[o] - self.osc_target_freq[o]);
-                self.drift_phase[o] += drift_rates[o] / self.sr;
+                self.drift_phase[o] += f64::from(drift_rates[o] / self.sr);
                 if self.drift_phase[o] >= 1.0 {
                     self.drift_phase[o] -= 1.0;
                 }
-                let drift_ct = 2.8 * (self.drift_phase[o] * TAU).sin();
+                let drift_ct = 2.8 * (self.drift_phase[o] as f32 * TAU).sin();
                 let total_ct = detune_ct * detune_factors[o] + drift_ct;
                 let freq = (self.osc_freq[o] * bend_mul * 2.0_f32.powf(total_ct / 1200.0)).clamp(18.0, self.sr * 0.45);
                 let dt = freq / self.sr;
@@ -821,12 +821,12 @@ impl SympInstrument for SympParaphonic4Engine {
             let fr = self.dc_r.process(self.ladder_r.process(sat_r, cut_r, reso, self.sr)) * amp;
 
             // Warm dual-tap Stereo BBD Analog Delay
-            self.bbd_lfo_phase += 0.42 / self.sr;
+            self.bbd_lfo_phase += f64::from(0.42 / self.sr);
             if self.bbd_lfo_phase >= 1.0 {
                 self.bbd_lfo_phase -= 1.0;
             }
             let bbd_ms = self.bbd_time_smooth.next();
-            let bbd_mod = 1.6 * (self.bbd_lfo_phase * TAU).sin();
+            let bbd_mod = 1.6 * (self.bbd_lfo_phase as f32 * TAU).sin();
             let d_l = ((bbd_ms + bbd_mod) * 0.001 * self.sr).clamp(16.0, (BBD_BUF_LEN - 8) as f32);
             let d_r = ((bbd_ms * 0.75 - bbd_mod) * 0.001 * self.sr).clamp(16.0, (BBD_BUF_LEN - 8) as f32);
 
@@ -1028,7 +1028,7 @@ pub struct SympHydrateEngine {
     bed_svf_r: CytomicSvf,
     crackle_svf_l: CytomicSvf,
     crackle_svf_r: CytomicSvf,
-    tide_phase: f32,
+    tide_phase: f64,
 
     // Diffuse octave-shimmer reverb tank
     shim_ap: [FixedAllpass; 4],
@@ -1326,11 +1326,11 @@ impl SympInstrument for SympHydrateEngine {
             }
 
             // Filtered Brown / Pink / Mist noise bed with organic tide LFO
-            self.tide_phase += tide_rate * dt_sec;
+            self.tide_phase += f64::from(tide_rate * dt_sec);
             if self.tide_phase >= 1.0 {
                 self.tide_phase -= 1.0;
             }
-            let tide = 0.65 + 0.35 * (self.tide_phase * TAU).sin();
+            let tide = 0.65 + 0.35 * (self.tide_phase as f32 * TAU).sin();
 
             let wl = self.rng.next_bipolar();
             let wr = self.rng.next_bipolar();
@@ -2406,7 +2406,7 @@ pub struct SympSlideXY {
     mod_l: Box<[f32]>,
     mod_r: Box<[f32]>,
     mod_idx: usize,
-    lfo_phase: f32,
+    lfo_phase: f64,
 
     // Grain stutter & pitch reader
     grain_phase: f32,
@@ -2640,12 +2640,12 @@ impl SympEffect for SympSlideXY {
             let touch = self.touch_smooth.next().clamp(0.0, 1.0);
             let mix = self.mix_smooth.next().clamp(0.0, 1.0) * touch;
 
-            self.lfo_phase += mod_rate / self.sr;
+            self.lfo_phase += f64::from(mod_rate / self.sr);
             if self.lfo_phase >= 1.0 {
                 self.lfo_phase -= 1.0;
             }
-            let lfo_s = (self.lfo_phase * TAU).sin();
-            let lfo_c = (self.lfo_phase * TAU).cos();
+            let lfo_s = (self.lfo_phase as f32 * TAU).sin();
+            let lfo_c = (self.lfo_phase as f32 * TAU).cos();
 
             let (wet_l, wet_r) = match prog {
                 0 => {

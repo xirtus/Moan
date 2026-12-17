@@ -155,6 +155,7 @@ pub struct HostedInstrumentBridge<P = prowave_plugin_host::Processor> {
     processor: P,
     channel: u8,
     held_notes: [bool; 128],
+    pms_suite: bool,
 }
 
 impl<P: HostedInstrumentSink> HostedInstrumentBridge<P> {
@@ -169,6 +170,7 @@ impl<P: HostedInstrumentSink> HostedInstrumentBridge<P> {
             processor,
             channel: channel & 0x0F,
             held_notes: [false; 128],
+            pms_suite: false,
         }
     }
 
@@ -206,7 +208,7 @@ impl<P: HostedInstrumentSink> HostedInstrumentBridge<P> {
         }
     }
 
-    /// Encodes a MIDI CC (`0..=127`) or Pitch Bend (`prowave_engine::PITCH_BEND_CONTROL`) event.
+    /// Encodes a MIDI CC, channel pressure or pitch bend event.
     #[inline]
     pub fn encode_control(
         channel: u8,
@@ -219,6 +221,12 @@ impl<P: HostedInstrumentSink> HostedInstrumentBridge<P> {
                 sample_offset: 0,
                 channel: ch,
                 value: value.min(16_383),
+            })
+        } else if number == prowave_engine::CHANNEL_PRESSURE_CONTROL {
+            Some(prowave_plugin_host::MidiEvent::ChannelPressure {
+                sample_offset: 0,
+                channel: ch,
+                pressure: value.min(127) as u8,
             })
         } else if number <= 127 {
             Some(prowave_plugin_host::MidiEvent::ControlChange {
@@ -259,6 +267,14 @@ impl<P: HostedInstrumentSink> prowave_engine::BlockInstrument for HostedInstrume
 
     fn set_param(&mut self, index: usize, value: f32) {
         if value.is_finite() {
+            if self.pms_suite {
+                if let Some(events) = crate::pms_routing::stage::nrpn(index, value) {
+                    for (number, data) in events {
+                        self.control(number, u16::from(data));
+                    }
+                    return;
+                }
+            }
             self.processor.set_param_norm(index, value.clamp(0.0, 1.0));
         }
     }
@@ -301,7 +317,7 @@ impl<P: HostedInstrumentSink> prowave_engine::BlockInstrument for HostedInstrume
 
 /// Loads a hosted instrument plug-in (e.g. `PMS.clap` / `pms-nih`) in-process so its
 /// [`prowave_plugin_host::Processor`] supports real-time MIDI note/CC delivery.
-fn instantiate_hosted_instrument(
+pub(crate) fn instantiate_hosted_instrument(
     slot: &crate::model::PluginSlot,
     sample_rate: f32,
 ) -> Result<HostedInstrumentBridge, String> {
@@ -314,13 +330,18 @@ fn instantiate_hosted_instrument(
     if let Some(state) = slot.state.as_deref() {
         instance.load_state(state);
     }
-    let mut processor = instance.processor();
+    let mut bridge = HostedInstrumentBridge::new(instance.processor());
+    bridge.pms_suite = slot.info.id == crate::pms_routing::SUITE;
     for &(idx, norm) in &slot.params {
-        if norm.is_finite() {
-            processor.set_param_norm(idx, norm.clamp(0.0, 1.0));
-        }
+        prowave_engine::BlockInstrument::set_param(&mut bridge, idx, norm);
     }
-    Ok(HostedInstrumentBridge::new(processor))
+    if bridge.pms_suite {
+        // PMS constructs its model on the first block with a Program event.
+        // In particular DrumKitSynth::new exceeds the CoreAudio callback stack.
+        // Prime on this setup thread before publishing the prepared instrument.
+        prowave_engine::BlockInstrument::render_block(&mut bridge, &mut [0.; 1], &mut [0.; 1]);
+    }
+    Ok(bridge)
 }
 
 /// Real-time `BlockInstrument` adapter wrapping a pre-compiled EuropaRack (`moan-modular`)
@@ -1293,7 +1314,9 @@ impl EngineSync {
             let sent_modular = self.modulars.get(i).and_then(|m| m.as_ref());
             let sent_hosted_inst = self.hosted_instruments.get(i).and_then(|h| h.as_ref());
             let same_symp_id = match (sent_symp, want_symp) {
-                (Some(a), Some(b)) => a.id == b.id,
+                (Some(a), Some(b)) => {
+                    a.id == b.id && (b.id != "org.symp.freyja" || a.preset == b.preset)
+                }
                 (None, None) => true,
                 _ => false,
             };
@@ -1306,6 +1329,10 @@ impl EngineSync {
             let same_hosted_inst = match (sent_hosted_inst, want_hosted_inst) {
                 (Some(a), Some(b)) => {
                     a.info == b.info && a.hosted == b.hosted && a.state == b.state
+                        // Program changes require a freshly primed PMS model. Other
+                        // parameters still flow through the live command queue.
+                        && (a.info.id != crate::pms_routing::SUITE
+                            || a.params.iter().find(|p| p.0 == 0) == b.params.iter().find(|p| p.0 == 0))
                 }
                 (None, None) => true,
                 _ => false,
@@ -1589,6 +1616,8 @@ impl EngineSync {
                     a.kind == b.kind
                         && a.plugin == b.plugin
                         && a.hosted == b.hosted
+                        && !(a.bypass && !b.bypass && b.hosted != 0
+                            && crate::hosted_plugins::dormant(b.hosted))
                         && a.symp_fx == b.symp_fx
                         && a.vibe_forge == b.vibe_forge
                 });
@@ -2753,6 +2782,77 @@ mod tests {
         );
     }
 
+    /// PMS_CLAP_PATH=/path/to/PMS.clap cargo test -p moan-studio --bin moan \
+    ///     hosted_pms_aftertouch -- --ignored --nocapture
+    #[test]
+    #[ignore = "loads the local PMS CLAP binary specified by PMS_CLAP_PATH"]
+    fn hosted_pms_aftertouch() {
+        use prowave_engine::{BlockInstrument, PLUGIN_BLOCK};
+        use prowave_plugin_host::{load, scan_file, Format};
+
+        let path = std::env::var_os("PMS_CLAP_PATH").expect("set PMS_CLAP_PATH to a PMS build");
+        let info = scan_file(Format::Clap, std::path::Path::new(&path))
+            .expect("scan PMS")
+            .into_iter()
+            .find(|p| p.id == "org.xirtus.pms.suite")
+            .expect("PMS Suite descriptor");
+
+        for (program, name, pitch) in [(8, "Bb Trumpet", 65), (34, "Concert Flute", 72)] {
+            let render = |pressure| {
+                let instance = load(&info, 48_000.0, PLUGIN_BLOCK).expect("load PMS");
+                assert!(instance.is_instrument());
+                let index = instance
+                    .params()
+                    .iter()
+                    .position(|p| p.name == "Program")
+                    .unwrap();
+                // PMS appends programs over time. Read the last program number from its label.
+                instance.set_param(index, 1.0);
+                let last = instance.param_text(index);
+                let max = last.split_once(':').unwrap().0.parse::<f32>().unwrap();
+                instance.set_param(index, program as f32 / max);
+                assert!(instance.param_text(index).ends_with(name));
+
+                let mut bridge = HostedInstrumentBridge::new(instance.processor());
+                let (mut l, mut r) = ([0.0; PLUGIN_BLOCK], [0.0; PLUGIN_BLOCK]);
+                bridge.render_block(&mut l, &mut r);
+                bridge.note_on(pitch, 96);
+                let mut audio = Vec::new();
+                for block in 0..128 {
+                    if block == 64 {
+                        bridge.control(crate::model::CHANNEL_PRESSURE, pressure);
+                    }
+                    bridge.render_block(&mut l, &mut r);
+                    audio.extend_from_slice(&l);
+                    audio.extend_from_slice(&r);
+                }
+                bridge.note_off(pitch);
+                bridge.render_block(&mut l, &mut r);
+                assert!(audio.iter().all(|s| s.is_finite()));
+                audio
+            };
+
+            let soft = render(0);
+            let firm = render(127);
+            let half = soft.len() / 2;
+            assert!(
+                soft[..half] == firm[..half],
+                "{name} changed before pressure"
+            );
+            let rms = |a: &[f32]| (a.iter().map(|v| v * v).sum::<f32>() / a.len() as f32).sqrt();
+            let diff: Vec<_> = soft[half..]
+                .iter()
+                .zip(&firm[half..])
+                .map(|(a, b)| a - b)
+                .collect();
+            let low = rms(&soft[half..]);
+            let high = rms(&firm[half..]);
+            let delta = rms(&diff);
+            eprintln!("{name}: RMS at 0={low:.6}, at 127={high:.6}, difference RMS={delta:.6}");
+            assert!(low > 1e-5 && high > 1e-5 && delta > 1e-5, "{name}");
+        }
+    }
+
     #[test]
     fn hosted_instrument_bridge_encodes_midi_and_implements_block_instrument() {
         use prowave_engine::BlockInstrument;
@@ -2816,6 +2916,7 @@ mod tests {
         bridge.note_on(64, 0); // velocity clamps to 1
         bridge.control(1, 96);
         bridge.control(prowave_engine::PITCH_BEND_CONTROL, 12_000);
+        bridge.control(crate::model::CHANNEL_PRESSURE, 200);
         bridge.note_off(60);
         bridge.set_param(3, 0.75);
         bridge.set_param(4, 1.5); // clamps to 1.0
@@ -2859,6 +2960,11 @@ mod tests {
                     sample_offset: 0,
                     channel: 2,
                     value: 12_000,
+                },
+                MidiEvent::ChannelPressure {
+                    sample_offset: 0,
+                    channel: 2,
+                    pressure: 127,
                 },
                 MidiEvent::NoteOff {
                     sample_offset: 0,

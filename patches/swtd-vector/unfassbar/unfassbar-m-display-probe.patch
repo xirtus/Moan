@@ -1,0 +1,24 @@
+diff --git a/tools/render/ui_test.cpp b/tools/render/ui_test.cpp
+index fb62fda..974f347 100644
+--- a/tools/render/ui_test.cpp
++++ b/tools/render/ui_test.cpp
+@@ -12,6 +12,10 @@ static void check(bool ok, const char *what) { std::printf("  [%s] %s\n", ok ? "
+ int main()
+ {
+     juce::ScopedJuceInitialiser_GUI gui;
++    if (const auto* scale=std::getenv("UM_TEST_SCALE"))
++        juce::Desktop::getInstance().setGlobalScaleFactor((float)std::atof(scale));
++    if (auto* display=juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
++        std::printf("test display %d x %d\n",display->userArea.getWidth(),display->userArea.getHeight());
+     const int W = (int)um_ui::PanelView::W, H = (int)um_ui::PanelView::H;
+     (void)H;
+     juce::MemoryBlock state;
+@@ -19,7 +23,7 @@ int main()
+         UmProcessor proc;
+         proc.uiPalette.store(0);
+         { UmEditor ed(proc); ed.setSize(W * 6 / 10, H * 6 / 10); }
+-        { UmEditor ed(proc); check(std::abs(ed.getWidth() - W * 6 / 10) <= 2, "opened again: the size it was left at (60 %)"); }
++        { UmEditor ed(proc); std::printf("reopened at width %d\n",ed.getWidth()); check(std::abs(ed.getWidth() - W * 6 / 10) <= 2, "opened again: the size it was left at (60 %)"); }
+         { UmEditor ed(proc); ed.setSize(W / 2, H / 2); }
+         proc.getStateInformation(state);
+     }

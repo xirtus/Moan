@@ -526,13 +526,15 @@ impl SympHalcyonEngine {
                 let o2;
                 if xmod == 2 {
                     o2 = v.dco2.tick(f2 / sr, w2, &mut v.rng);
-                    if v.dco2.wrapped { v.dco1.hard_reset(); }
                     o1 = v.dco1.tick(f1 / sr, w1, &mut v.rng);
+                    v.dco1.sync_to(&v.dco2, f1 / sr, f2 / sr);
                 } else {
                     o1 = v.dco1.tick(f1 / sr, w1, &mut v.rng);
-                    if xmod == 1 && v.dco1.wrapped { v.dco2.hard_reset(); }
                     let fm = if xmod == 3 { 1.0 + o1 * 1.6 } else { 1.0 };
                     o2 = v.dco2.tick((f2 * fm).max(0.0) / sr, w2, &mut v.rng);
+                    if xmod == 1 {
+                        v.dco2.sync_to(&v.dco1, f2 / sr, f1 / sr);
+                    }
                 }
 
                 let mix_dyn = dyn_scale(st(pr[pid::MIX_DYN]), v.vel);

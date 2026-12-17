@@ -1,0 +1,420 @@
+diff --git a/src/PluginEditor.cpp b/src/PluginEditor.cpp
+index b300df5..597f64e 100644
+--- a/src/PluginEditor.cpp
++++ b/src/PluginEditor.cpp
+@@ -3,7 +3,7 @@
+ #include "PluginEditor.h"
+ #include "BinaryData.h"
+ #include "Art.h"
+-#include "Metal.h"
++#include "VectorSurface.h"
+ #include <cmath>
+ #include <cstring>
+ 
+@@ -100,7 +100,7 @@ Fonts &Fonts::get()
+ }
+ void Fonts::release() { delete fonts; fonts = nullptr; }
+ void releaseBackground();
+-UiResources::~UiResources() { Fonts::release(); dp_art::releaseCaches(); dp_metal::release(); releaseBackground(); }
++UiResources::~UiResources() { Fonts::release(); dp_art::releaseCaches(); releaseBackground(); }
+ juce::Font Fonts::label(float h) const { return juce::Font(juce::FontOptions(regular).withHeight(h)); }
+ juce::Font Fonts::heavy(float h) const { return juce::Font(juce::FontOptions(bold).withHeight(h)); }
+ 
+@@ -170,10 +170,7 @@ float Knob::diameter() const { return kind == MAIN ? 62.0f : kind == BIG ? 82.0f
+ void Knob::paint(juce::Graphics &g)
+ {
+     float d = diameter();
+-    auto c = getBounds().toFloat().getCentre();
+-    auto imgs = dp_art::knob(d, c, variant, ART);
+-    float size = imgs.size;
+-    juce::Rectangle<float> r(((float)getWidth() - size) * 0.5f, ((float)getHeight() - size) * 0.5f, size, size);
++    const auto r = getLocalBounds().toFloat();
+     float cxx = r.getCentreX(), cyy = r.getCentreY(), R = d * 0.5f;
+     /* a lock on this step: a green ring around the knob */
+     bool locked = panel.lockMode() && lockable() && panel.findLock(panel.layer(), panel.selStep(), off) != nullptr;
+@@ -181,9 +178,9 @@ void Knob::paint(juce::Graphics &g)
+         for (int i = 4; i >= 1; i--) { g.setColour(GREEN.withAlpha(0.07f)); g.drawEllipse(cxx - R - 4 - i, cyy - R - 4 - i, 2 * (R + 4 + i), 2 * (R + 4 + i), 2.0f); }
+         g.setColour(GREEN.withAlpha(0.85f)); g.drawEllipse(cxx - R - 4, cyy - R - 4, 2 * (R + 4), 2 * (R + 4), 1.6f);
+     }
+-    g.setOpacity(1.0f); g.drawImage(imgs.body, r, juce::RectanglePlacement::stretchToFit);
+     float norm = (value() - lo()) / std::max(0.001f, hi() - lo());
+     float a = -0.75f * PI + 1.5f * PI * norm;
++    vector_surface::dial(g, r.getCentre(), R, a);
+     float s = std::sin(a), co = -std::cos(a);
+     float wear = (float)((variant >> 7) & 255) / 255.0f;
+     float w = d * 0.075f;
+@@ -203,7 +200,6 @@ void Knob::paint(juce::Graphics &g)
+         float t = 0.4f + 0.25f * wear;
+         g.fillEllipse(cxx + s * R * t - w * 0.3f, cyy + co * R * t - w * 0.3f, w * 0.6f, w * 0.6f);
+     }
+-    g.setOpacity(1.0f); g.drawImage(imgs.gloss, r, juce::RectanglePlacement::stretchToFit);
+ }
+ 
+ void Knob::mouseDown(const juce::MouseEvent &e) { if (hostMenu(e)) return; startV = value(); begin(); }
+@@ -245,12 +241,7 @@ static float toggleValue(int p, int pos)
+ void Toggle::paint(juce::Graphics &g)
+ {
+     int n = togglePositions(param()), k = togglePos(param(), value());
+-    /* (traced: the nut, the bushing, the chrome lever; the panel under it in the chrome - black or gunmetal) */
+-    Colour under = getX() > (int)SEAM ? Colour(0xff4c5056) : Colour(0xff1a1a1c);
+-    auto img = dp_metal::toggle(k, n, (int)(variant % 3), under, ART);
+-    auto c = getLocalBounds().toFloat().getCentre();
+-    g.setOpacity(1.0f);
+-    g.drawImage(img, juce::Rectangle<float>(c.x - 20.0f, c.y - 27.0f, 40.0f, 54.0f), juce::RectanglePlacement::stretchToFit);
++    vector_surface::switchLever(g, getLocalBounds().toFloat().getCentre(), k, n, (int)(variant % 3));
+ }
+ void Toggle::mouseDown(const juce::MouseEvent &e)
+ {
+@@ -280,11 +271,10 @@ void HFader::paint(juce::Graphics &g)
+ {
+     float v = juce::jlimit(0.0f, 1.0f, value());
+     float x = 22.0f + v * TRAVEL;
+-    auto img = dp_art::faderCap(getBounds().toFloat().getCentre(), variant, ART);
+     juce::Graphics::ScopedSaveState ss(g);
+     g.addTransform(juce::AffineTransform::rotation(-PI * 0.5f, x, (float)getHeight() * 0.5f));
+     g.setOpacity(1.0f);
+-    g.drawImage(img, juce::Rectangle<float>(x - 22.0f, (float)getHeight() * 0.5f - 17.0f, 44.0f, 34.0f), juce::RectanglePlacement::stretchToFit);
++    vector_surface::fader(g, {x, (float)getHeight() * 0.5f});
+ }
+ void HFader::mouseDown(const juce::MouseEvent &e) { if (hostMenu(e)) return; startV = value(); begin(); }
+ void HFader::mouseDrag(const juce::MouseEvent &e)
+@@ -300,20 +290,16 @@ void HFader::mouseDoubleClick(const juce::MouseEvent &e) { if (e.mods.isPopupMen
+ void DataKnob::paint(juce::Graphics &g)
+ {
+     const float d = 44.0f;
+-    auto c = getBounds().toFloat().getCentre();
+-    auto imgs = dp_art::knob(d, c, variant, ART);
+-    float size = imgs.size;
+-    juce::Rectangle<float> r(((float)getWidth() - size) * 0.5f, ((float)getHeight() - size) * 0.5f, size, size);
+-    g.setOpacity(1.0f); g.drawImage(imgs.body, r, juce::RectanglePlacement::stretchToFit);
++    const auto r = getLocalBounds().toFloat();
+     float v = get ? juce::jlimit(0.0f, 1.0f, get()) : 0.0f;
+     float a = -0.75f * PI + 1.5f * PI * v, R = d * 0.5f, cxx = r.getCentreX(), cyy = r.getCentreY();
++    vector_surface::dial(g, r.getCentre(), R, a);
+     float s = std::sin(a), co = -std::cos(a), w = d * 0.075f;
+     juce::Path ptr;
+     ptr.startNewSubPath(cxx + s * R * 0.16f, cyy + co * R * 0.16f);
+     ptr.lineTo(cxx + s * R * 0.71f, cyy + co * R * 0.71f);
+     g.setColour(Colour(0xf0f6f5f0));
+     g.strokePath(ptr, juce::PathStrokeType(w, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+-    g.setOpacity(1.0f); g.drawImage(imgs.gloss, r, juce::RectanglePlacement::stretchToFit);
+ }
+ void DataKnob::mouseDown(const juce::MouseEvent &e)
+ {
+@@ -351,10 +337,7 @@ void HwButton::paint(juce::Graphics &g)
+ {
+     auto c = capCentre();
+     if (capD > 0) {
+-        float size = capD + 18.0f;
+-        auto img = dp_art::buttonCap(capD, getPosition().toFloat() + c, variant, ART);
+-        auto r = juce::Rectangle<float>(c.x - size * 0.5f, c.y - size * 0.5f + (down ? 0.7f : 0.0f), size, size);
+-        g.setOpacity(1.0f); g.drawImage(img, r, juce::RectanglePlacement::stretchToFit);
++        vector_surface::button(g, c, capD * 0.5f, down);
+         if (down) { g.setColour(Colour(0x30000000)); g.fillEllipse(c.x - capD * 0.5f, c.y - capD * 0.5f + 0.7f, capD, capD); }
+     }
+     if (hasLed) dp_art::led(g, c + ledOff, 4.2f, shown < 0 ? 0.0f : shown, ledColour);
+@@ -1017,12 +1000,9 @@ void Panel::paintBackground(juce::Graphics &g)
+     using namespace dp_art;
+     auto &F = Fonts::get();
+     g.fillAll(Colour(0xff09090a));
+-    /* the classic's face: black powder coat; fingerprints where the hands go (the steps, TEMPO, the buttons) */
++    /* The classic's charcoal plate. */
+     {
+-        std::vector<dp_art::Print> pr = { { { 140, 640 }, 10.0f, 0.5f, 21 }, { { 520, 890 }, 9.0f, -0.4f, 22 }, { { 880, 700 }, 9.5f, 1.0f, 23 },
+-                                          { { 70, 800 }, 9.0f, 0.3f, 24 }, { { 1050, 260 }, 8.5f, -0.9f, 25 }, { { 300, 330 }, 8.0f, 1.3f, 26 } };
+-        auto face = powderCoat((int)(DF_X1 - DF_X0), H, ART, Colour(0xff1a1a1c), 0xDA11u, DF_X0, 0.0f, pr);
+-        g.setOpacity(1.0f); g.drawImage(face, { DF_X0, 0, DF_X1 - DF_X0, (float)H }, juce::RectanglePlacement::stretchToFit);
++        vector_surface::metal(g, { DF_X0, 0, DF_X1 - DF_X0, (float)H }, Colour(0xff1b1b1f));
+         g.setColour(Colour(0x40ffffff)); g.drawVerticalLine((int)DF_X1 - 1, 0, (float)H);
+         scratches(g, { DF_X0, 0, DF_X1 - DF_X0, (float)H }, 0x5C5Du, Colour(0x30ffffff), Colour(0x40000000));
+     }
+@@ -1031,15 +1011,9 @@ void Panel::paintBackground(juce::Graphics &g)
+         juce::ColourGradient sg(Colour(0xff000000), SEAM - 4, 0, Colour(0xff121212), SEAM + 4, 0, false);
+         g.setGradientFill(sg); g.fillRect(DF_X1, 0.0f, ED_X0 - DF_X1, (float)H);
+     }
+-    /* the monster's face: ground gunmetal; polished by the FRANKENSTEIN and BOLT buttons and the patchbay */
++    /* The monster's brushed gunmetal plate. */
+     {
+-        auto loc = [](float x, float y) { return P2(x - ED_X0, y - ED_DY); };
+-        std::vector<juce::Rectangle<float>> wear = { { loc(1650, 70).x, loc(1650, 70).y, 140, 130 }, { loc(1850, 90).x, loc(1850, 90).y, 90, 90 },
+-                                                     { loc(1290, 100).x, loc(1290, 100).y, 300, 660 } };
+-        std::vector<dp_art::Print> pr = { { loc(1760, 210), 10.0f, 0.4f, 31 }, { loc(1915, 205), 9.0f, -0.6f, 32 }, { loc(1330, 1010), 9.0f, 0.9f, 33 },
+-                                          { loc(1520, 470), 8.5f, -0.2f, 34 }, { loc(1700, 870), 9.0f, 1.2f, 35 } };
+-        auto face = groundMetal((int)(ED_X1 - ED_X0), H, ART, Colour(0xff4c5056), 0xED6Eu, ED_X0, ED_DY, wear, pr);
+-        g.setOpacity(1.0f); g.drawImage(face, { ED_X0, ED_DY, ED_X1 - ED_X0, (float)H }, juce::RectanglePlacement::stretchToFit);
++        vector_surface::metal(g, { ED_X0, ED_DY, ED_X1 - ED_X0, (float)H }, Colour(0xff45494f));
+         g.setColour(Colour(0x70ffffff)); g.drawVerticalLine((int)ED_X0, ED_DY, (float)H);
+         g.setColour(Colour(0x60ffffff)); g.drawHorizontalLine((int)ED_DY, ED_X0, ED_X1);
+         scratches(g, { ED_X0, ED_DY, ED_X1 - ED_X0, (float)H }, 0x3A3Bu, Colour(0x40ffffff), Colour(0x30000000));
+@@ -1170,8 +1144,7 @@ void Panel::paintBackground(juce::Graphics &g)
+         auto &j = jacks[i];
+         if (j.monster) { g.setColour(MINT.withAlpha(0.7f)); g.drawEllipse(j.c.x - 18.5f, j.c.y - 18.5f, 37, 37, 1.4f); }
+         g.setOpacity(1.0f);
+-        g.drawImage(dp_metal::jack((int)i, Colour(0xff4c5056), ART), juce::Rectangle<float>(j.c.x - 16.0f, j.c.y - 15.0f, 32.0f, 32.0f),
+-                    juce::RectanglePlacement::stretchToFit);
++        dp_art::jack(g, j.c, 10.7f, (juce::uint32)i);
+         juce::String n = j.out ? DP_SRC_NAME[j.id] : DP_DST_NAME[j.id];
+         auto f = F.heavy(12.0f);
+         float tw = juce::GlyphArrangement::getStringWidth(f, n) + 10.0f;
+@@ -1185,15 +1158,18 @@ void Panel::paintBackground(juce::Graphics &g)
+     }
+     /* the classic's name plate */
+     {
+-        g.setFont(F.heavy(66.0f)); g.setColour(INK.withAlpha(0.97f));
+-        g.drawText("DAMPF", juce::Rectangle<float>(110, 1020, 330, 70), juce::Justification::centredLeft);
++        // The original PHONE control starts at x=336. Keep clear of it at every scale.
++        juce::GlyphArrangement letters;
++        letters.addLineOfText(F.heavy(46.0f), "DFEM", 0, 0);
++        juce::Path mark;
++        letters.createPath(mark);
++        g.setColour(INK.withAlpha(0.97f));
++        g.fillPath(mark, mark.getTransformToScaleToFit(114, 1034, 157, 39, false));
+         g.setFont(F.heavy(17.0f)); g.setColour(INK.withAlpha(0.9f));
+         g.drawText("PERCUSSION SYNTHESIZER", juce::Rectangle<float>(114, 1088, 400, 22), juce::Justification::centredLeft);
+         g.setColour(INK.withAlpha(0.55f)); g.drawLine(630, 1056, 1180, 1056, 1.2f);   /* (after PHONE, WAV and MIDI) */
+         g.setFont(F.label(14.0f)); g.setColour(INK.withAlpha(0.75f));
+         g.drawText("TWO VCOs  -  LADDER FILTER  -  8-STEP SEQUENCER  -  PATCHBAY", juce::Rectangle<float>(450, 1064, 730, 20), juce::Justification::centredRight);
+-        g.setFont(F.label(13.0f)); g.setColour(INK.withAlpha(0.5f));
+-        g.drawText("swtdr34mz", juce::Rectangle<float>(1050, 1096, 130, 16), juce::Justification::centredRight);
+     }
+     /* the monster's plate under its column: a warning sticker, old and scuffed */
+     {
+@@ -1244,16 +1220,14 @@ void Panel::paintBackground(juce::Graphics &g)
+     for (P2 c : { P2(ED_X0 + 16, 18), P2(ED_X1 - 16, 18), P2(ED_X0 + 16, (float)H - 14), P2(ED_X1 - 16, (float)H - 14) })
+         screw(g, c, 5.5f, (juce::uint32)(c.x * 5 + c.y), false);
+     /* the cheeks, over the faces' edges */
+-    auto cl = woodCheek((int)CHEEK, H, ART, false, 0.0f);
+-    auto cr = woodCheek((int)(W - ED_X1), H, ART, true, ED_X1);
+     for (int s = 0; s < 2; s++) {
+         float x0 = s ? ED_X1 : CHEEK;
+         juce::ColourGradient sh(Colour(0xa0000000), x0, 0, Colour(0x00000000), x0 + (s ? -16.0f : 16.0f), 0, false);
+         g.setGradientFill(sh);
+         g.fillRect(s ? juce::Rectangle<float>(x0 - 16, 0, 16, (float)H) : juce::Rectangle<float>(x0, 0, 16, (float)H));
+     }
+-    g.setOpacity(1.0f); g.drawImage(cl, { 0, 0, CHEEK, (float)H }, juce::RectanglePlacement::stretchToFit);
+-    g.setOpacity(1.0f); g.drawImage(cr, { ED_X1, 0, (float)W - ED_X1, (float)H }, juce::RectanglePlacement::stretchToFit);
++    vector_surface::walnut(g, { 0, 0, CHEEK, (float)H }, false);
++    vector_surface::walnut(g, { ED_X1, 0, (float)W - ED_X1, (float)H }, true);
+ }
+ 
+ static juce::Image *backgroundCache = nullptr;
+diff --git a/src/VectorSurface.h b/src/VectorSurface.h
+new file mode 100644
+index 0000000..4c99b34
+--- /dev/null
++++ b/src/VectorSurface.h
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: MPL-2.0
++// JUCE surface painters. Coordinates and diameters are supplied by the editor.
++// The lighting stays fixed in panel space as the grip and its witness marks turn.
++#pragma once
++#include <juce_graphics/juce_graphics.h>
++#include <cmath>
++
++namespace vector_surface {
++using Point = juce::Point<float>;
++using Rect = juce::Rectangle<float>;
++using Colour = juce::Colour;
++using Gradient = juce::ColourGradient;
++using Graphics = juce::Graphics;
++
++inline Rect disc(Point c, float r)
++{
++    return { c.x - r, c.y - r, 2 * r, 2 * r };
++}
++
++inline void fill(Graphics& g, Rect bounds, const Gradient& gradient)
++{
++    g.setGradientFill(gradient);
++    g.fillEllipse(bounds);
++}
++
++inline Gradient bevel(Point c, float r)
++{
++    Gradient edge(Colour(0xff676e77), c.x - .78f*r, c.y - .62f*r,
++                  Colour(0xff15171b), c.x + .78f*r, c.y + .62f*r, false);
++    edge.addColour(.09, Colour(0xffe3e6e6));
++    edge.addColour(.22, Colour(0xff666a71));
++    edge.addColour(.39, Colour(0xff252833));
++    edge.addColour(.56, Colour(0xff14181d));
++    edge.addColour(.73, Colour(0xff8b939c));
++    edge.addColour(.82, Colour(0xffd4d6d7));
++    edge.addColour(.93, Colour(0xff393f45));
++    return edge;
++}
++
++inline void dial(Graphics& g, Point c, float r, float angle)
++{
++    const Point top = c;
++    const Point base = c.translated(0, .06f*r);
++    const Point shadow = c.translated(.07f*r, .10f*r);
++    Gradient contact(Colour(0xed000000), shadow.x, shadow.y,
++                     Colour(0x00000000), shadow.x + 1.21f*r, shadow.y, true);
++    contact.addColour(.78, Colour(0xc9000000));
++    fill(g, disc(shadow, 1.21f*r), contact);
++    fill(g, disc(base, 1.0f*r), bevel(base, 1.0f*r));
++    Gradient skirt(Colour(0xff555961), base.x - .7f*r, base.y - .82f*r,
++                   Colour(0xff0a0b0e), base.x + .25f*r, base.y + r, false);
++    skirt.addColour(.28, Colour(0xff15171a));
++    skirt.addColour(.85, Colour(0xff050607));
++    fill(g, disc(base, .98f*r), skirt);
++    g.setColour(Colour(0xff050709));
++    g.fillEllipse(disc(base, .99f*r));
++    fill(g, disc(top, .99f*r), bevel(top, r));
++
++    // Alternating sides of each milled flute reflect the key light differently.
++    const int teeth = r < 35 ? 36 : 64;
++    const float step = juce::MathConstants<float>::twoPi / (float)teeth;
++    for (int i = 0; i < teeth; ++i) {
++        const float a = angle + step*(float)i;
++        const float key = .5f + .5f*std::cos(a + .65f);
++        const Point n(std::sin(a), -std::cos(a));
++        const auto outer = top + n*(.986f*r);
++        const auto lower = base + n*(.982f*r);
++        const auto inner = top + n*(.84f*r);
++        const float w = step*r*.97f;
++        g.setColour(Colour(0xff090c10));
++        if (n.y > 0) g.drawLine({ outer, lower }, w);
++        g.drawLine({ inner, outer }, w);
++        g.setColour(Colour(0xffcbd7e1).withAlpha(.10f + .52f*key*key));
++        if (n.y > 0) g.drawLine({ outer, lower }, .34f*w);
++        g.drawLine({ inner, outer }, .42f*w);
++    }
++    g.setColour(Colour(0xff07080b));
++    g.fillEllipse(disc(top, .868f*r));
++    fill(g, disc(top, .841f*r), bevel(top, .84f*r));
++    Gradient face(Colour(0xff555a63), top.x - .29f*r, top.y - .87f*r,
++                  Colour(0xff16191e), top.x + .33f*r, top.y + .79f*r, false);
++    face.addColour(.36, Colour(0xff363b42));
++    face.addColour(.78, Colour(0xff20242a));
++    fill(g, disc(top, .80f*r), face);
++    g.setColour(Colour(0x10cdd7df));
++    for (float rad = .12f*r; rad < .77f*r; rad += 1.6f)
++        g.drawEllipse(disc(top, rad), .49f);
++}
++
++
++inline void metal(Graphics& g, Rect b, Colour base)
++{
++    Gradient light(base.brighter(.14f), b.getX(), b.getY(),
++                   base.darker(.5f), b.getRight(), b.getBottom(), false);
++    light.addColour(.33, base);
++    light.addColour(.58, base.brighter(.036f));
++    g.setGradientFill(light);
++    g.fillRect(b);
++    juce::Random grain(0x514c);
++    for (float y = b.getY(); y < b.getBottom(); y += .5f) {
++        const float x = b.getX() + grain.nextFloat()*b.getWidth();
++        g.setColour(juce::Colours::white.withAlpha(grain.nextFloat()*.055f));
++        g.drawLine(x, y, juce::jmin(b.getRight(), x + 80 + grain.nextFloat()*750), y, .42f);
++    }
++}
++
++inline void button(Graphics& g, Point c, float r, bool down)
++{
++    g.setColour(Colour(0x50000000));
++    g.fillEllipse(disc(c.translated(0, 1), r + 4));
++    fill(g, disc(c, r + 3), bevel(c, r));
++    g.setColour(Colour(0xff070809));
++    g.fillEllipse(disc(c, r + 2.25f));
++    if (down) c.y += .7f;
++    Gradient dome(Colour(0xff686b70), c.x - .26f*r, c.y - .68f*r,
++                  Colour(0xff0b0b0d), c.x + .35f*r, c.y + .98f*r, true);
++    dome.addColour(.17, Colour(0xff36383b));
++    dome.addColour(.53, Colour(0xff212327));
++    fill(g, disc(c, r), dome);
++    Gradient sheen(Colour(0xa6ffffff), c.x, c.y-r, Colour(0x00ffffff), c.x, c.y, false);
++    g.setGradientFill(sheen);
++    g.drawEllipse(disc(c, r-.5f), .8f);
++}
++
++inline void switchLever(Graphics& g, Point c, int position, int count, int variant)
++{
++    // The original editor projects a 15.5-unit handle onto the panel from above.
++    c.y -= 5;
++    const float lean = count == 3 ? (float)position - 1 : (position == 0 ? -1.0f : 1.0f);
++    const float angle = .42f * lean + .015f * (float)(variant - 1);
++    const Point pivot = c.translated(0, 2.6f);
++    const Point tip = pivot.translated(.186f*(float)(variant-1),
++                    15.5f*(std::sin(angle) + .5f*std::cos(angle)));
++    g.setColour(Colour(0x66000000));
++    g.fillEllipse(disc(c.translated(1, 2), 8.7f));
++    fill(g, disc(c, 7.7f), bevel(c, 8));
++    juce::Path nut;
++    nut.addPolygon(c.translated(0, .6f), 6, 6.85f, .13f + .37f*(float)variant);
++    g.setColour(Colour(0xff222328));
++    g.strokePath(nut, juce::PathStrokeType(1));
++    g.setGradientFill(bevel(c, 7));
++    g.fillPath(nut);
++    fill(g, disc(pivot, 4.8f), bevel(pivot, 4));
++    g.setColour(Colour(0xff151619));
++    g.fillEllipse(disc(pivot, 3.7f));
++    g.setColour(Colour(0x67000000));
++    g.drawLine({pivot, tip.translated(2, 2)}, 5.4f);
++    Gradient rod(Colour(0xff2f3135), c.x-2, 0, Colour(0xff303237), c.x+2, 0, false);
++    rod.addColour(.35, Colour(0xfffafbfc));
++    rod.addColour(.72, Colour(0xff777981));
++    g.setGradientFill(rod);
++    g.drawLine({pivot, tip}, 4);
++    fill(g, disc(tip, 2.6f), bevel(tip, 2.6f));
++    g.setColour(Colour(0xccffffff));
++    g.fillEllipse(disc(tip.translated(-.8f,-.9f), .75f));
++}
++
++inline void fader(Graphics& g, Point c)
++{
++    const auto cap = Rect(30,18).withCentre(c.translated(0,-2));
++    g.setColour(Colour(0x96000000));
++    g.fillRoundedRectangle(cap.translated(1,4).expanded(1.4f), 3.0f);
++    g.setColour(Colour(0xff0a0b0c));
++    g.fillRoundedRectangle(cap.translated(0,3), 2.5f);
++    Gradient face(Colour(0xff777a7d), 0, cap.getY(), Colour(0xff101115), 0, cap.getBottom(), false);
++    face.addColour(.19, Colour(0xff313438));
++    face.addColour(.61, Colour(0xff17191d));
++    face.addColour(.89, Colour(0xff3f4145));
++    g.setGradientFill(face);
++    g.fillRoundedRectangle(cap, 2.5f);
++    for (int i : {-7,-5,5,7}) {
++        const float y = cap.getCentreY() + (float)i;
++        g.setColour(Colour(0x6f000000)); g.drawLine(c.x-12,y,c.x+12,y,.8f);
++        g.setColour(Colour(0x3cffffff)); g.drawLine(c.x-12,y+.7f,c.x+12,y+.7f,.6f);
++    }
++    g.setColour(Colour(0xffece9df));
++    g.drawLine(c.x-13, cap.getCentreY(), c.x+13, cap.getCentreY(), 1.5f);
++}
++
++inline void walnut(Graphics& g, Rect bounds, bool right)
++{
++    juce::Graphics::ScopedSaveState state(g);
++    juce::Path outline;
++    outline.addRoundedRectangle(bounds, 16.0f);
++    g.reduceClipRegion(outline);
++    const float left = bounds.getX(), edge = bounds.getRight();
++    Gradient varnish(Colour(0xff311c14),left,0,Colour(0xff24120e),edge,0,false);
++    varnish.addColour(.04, Colour(0xffb67844));
++    varnish.addColour(.11, Colour(0xff915831));
++    varnish.addColour(.59, Colour(0xff804623));
++    varnish.addColour(.91, Colour(0xff94592b));
++    g.setGradientFill(varnish);
++    g.fillRect(bounds);
++    juce::Random random(right ? 563 : 827);
++    const float height = bounds.getHeight();
++    for (int i = 0; i < 175; ++i) {
++        const float x = left + bounds.getWidth()*random.nextFloat();
++        juce::Path fibre;
++        fibre.startNewSubPath(x,0);
++        for (int k = 1; k <= 12; ++k) {
++            const float y = (float)k*height/12;
++            const float t = .021f*x + .009f*y;
++            fibre.lineTo(x + 4.0f*std::sin(t) + random.nextFloat()*.9f, y);
++        }
++        const Colour grain = i%3 ? Colour(0xff1b0d07) : Colour(0xffefbf8b);
++        g.setColour(grain.withAlpha(.04f + random.nextFloat()*.14f));
++        g.strokePath(fibre, juce::PathStrokeType(.24f + random.nextFloat()*1.14f, juce::PathStrokeType::curved));
++    }
++    Gradient light(Colour(0x28ffdec2),left,0,Colour(0x77090000),edge,height,false);
++    light.addColour(.38, Colour(0x00000000));
++    g.setGradientFill(light);
++    g.fillRect(bounds);
++}
++} // namespace vector_surface

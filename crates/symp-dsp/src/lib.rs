@@ -11,6 +11,7 @@ pub mod no_std_math;
 
 pub mod acoustic_v2;
 pub mod analog;
+pub mod analog_classics;
 pub mod apex;
 pub mod band;
 pub mod body_ir;
@@ -23,6 +24,7 @@ pub mod chipbox;
 pub mod cinema_westcoast;
 pub mod coupled_bodies;
 pub mod ddsp_neural;
+pub mod drums_vintage;
 pub mod fami8;
 pub mod fdtd_plate;
 pub mod fm6_pro;
@@ -51,6 +53,8 @@ pub mod poly5_pro_presets;
 pub mod poly5_sysex;
 pub mod presets_imported;
 pub mod primitives;
+pub mod registers;
+pub mod archive;
 pub mod rng;
 pub mod sax;
 pub mod semimod;
@@ -66,7 +70,11 @@ pub mod swtd_poly;
 pub mod swtd_spectral;
 pub mod swtd_wave2;
 pub mod swtd_wave3;
+pub mod swtd_wave4_poly;
+pub mod swtd_wave5_digital;
+pub mod swtd_wave6_drums;
 pub mod violin;
+pub mod vocoder;
 pub mod vocal_chaos_fx;
 pub mod waveguide;
 pub mod wavetable;
@@ -198,6 +206,13 @@ pub use simd_core::{
 pub use sms::{SmsEngine, SmsModelData, SmsVoice, TENOR_SAX_MODEL};
 pub use sms_v5::{
     SmsV5Instrument, SympSmsV5Engine, SMS_V5_PARAM_COUNT, SMS_V5_PARAM_SPECS, SMS_V5_PRESET_COUNT,
+};
+pub use analog_classics::{
+    SympBassStationEngine, SympKorg20Engine, SympMatrix15Engine, SympProOneEngine, SympSh101Engine,
+    SympVirusVEngine,
+};
+pub use drums_vintage::{
+    SympDrums606Engine, SympDrums808Engine, SympDrums909Engine, SympSp12Engine,
 };
 pub use strings_bass::{
     BassPlayStyle, BassPreset, StringModel, StringPlayMode, StringsPreset, SympBassEngine,

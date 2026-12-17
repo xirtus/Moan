@@ -132,6 +132,8 @@ Every SYMP instrument and effect is verified by an automated **Anti-Goodhart DSP
 
 ### macOS / Linux / Windows
 
+On Debian 12, the Linux binary uses `libasound2`, `libudev1`, and `libxkbcommon0`. For an X11 session, also install `libxkbcommon-x11-0`. The renderer needs a Vulkan or OpenGL driver, such as Mesa on Linux.
+
 ```bash
 # Clone Moan Studio
 git clone https://github.com/xirtus/Moan.git

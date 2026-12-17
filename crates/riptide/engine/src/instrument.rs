@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `SympInstrument` front end for the Riptide engine: a curated, host-automatable control
-//! surface over scene A plus the shared macros and master section, and a factory preset bank.
+//! surface over both scenes plus shared effects, macros and the master section, and a factory preset bank.
 //!
 //! The full patch (both scenes, every parameter, every routing) is reachable through
 //! [`Riptide::synth_mut`]; the curated surface is what the faceplate and host automation see.
@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 use crate::synth::Synth;
 use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
 use symp_riptide_core::consts::*;
+#[cfg(not(feature = "std"))]
+use symp_riptide_core::util::FloatExt;
 use symp_riptide_core::params::{gid, sid, PData};
 use symp_riptide_core::patchdata::PatchData;
 
@@ -20,19 +22,66 @@ pub const DISPLAY_NAME: &str = "SYMP Riptide";
 /// Where a curated parameter lives.
 #[derive(Clone, Copy)]
 enum Target {
-    /// Scene A parameter, normalised 0..1 over its range.
+    /// Scene parameter, normalised 0..1 over its range.
     Scene(usize),
-    /// Scene A parameter, set as its native integer value.
+    /// Scene parameter, set as its native integer value.
     SceneInt(usize),
     Global(usize),
+    GlobalInt(usize),
     Macro(usize),
 }
 
 macro_rules! params {
     ($( $id:expr, $name:expr, $group:expr, $min:expr, $max:expr, $def:expr, $unit:expr, $step:expr, $t:expr; )*) => {
-        const SPECS: &[ParamSpec] = &[$( ParamSpec::new($id, $name, $group, $min, $max, $def, $unit, $step) ),*];
+        const LEGACY_SPECS: &[ParamSpec] = &[$( ParamSpec::new($id, $name, $group, $min, $max, $def, $unit, $step) ),*];
         const TARGETS: &[Target] = &[$( $t ),*];
     };
+}
+
+const FIRST_SCENE_PARAM: usize = 9;
+const LAST_SCENE_PARAM: usize = 42;
+const SCENE_SELECT: usize = LEGACY_SPECS.len() + LAST_SCENE_PARAM - FIRST_SCENE_PARAM + 1;
+#[path = "studio_controls.rs"]
+mod studio_controls;
+pub use studio_controls::*;
+pub const PARAM_COUNT: usize = FX_BASE + FX_SLOTS.len() * FX_STRIDE;
+
+const fn scene_specs() -> [ParamSpec; PARAM_COUNT] {
+    let mut out = [LEGACY_SPECS[0]; PARAM_COUNT];
+    let mut index = 0;
+    while index < LEGACY_SPECS.len() {
+        out[index] = LEGACY_SPECS[index];
+        index += 1;
+    }
+    while index < SCENE_SELECT {
+        let mut spec = LEGACY_SPECS[FIRST_SCENE_PARAM + index - LEGACY_SPECS.len()];
+        spec.id = index as u32;
+        out[index] = spec;
+        index += 1;
+    }
+    out[SCENE_SELECT] = ParamSpec::new(SCENE_SELECT as u32, "Active Scene", "Master", 0.0, 1.0, 0.0, "A/B", true);
+    index = EXTRA_BASE;
+    while index < PARAM_COUNT {
+        out[index] = studio_controls::binding(index).0;
+        index += 1;
+    }
+    out
+}
+
+static SPECS: [ParamSpec; PARAM_COUNT] = scene_specs();
+
+fn scene_target(index: usize) -> Option<(usize, Target)> {
+    if (EXTRA_BASE..PARAM_COUNT).contains(&index) {
+        let (_, scene, target) = studio_controls::binding(index);
+        Some((scene, target))
+    } else if index == SCENE_SELECT {
+        Some((0, Target::GlobalInt(gid::SCENE_ACTIVE)))
+    } else if index >= LEGACY_SPECS.len() {
+        TARGETS.get(FIRST_SCENE_PARAM + index - LEGACY_SPECS.len())
+            .filter(|_| index < SCENE_SELECT).map(|&target| (1, target))
+    } else {
+        TARGETS.get(index).map(|&target| (0, target))
+    }
 }
 
 params! {
@@ -181,6 +230,7 @@ impl Library {
 }
 
 pub struct Riptide {
+    volume: symp_model::channel_volume::ChannelVolume,
     synth: Box<Synth>,
     bank: Vec<FactoryPreset>,
     #[cfg(feature = "library")]
@@ -197,6 +247,7 @@ impl Riptide {
 
     pub fn with_bank(sample_rate: f32, bank: Vec<FactoryPreset>) -> Self {
         let mut r = Riptide {
+            volume: symp_model::channel_volume::ChannelVolume::new(sample_rate),
             synth: Box::new(Synth::new(sample_rate)),
             bank,
             #[cfg(feature = "library")]
@@ -282,37 +333,48 @@ impl SympInstrument for Riptide {
         "Synth"
     }
     fn param_specs(&self) -> &'static [ParamSpec] {
-        SPECS
+        &SPECS
     }
 
     fn get_param(&self, id: u32) -> f32 {
-        let Some(t) = TARGETS.get(id as usize) else { return 0.0 };
+        let Some((scene, target)) = scene_target(id as usize) else { return 0.0 };
         let s = &self.synth;
-        match *t {
-            Target::Scene(i) => s.patch.scenes[0][i].get_value_f01(),
-            Target::SceneInt(i) => s.patch.scenes[0][i].val.i as f32,
+        match target {
+            Target::Scene(i) => s.patch.scenes[scene][i].get_value_f01(),
+            Target::SceneInt(i) => s.patch.scenes[scene][i].val.i as f32,
             Target::Global(i) => s.patch.globals[i].get_value_f01(),
+            Target::GlobalInt(i) => s.patch.globals[i].val.i as f32,
             Target::Macro(i) => s.macro01(i),
         }
     }
 
     fn set_param(&mut self, id: u32, value: f32) {
-        let (Some(t), Some(spec)) = (TARGETS.get(id as usize), SPECS.get(id as usize)) else { return };
+        let (Some((scene, target)), Some(spec)) = (scene_target(id as usize), SPECS.get(id as usize)) else { return };
         let v = spec.clamp(value);
         let s = &mut self.synth;
-        match *t {
+        match target {
             Target::Scene(i) => {
-                let mut p = s.patch.scenes[0][i].clone();
+                let mut p = s.patch.scenes[scene][i].clone();
                 p.set_value_f01(v);
-                s.set_scene_param(0, i, p.val);
+                s.set_scene_param(scene, i, p.val);
             }
-            Target::SceneInt(i) if i < sid::osc(3) && (i - sid::osc(0)) % 12 == sid::OSC_TYPE && i < sid::osc(3) => s.set_osc_type(0, (i - sid::osc(0)) / 12, OscType::from_i32(v as i32)),
-            Target::SceneInt(i) => s.set_scene_param(0, i, PData { i: v as i32, f: 0.0 }),
+            Target::SceneInt(i) if (sid::osc(0)..sid::osc(3)).contains(&i) && (i - sid::osc(0)) % 12 == sid::OSC_TYPE => {
+                if s.patch.scenes[scene][i].val.i != v as i32 {
+                    s.set_osc_type(scene, (i - sid::osc(0)) / 12, OscType::from_i32(v as i32));
+                }
+            }
+            Target::SceneInt(i) => s.set_scene_param(scene, i, PData { i: v as i32, f: 0.0 }),
             Target::Global(i) => {
                 let mut p = s.patch.globals[i].clone();
                 p.set_value_f01(v);
                 s.set_global_param(i, p.val);
             }
+            Target::GlobalInt(i) if i >= gid::fx(0) => {
+                if s.patch.globals[i].val.i != v as i32 {
+                    s.set_fx_type((i - gid::fx(0)) / FX_STRIDE, FxType::from_i32(v as i32));
+                }
+            }
+            Target::GlobalInt(i) => s.set_global_param(i, PData::i(v as i32)),
             Target::Macro(i) => s.set_macro01(i, v),
         }
     }
@@ -366,10 +428,12 @@ impl SympInstrument for Riptide {
     }
 
     fn set_sample_rate(&mut self, sr: f32) {
+        self.volume = symp_model::channel_volume::ChannelVolume::new(sr);
         self.synth.set_samplerate(sr);
     }
 
     fn reset(&mut self) {
+        self.volume.reset();
         self.synth.stop_sound();
         self.cursor = BLOCK_SIZE;
     }
@@ -401,5 +465,6 @@ impl SympInstrument for Riptide {
             self.handle(&k);
             ev += 1;
         }
+        self.volume.process(events, out_l, out_r);
     }
 }

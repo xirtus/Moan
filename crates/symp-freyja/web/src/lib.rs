@@ -204,6 +204,15 @@ pub extern "C" fn fr_io_len() -> usize {
     st().io.len()
 }
 
+/// Copy the original Odin init patch into the I/O buffer.
+#[no_mangle]
+pub extern "C" fn fr_init_patch() -> usize {
+    let s = st();
+    s.io.clear();
+    s.io.extend_from_slice(INIT_PATCH);
+    s.io.len()
+}
+
 /// Set the parameter or patch property whose Odin id is in the io buffer.
 #[no_mangle]
 pub extern "C" fn fr_set(v: f32) {

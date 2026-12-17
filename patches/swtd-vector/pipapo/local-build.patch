@@ -1,0 +1,75 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bb69a6c..556535f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -91,17 +91,9 @@ target_link_libraries(Peek PRIVATE
+     juce::juce_audio_utils
+     PUBLIC
+     juce::juce_recommended_config_flags
+-    juce::juce_recommended_lto_flags
+     juce::juce_recommended_warning_flags)
+ 
+-# a picture of the editor, without a window (tools/snapshot.cpp): -DPEEK_SNAPSHOT=ON
+-option(PEEK_SNAPSHOT "build PeekShot, the editor's picture" OFF)
+-if(PEEK_SNAPSHOT)
+-    juce_add_console_app(PeekShot PRODUCT_NAME "PeekShot")
+-    target_sources(PeekShot PRIVATE tools/snapshot.cpp swtd-remote/SwtdRemote.cpp src/PluginProcessor.cpp src/PluginEditor.cpp src/ui/Look.cpp
+-        dsp/Engine.cpp dsp/Params.cpp dsp/Presets.cpp dsp/Wavetables.cpp dsp/Blep.cpp)
+-    target_include_directories(PeekShot PRIVATE dsp src swtd-remote)
+-    target_compile_definitions(PeekShot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
+-        JucePlugin_Build_Standalone=0 JUCE_ALSA=0 JUCE_JACK=0 JUCE_USE_XRANDR=0 JUCE_USE_XINERAMA=0)
+-    target_link_libraries(PeekShot PRIVATE PeekData juce::juce_audio_utils juce::juce_recommended_config_flags)
+-endif()
++juce_add_console_app(PeekShot PRODUCT_NAME "PeekShot")
++target_sources(PeekShot PRIVATE tools/snapshot.cpp)
++target_include_directories(PeekShot PRIVATE dsp src swtd-remote ${PEEK_JUCE_DIR}/modules)
++target_link_libraries(PeekShot PRIVATE Peek PeekData)
+diff --git a/tools/snapshot.cpp b/tools/snapshot.cpp
+index 04cefed..6542717 100644
+--- a/tools/snapshot.cpp
++++ b/tools/snapshot.cpp
+@@ -4,23 +4,12 @@
+  *   PeekShot out.png [scale] [patch] [menu] [page] */
+ #include "PluginProcessor.h"
+ #include "PluginEditor.h"
+-#include "PeakImport.h"
++
+ #include <typeinfo>
+ 
+ int main(int argc, char **argv)
+ {
+     juce::ScopedJuceInitialiser_GUI gui;
+-    if (auto *imp = std::getenv("PEEK_IMPORT")) {  /* (file.syx|folder: "Import..." with it, into the folder) */
+-        auto parts = juce::StringArray::fromTokens(imp, "|", "");
+-        juce::Array<juce::File> files;
+-        files.add(juce::File(parts[0]));
+-        auto r = pfio::importFiles(files, juce::File(parts[1]), ".peek", false);
+-        std::printf("%s\n", pfio::summary(r, "patch").toRawUTF8());
+-        for (auto &f : juce::File(parts[1]).findChildFiles(juce::File::findFiles, false, "*.peek"))
+-            if (auto x = juce::XmlDocument::parse(f))
+-                std::printf("  %s: %s, freq %d\n", f.getFileName().toRawUTF8(), x->getStringAttribute("name").toRawUTF8(), x->getIntAttribute("freq"));
+-        return r.added > 0 ? 0 : 1;
+-    }
+     juce::String out = argc > 1 ? argv[1] : "shot.png";
+     float scale = argc > 2 ? (float)std::atof(argv[2]) : 1.0f;
+     int prog = argc > 3 ? std::atoi(argv[3]) : 0;
+@@ -70,6 +59,19 @@ int main(int argc, char **argv)
+         for (auto *k : c->getChildren())
+             if (auto *lv = dynamic_cast<PeekPanel::Live *>(k))
+                 lv->poll();
++    std::function<void(juce::Component&,juce::String)> inventory = [&](juce::Component &parent, juce::String path) {
++        int i = 0;
++        for (auto *child : parent.getChildren()) {
++            auto key = path + "/" + juce::String(i++);
++            std::printf("#%s %s %s %s %s visible=%d\n", key.toRawUTF8(), typeid(*child).name(),
++                        child->getName().toRawUTF8(), child->getTitle().toRawUTF8(),
++                        child->getBounds().toString().toRawUTF8(), (int)child->isVisible());
++            inventory(*child, key);
++        }
++    };
++    inventory(*ed, "");
++    for (auto *param : proc.getParameters())
++        std::printf("@%d %s %.8f\n",param->getParameterIndex(),param->getName(128).toRawUTF8(),param->getValue());
+     if (std::getenv("PEEK_DUMP"))                 /* (every control's bounds, for the layout check) */
+         if (auto *panel = ed->getChildComponent(0)) {
+             if (auto *pp = dynamic_cast<PeekPanel *>(panel))   /* (the sections where they are: PIPAPO's own arrangement) */

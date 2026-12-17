@@ -1,0 +1,27 @@
+diff --git a/tools/render/render.cpp b/tools/render/render.cpp
+index 2024f2b..2b5f52e 100644
+--- a/tools/render/render.cpp
++++ b/tools/render/render.cpp
+@@ -23,6 +23,22 @@ int main(int argc, char **argv)
+         shell.setView(view == "studio" ? 1 : 0);
+         if (view != "studio") shell.panel.renderFaceNow(juce::jlimit(1.0f, 3.0f, std::ceil(scale * 2.0f) / 2.0f));
+         shell.panel.tick(); shell.studio.tick();
++        if (std::getenv("DD_LAYOUT") != nullptr) {
++            const auto visit = [&](auto&& self, juce::Component& parent, juce::String path) -> void {
++                int i = 0;
++                for (auto* child : parent.getChildren()) {
++                    auto* control = dynamic_cast<dd_ui::Control*>(child);
++                    const auto id = path + "/" + juce::String(i++);
++                    std::cout << id << '\t' << typeid(*child).name() << '\t'
++                              << (control ? control->label : child->getName()).replaceCharacter(10,' ') << '\t'
++                              << (control ? control->index() : -1) << '\t'
++                              << (control ? control->partner() : -1) << '\t'
++                              << child->getBounds().toString() << '\t' << child->isVisible() << '\n';
++                    self(self, *child, id);
++                }
++            };
++            visit(visit, shell, "");
++        }
+         auto img = shell.createComponentSnapshot(shell.getLocalBounds(), true, scale);
+         juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(out);
+         f.deleteFile();

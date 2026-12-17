@@ -1,0 +1,72 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Last Tram · SYMP sessions</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111419;color:#f2eee2;font:16px system-ui,-apple-system,sans-serif}main{max-width:1080px;margin:auto;padding:clamp(14px,4vw,48px)}
+nav,header,.player,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}nav,footer{font:12px ui-monospace,monospace;letter-spacing:.1em;color:#b2bec9}nav b{font:bold 15px system-ui;letter-spacing:.14em;color:#ffb67f}a{color:inherit;text-decoration-thickness:1px;text-underline-offset:4px}
+h1{font:normal clamp(44px,8vw,84px)/1.05 Georgia,serif;letter-spacing:-.045em;margin:24px 0 15px}
+h1 i{color:#ffb67f}header svg{width:120px;overflow:visible}p{margin:0 0 24px;color:#afb8c4;line-height:1.55}
+.player{background:#262c32;padding:15px 18px;border-radius:14px 14px 0 0;border:1px solid #353c45}.player strong{flex:1;min-width:90px}
+button{font:inherit;cursor:pointer;border:0;color:inherit;background:transparent;text-align:left}button:focus-visible,a:focus-visible{outline:2px solid #ffca90;outline-offset:2px}
+#toggle{background:#ffb67f;border-radius:6px;color:#251b13;padding:10px 14px;font-weight:650;min-width:84px;text-align:center}
+time,footer,.links{font:12px ui-monospace,monospace}.player time{font-size:14px;color:#e9c2a1;white-space:nowrap}label{font-size:13px;cursor:pointer}input{accent-color:#ffb67f}
+.row{display:grid;grid-template-columns:210px 1fr;align-items:center;width:100%;height:60px;border-bottom:1px solid #30363f;padding:0 18px;background:#181c22}
+.row:hover{background:#242932}.row[aria-pressed=true]{background:#293139;box-shadow:inset 3px 0 var(--ink)}
+.row b{color:var(--ink);font-size:16px;display:block;font-weight:600}.row small{font-size:13px;color:#b4beca;display:block;margin-top:2px}
+.row svg{width:100%;height:48px;color:var(--ink);opacity:.55}.row[aria-pressed=true] svg{opacity:1}
+#score{position:relative}#pos{position:absolute;top:0;bottom:0;pointer-events:none;width:1px;background:white;box-shadow:0 0 5px #eee8}
+#scrub{display:block;width:calc(100% - 246px);margin:0 18px 0 228px;height:32px;cursor:pointer}
+footer{border-top:1px solid #39404b;padding-top:16px;letter-spacing:0}footer div{display:flex;gap:20px;flex-wrap:wrap}
+#detail{font-size:15px;margin:10px 0 20px;min-height:48px}audio{display:none}
+@media(max-width:580px){header svg{display:none}.row{grid-template-columns:115px 1fr;padding:0 10px;height:56px}.row small{font-size:11px}.row b{font-size:14px}.player{padding:12px;gap:8px}.player label{font-size:11px}.player time{font-size:12px}.player strong{font-size:14px}.player #toggle{min-width:55px;padding:8px}#scrub{width:calc(100% - 135px);margin:0 10px 0 125px}nav{font-size:10px}}
+</style>
+<main><nav><b>MOAN &nbsp;/&nbsp; SYMP</b><span>SESSION 01 &nbsp; • &nbsp; D MINOR &nbsp; / &nbsp; 100 BPM</span></nav>
+<header><h1>The Last <i>Tram</i></h1><svg viewBox="0 0 120 68" aria-hidden="true" fill="none" stroke-width="3"><path stroke="#e79a63" d="M0 14h40q19 0 32 20t32 20h16M0 25h40q13 0 22 15t42 25h16"/><path stroke="#80bdb8" d="M0 54h33q17 0 31-20T96 14h24M0 43h33q10 0 23-17T96 3h24"/><circle cx="66" cy="34" r="7" fill="#13151a" stroke="#f4eadd"/></svg></header>
+<p>Eight bars, eight instruments. Start the mix, then select any part to hear it at the same point in the score.</p>
+<div class="player"><button id="toggle">Play</button><strong id="current">Ensemble</strong><time>0:00 / 0:21</time><label><input id="repeat" type="checkbox"> Loop</label></div>
+<div id="score"><div id="pos"></div></div>
+<input id="scrub" type="range" aria-label="Position in seconds" min="0" max="21" step=".01" value="0">
+<p id="detail"></p><footer><span>48 kHz &nbsp;•&nbsp; 24-bit stereo</span><div><a id="wav" href="ensemble.wav" download>Save WAV</a><a href="tram.mid" download>Eight-track MIDI</a></div></footer>
+<audio preload="metadata" src="ensemble.wav"></audio></main>
+<script>const peaks={}</script>
+<script src="ensemble.js"></script><script src="spool.js"></script><script src="mosaic.js"></script><script src="folio.js"></script><script src="pinfield.js"></script><script src="poly5.js"></script><script src="monolith.js"></script><script src="freyja.js"></script><script src="halcyon.js"></script>
+<script>
+const tracks=[
+['ensemble','Ensemble','Full arrangement','ffcf97','Listen for the bell figure in bar three and the octave doubling when the second half opens up.'],
+['spool','Spool','Tape strings','e5a270','The chord spreads across the keys. Listen for motor rise at the front and pitch drift as the notes hang over the next change.'],
+['mosaic','Mosaic','Sampled reeds','9cd4f0','Short responses between syncopated chords expose the converter texture and the release of the sampled reed.'],
+['folio','Folio','Spectral bells','b1e9a4','The broken chord alternates strong and weak notes. The upper harmonics move as the original sound blends with its resynthesis.'],
+['pinfield','Pinfield','Ring modulation','ff9277','Follow the short pitch scoop on the fifth and the reflections between notes from the spring path.'],
+['poly5','Poly-5','Offbeat chords','dcb8f0','The low voicing answers the strings just behind the beat, then strikes again with less force.'],
+['monolith','Monolith','Bass','86c4bc','Root, octave, fifth and a chromatic approach connect the eight bars. Listen for the length of each bass release.'],
+['freyja','Freyja','Lead','f1cb83','The line climbs in D minor. Brief overlaps and pitch scoops connect the sustained notes.'],
+['halcyon','Halcyon','High octave','adb7ff','A brighter octave doubles the lead during the second half of the ensemble. The solo includes the full eight bars.']];
+const $=s=>document.querySelector(s),audio=$('audio'),score=$('#score'),scrub=$('#scrub');
+let id='ensemble',pending=null;
+function choose(t){
+ const playing=!audio.paused,at=pending??(audio.ended?0:audio.currentTime);
+ id=t[0];pending=at;
+ for(const b of score.querySelectorAll('button'))b.setAttribute('aria-pressed',b.dataset.id===id);
+ $('#detail').textContent=t[4];$('#current').textContent=t[1];$('#wav').href=id+'.wav';
+ audio.src=id+'.wav';audio.currentTime=at;
+ if(playing)play()
+}
+function play(){audio.play().catch(e=>{if(e.name!=='AbortError')$('#detail').textContent='Audio could not start. Check that the WAV files are beside this page.'})}
+for(const t of tracks){
+ let b=document.createElement('button');b.className='row';b.dataset.id=t[0];b.style.setProperty('--ink','#'+t[3]);b.setAttribute('aria-pressed',t[0]===id);
+ const values=peaks[t[0]],trace=values.map((v,i)=>'M'+i+' '+(128-v/2)+'v'+Math.max(1,v)).join('');
+ b.innerHTML='<span><b>'+t[1]+'</b><small>'+t[2]+'</small></span><svg aria-hidden="true" preserveAspectRatio="none" viewBox="0 0 480 256"><path d="'+trace+'" stroke="currentColor" stroke-width=".85"/></svg>';
+ b.onclick=()=>choose(t);score.append(b)
+}
+$('#detail').textContent=tracks[0][4];$('#toggle').onclick=()=>audio.paused?play():audio.pause();
+$('#repeat').onchange=e=>audio.loop=e.target.checked;
+scrub.oninput=()=>{audio.currentTime=Number(scrub.value);pending=null};
+audio.onloadedmetadata=()=>{if(pending!==null)audio.currentTime=pending;pending=null};
+function update(){
+ const t=pending??audio.currentTime;
+ $('#toggle').textContent=audio.paused?'Play':'Pause';
+ $('time').textContent='0:'+String(Math.floor(t)).padStart(2,'0')+' / 0:21';scrub.value=t;
+ $('#pos').style.left=(scrub.getBoundingClientRect().left-score.getBoundingClientRect().left+scrub.offsetWidth*t/21)+'px';
+}
+for(const ev of ['play','pause','timeupdate','loadeddata','ended','seeked'])audio.addEventListener(ev,update);
+window.onresize=update;update();
+</script></html>

@@ -1705,16 +1705,14 @@ const PUMP_PRESETS: [PumpPreset; PUMP_PRESET_COUNT] = [
 pub struct SympPump {
     sr: f32,
     params: [f32; PUMP_PARAM_COUNT],
-    cycle_phase: f32,
+    cycle_phase: f64,
     env_gain: f32,
     // Filter-duck stereo SVF
     duck_svf_l: CytomicSvf,
     duck_svf_r: CytomicSvf,
-    // Multiband 2-way crossover SVFs
-    xover_lp_l: CytomicSvf,
-    xover_lp_r: CytomicSvf,
-    xover_hp_l: CytomicSvf,
-    xover_hp_r: CytomicSvf,
+    // One TPT low-pass per channel. Subtracting the low band from
+    // dry reconstructs the high band with exact complementarity.
+    xover_state: [f32; 2],
     depth_smooth: Smoother,
     mix_smooth: Smoother,
 }
@@ -1729,10 +1727,7 @@ impl SympPump {
             env_gain: 1.0,
             duck_svf_l: CytomicSvf::new(),
             duck_svf_r: CytomicSvf::new(),
-            xover_lp_l: CytomicSvf::new(),
-            xover_lp_r: CytomicSvf::new(),
-            xover_hp_l: CytomicSvf::new(),
-            xover_hp_r: CytomicSvf::new(),
+            xover_state: [0.0; 2],
             depth_smooth: Smoother::new(PUMP_PRESETS[0].params[pump_param::DEPTH as usize], 6.0, sr),
             mix_smooth: Smoother::new(PUMP_PRESETS[0].params[pump_param::DRY_WET as usize], 6.0, sr),
         };
@@ -1877,10 +1872,7 @@ impl SympEffect for SympPump {
         self.env_gain = 1.0;
         self.duck_svf_l.clear();
         self.duck_svf_r.clear();
-        self.xover_lp_l.clear();
-        self.xover_lp_r.clear();
-        self.xover_hp_l.clear();
-        self.xover_hp_r.clear();
+        self.xover_state = [0.0; 2];
         self.depth_smooth.reset(self.params[pump_param::DEPTH as usize]);
         self.mix_smooth.reset(self.params[pump_param::DRY_WET as usize]);
     }
@@ -1909,6 +1901,8 @@ impl SympEffect for SympPump {
         let base_cutoff = self.params[pump_param::FILTER_CUTOFF_HZ as usize];
         let bass_only = self.params[pump_param::BAND_MODE as usize] >= 0.5;
         let split_hz = self.params[pump_param::SPLIT_FREQ_HZ as usize];
+        let g = (core::f32::consts::PI * split_hz.min(0.45 * self.sr) / self.sr).tan();
+        let alpha = g / (1.0 + g);
 
         for i in 0..frames {
             let dry_l = l[i];
@@ -1917,7 +1911,7 @@ impl SympEffect for SympPump {
             let depth = self.depth_smooth.next();
             let mix = self.mix_smooth.next();
 
-            let p = (self.cycle_phase + phase_off).fract();
+            let p = ((self.cycle_phase + f64::from(phase_off)) % 1.0) as f32;
             let raw_curve = Self::eval_curve(curve, p, tension);
             let target_gain = 1.0 - depth * (1.0 - raw_curve);
 
@@ -1925,7 +1919,7 @@ impl SympEffect for SympPump {
             let coeff = if target_gain < self.env_gain { att_c } else { rel_c };
             self.env_gain += coeff * (target_gain - self.env_gain);
 
-            self.cycle_phase += phase_inc;
+            self.cycle_phase += f64::from(phase_inc);
             if self.cycle_phase >= 1.0 {
                 self.cycle_phase -= 1.0;
             }
@@ -1934,11 +1928,13 @@ impl SympEffect for SympPump {
             let fc = (base_cutoff * (1.0 - 0.90 * filter_duck * duck_amount)).clamp(120.0, self.sr * 0.44);
 
             let (wet_l, wet_r) = if bass_only {
-                let low_l = self.xover_lp_l.process(dry_l, split_hz, 0.707, SvfMode::Lp12, self.sr);
-                let low_r = self.xover_lp_r.process(dry_r, split_hz, 0.707, SvfMode::Lp12, self.sr);
-                let high_l = self.xover_hp_l.process(dry_l, split_hz, 0.707, SvfMode::Hp12, self.sr);
-                let high_r = self.xover_hp_r.process(dry_r, split_hz, 0.707, SvfMode::Hp12, self.sr);
-                (low_l * self.env_gain + high_l, low_r * self.env_gain + high_r)
+                let duck = |dry: f32, state: &mut f32| {
+                    let v = (dry - *state) * alpha;
+                    let low = *state + v;
+                    *state = low + v;
+                    dry - duck_amount * low
+                };
+                (duck(dry_l, &mut self.xover_state[0]), duck(dry_r, &mut self.xover_state[1]))
             } else {
                 let fl = if filter_duck > 0.005 {
                     self.duck_svf_l.process(dry_l, fc, 0.78, SvfMode::Lp12, self.sr)
@@ -2733,5 +2729,29 @@ mod tests {
         // Tail at 1.5s should still be audibly self-oscillating!
         let tail_rms = (l[72_000..96_000].iter().map(|x| x * x).sum::<f32>() / 24_000.0).sqrt();
         assert!(tail_rms > 0.01, "Expected self-oscillating tail, got rms={}", tail_rms);
+    }
+}
+
+#[cfg(test)]
+mod crossover_quality {
+    use super::*;
+
+    #[test]
+    fn zero_depth_preserves_split_frequency() {
+        let mut pump = SympPump::new(48000.0);
+        pump.set_param(pump_param::BAND_MODE, 1.0);
+        pump.set_param(pump_param::DEPTH, 0.0);
+        pump.set_param(pump_param::SPLIT_FREQ_HZ, 240.0);
+        pump.set_param(pump_param::DRY_WET, 1.0);
+        pump.reset();
+        let mut left: Vec<_> = (0..48000).map(|n| {
+            0.1 * (TAU * (n % 200) as f32 / 200.0).sin()
+        }).collect();
+        let mut right = left.clone();
+        pump.process_stereo(&mut left, &mut right);
+        let power = left[24000..].iter().map(|x| x*x).sum::<f32>() / 24000.0;
+        let gain = 10.0 * (power / 0.005).log10();
+        eprintln!("240 Hz at split {gain:.3} dB");
+        assert!(gain.abs() < 0.1);
     }
 }

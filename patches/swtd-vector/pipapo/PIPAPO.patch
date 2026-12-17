@@ -1,0 +1,268 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -65,8 +65,7 @@ juce_add_binary_data(PeekData SOURCES
+     fonts/FiraSans-SemiBold.ttf
+     fonts/FiraSans-Bold.ttf
+     fonts/FiraSans-ExtraBold.ttf
+-    fonts/AnonymousPro-Bold.ttf
+-    res/swtdr34mz-tag.png)
++    fonts/AnonymousPro-Bold.ttf)
+ 
+ target_sources(Peek PRIVATE
+     swtd-remote/SwtdRemote.cpp src/PluginProcessor.cpp
+diff --git a/src/ui/Look.cpp b/src/ui/Look.cpp
+index 67de061..452f21b 100644
+--- a/src/ui/Look.cpp
++++ b/src/ui/Look.cpp
+@@ -2,17 +2,14 @@
+  * Copyright (C) 2026 swtdr34mz (PEEK) */
+ #include "Look.h"
+ #include "BinaryData.h"
+-#include <map>
+ 
+ namespace pkui
+ {
+-/* the fonts and the tag: plain pointers, made when first drawn and freed when the last editor closes. Never function
++/* the fonts: plain pointers, made when first drawn and freed when the last editor closes. Never function
+  * statics: those are freed while the host unloads the DLL, under Windows' loader lock (PROPHET 67's lesson) */
+ struct Store
+ {
+     juce::Typeface::Ptr t[4];
+-    juce::Image tag;
+-    std::map<int, juce::Image> coat;     /* the powder coat's tile, per pixel density */
+ };
+ static Store *store = nullptr;
+ static Store &get()
+@@ -24,18 +21,16 @@ static Store &get()
+         store->t[1] = juce::Typeface::createSystemTypefaceFor(BinaryData::FiraSansBold_ttf, BinaryData::FiraSansBold_ttfSize);
+         store->t[2] = juce::Typeface::createSystemTypefaceFor(BinaryData::FiraSansExtraBold_ttf, BinaryData::FiraSansExtraBold_ttfSize);
+         store->t[3] = juce::Typeface::createSystemTypefaceFor(BinaryData::AnonymousProBold_ttf, BinaryData::AnonymousProBold_ttfSize);
+-        store->tag = juce::ImageFileFormat::loadFrom(BinaryData::swtdr34mztag_png, BinaryData::swtdr34mztag_pngSize);
+     }
+     return *store;
+ }
+ UiResources::~UiResources()
+ {
+-    /* (the last editor closed: the fonts, the coat and the tag let go here, on the message thread, never when the
++    /* (the last editor closed: the fonts let go here, on the message thread, never when the
+      * host unloads the plugin: on Windows that runs under the loader's lock, and freeing fonts there hung FL Studio) */
+     delete store;
+     store = nullptr;
+     juce::Typeface::clearTypefaceCache();
+-    juce::ImageCache::releaseUnusedImages();
+ }
+ 
+ juce::Font font(Face f, float height) { return juce::Font(juce::FontOptions(get().t[(int)f]).withHeight(height)); }
+@@ -99,12 +94,26 @@ void drawKnob(juce::Graphics &g, juce::Rectangle<float> r, bool bipolar, bool en
+     g.setGradientFill(ColourGradient(Colours::black.withAlpha(0.7f), c.x, c.y + rs * 0.25f, Colours::transparentBlack, c.x,
+                                      c.y + rs * 1.45f, true));
+     g.fillEllipse(Rectangle<float>(rs * 2.6f, rs * 2.6f).withCentre(c.translated(rs * 0.06f, rs * 0.2f)));
+-    g.setColour(Colour(0xff0a0a0b));
++    auto axis = Point<float>(-0.59f, -0.81f) * rs;
++    ColourGradient skirt(Colour(0xff38393c), c + axis, Colour(0xff07070a), c - axis, false);
++    skirt.addColour(0.23, Colour(0xff191a1e));
++    skirt.addColour(0.72, Colour(0xff08090b));
++    g.setGradientFill(skirt);
+     g.fillEllipse(Rectangle<float>(rs * 2.0f, rs * 2.0f).withCentre(c));
+     const int ribs = big ? 48 : 36;
+     for (int i = 0; i < ribs; i++) {
+         float a = MathConstants<float>::twoPi * (float)i / (float)ribs;
+         float lit = 0.5f + 0.5f * std::cos(a + 2.2f);
++        const float halfStep = MathConstants<float>::pi / (float)ribs;
++        auto edge = c.getPointOnCircumference(rs * 0.91f, a);
++        auto tangent = Point<float>(std::cos(a), std::sin(a)) * (rs * halfStep);
++        ColourGradient ridge(Colour(0xff090a0d), edge - tangent, Colour(0xff060709), edge + tangent, false);
++        ridge.addColour(0.37, Colour(0xff292a2f).interpolatedWith(Colour(0xff85878a), lit * lit));
++        ridge.addColour(0.66, Colour(0xff141518));
++        Path flute;
++        flute.addPieSegment(Rectangle<float>(2*rs, 2*rs).withCentre(c), a - halfStep, a + halfStep, 0.78f);
++        g.setGradientFill(ridge);
++        g.fillPath(flute);
+         g.setColour(Colours::white.withAlpha(0.03f + 0.09f * lit));
+         g.drawLine(Line<float>(c.getPointOnCircumference(rs * 0.84f, a), c.getPointOnCircumference(rs * 0.99f, a)),
+                    jmax(0.8f, d * 0.016f));
+@@ -114,9 +123,17 @@ void drawKnob(juce::Graphics &g, juce::Rectangle<float> r, bool bipolar, bool en
+     /* the cap */
+     const float rc = rs * 0.70f;
+     auto cap = Rectangle<float>(rc * 2.0f, rc * 2.0f).withCentre(c);
++    auto vector = axis * 0.7f;
++    ColourGradient chamfer(Colour(0xfffdfbf5), c + vector, Colour(0xff3d414a), c - vector, false);
++    chamfer.addColour(0.22, Colour(0xff747881));
++    chamfer.addColour(0.40, Colour(0xffe2e5ea));
++    chamfer.addColour(0.60, Colour(0xff4d535d));
++    chamfer.addColour(0.86, Colour(0xfffafafa));
++    g.setGradientFill(chamfer);
++    g.fillEllipse(cap.expanded(rc * 0.095f));
+     g.setColour(Colour(0xff9da1a5));
+     g.fillEllipse(cap);
+-    const int slices = 64;
++    const int slices = big ? 160 : 96;
+     for (int i = 0; i < slices; i++) {
+         float a = MathConstants<float>::twoPi * (float)i / (float)slices, a2 = a + MathConstants<float>::twoPi / (float)slices + 0.01f;
+         float k = 0.5f + 0.5f * std::cos(2.0f * (a + 0.7f));
+@@ -178,6 +195,11 @@ void drawButton(juce::Graphics &g, juce::Rectangle<float> r, BtnStyle s, bool on
+         g.setColour(col::edge.withAlpha(0.7f));
+         g.drawRoundedRectangle(face, 4.0f, 1.0f);
+     }
++    ColourGradient edgeLight(Colour(0x55ffffff), face.getTopLeft(), Colour(0x78000000), face.getBottomLeft(), false);
++    edgeLight.addColour(0.38, Colour(0x00ffffff));
++    edgeLight.addColour(0.71, Colour(0x00000000));
++    g.setGradientFill(edgeLight);
++    g.drawRoundedRectangle(face.reduced(1.15f), 3.2f, 1.05f);
+     if (over && !down) {
+         g.setColour(Colours::white.withAlpha(0.12f));
+         g.fillRoundedRectangle(face, 4.0f);
+@@ -236,7 +258,11 @@ void drawSliderCap(juce::Graphics &g, juce::Rectangle<float> r, float pos)
+     auto cap = Rectangle<float>(30.0f, 20.0f).withCentre({r.getCentreX(), y});
+     g.setColour(col::shadow.withAlpha(0.5f));
+     g.fillRoundedRectangle(cap.translated(1.2f, 4.0f).expanded(1.0f), 4.0f);
+-    g.setGradientFill(ColourGradient(col::knob.brighter(0.25f), cap.getX(), cap.getY(), col::knob.darker(0.25f), cap.getX(), cap.getBottom(), false));
++    ColourGradient moulding(col::knob.brighter(0.52f), cap.getTopLeft(), col::knob.darker(0.55f), cap.getBottomLeft(), false);
++    moulding.addColour(0.16, col::knob.brighter(0.20f));
++    moulding.addColour(0.43, col::knob.darker(0.32f));
++    moulding.addColour(0.67, col::knob.brighter(0.10f));
++    g.setGradientFill(moulding);
+     g.fillRoundedRectangle(cap, 4.0f);
+     g.setColour(col::edge.withAlpha(0.6f));
+     g.drawRoundedRectangle(cap, 4.0f, 1.0f);
+@@ -296,49 +322,6 @@ juce::Rectangle<float> sectionTab(juce::Rectangle<float> r, const juce::String &
+ }
+ 
+ /* ---------------------------------------------------------------------------------- the coat --- */
+-/* The panel's finish: a cream textured powder coat on steel, a dense, even field of tiny round bumps,
+- * each about a panel unit across and lit from the upper left (a bright crown, a dark foot), the pigment's own grain
+- * between them: at arm's length a soft matte black metal, close up a fine pebbling. Made at the pixel density it is
+- * shown at (an 8K screen gets its own), kept per density, tiling seamlessly. */
+-static juce::Image makeCoat(float sc)
+-{
+-    using namespace juce;
+-    const int T = 512;
+-    std::vector<float> h((size_t)(T * T), 0.0f);
+-    Random rnd(7719);
+-    const float spacing = jmax(1.6f, 1.05f * sc);
+-    const int n = (int)((float)T / spacing);
+-    const float cell = (float)T / (float)n;
+-    for (int gy = 0; gy < n; gy++)
+-        for (int gx = 0; gx < n; gx++) {
+-            float cx = ((float)gx + 0.2f + 0.6f * rnd.nextFloat()) * cell, cy = ((float)gy + 0.2f + 0.6f * rnd.nextFloat()) * cell;
+-            float rad = cell * (0.42f + 0.18f * rnd.nextFloat()), amp = 0.7f + 0.5f * rnd.nextFloat();
+-            int x0 = (int)std::floor(cx - rad * 1.8f), x1 = (int)std::ceil(cx + rad * 1.8f);
+-            int y0 = (int)std::floor(cy - rad * 1.8f), y1 = (int)std::ceil(cy + rad * 1.8f);
+-            for (int y = y0; y <= y1; y++)
+-                for (int x = x0; x <= x1; x++) {
+-                    float dx = ((float)x - cx) / rad, dy = ((float)y - cy) / rad, e = dx * dx + dy * dy;
+-                    if (e < 3.2f)
+-                        h[(size_t)(((y % T + T) % T) * T + ((x % T + T) % T))] += amp * std::exp(-e);
+-                }
+-        }
+-    Image im(Image::ARGB, T, T, true);
+-    Image::BitmapData bd(im, Image::BitmapData::writeOnly);
+-    const float LX = -0.55f, LY = -0.68f, LZ = 0.48f, ln = std::sqrt(LX * LX + LY * LY + LZ * LZ);
+-    const float lx = LX / ln, ly = LY / ln, lz = LZ / ln, k = 0.9f;
+-    const float soft = jlimit(0.55f, 1.0f, sc * 0.5f);   /* (at one pixel a unit the bumps are pixels: quieter) */
+-    for (int y = 0; y < T; y++)
+-        for (int x = 0; x < T; x++) {
+-            float dx = h[(size_t)(y * T + (x + 1) % T)] - h[(size_t)(y * T + (x + T - 1) % T)];
+-            float dy = h[(size_t)(((y + 1) % T) * T + x)] - h[(size_t)(((y + T - 1) % T) * T + x)];
+-            float nx = -dx * k, ny = -dy * k, nl = std::sqrt(nx * nx + ny * ny + 1.0f);
+-            float v = (nx * lx + ny * ly + lz) / nl - lz + (rnd.nextFloat() - 0.5f) * 0.05f;
+-            Colour c = v > 0.0f ? col::coatHi.withAlpha(soft * jmin(col::coatHiA, v * 0.5f)) : col::coatLo.withAlpha(soft * jmin(col::coatLoA, -v * 0.8f));
+-            bd.setPixelColour(x, y, c);
+-        }
+-    return im;
+-}
+-
+ void drawPanelFace(juce::Graphics &g, juce::Rectangle<float> r, float sc)
+ {
+     using namespace juce;
+@@ -354,18 +337,18 @@ void drawPanelFace(juce::Graphics &g, juce::Rectangle<float> r, float sc)
+         g.setGradientFill(cg);
+         g.fillEllipse(x - s, y - s, s * 2.0f, s * 2.0f);
+     }
+-    /* the coat, at this density */
+     {
+-        auto &cache = get().coat;
+-        int key = jlimit(4, 32, (int)std::lround(sc * 4.0f));
+-        auto it = cache.find(key);
+-        if (it == cache.end())
+-            it = cache.emplace(key, makeCoat((float)key / 4.0f)).first;
+-        Graphics::ScopedSaveState ss(g);
++        Graphics::ScopedSaveState save(g);
+         g.reduceClipRegion(r.toNearestInt());
+-        float k = 4.0f / (float)key;
+-        g.setFillType(FillType(it->second, AffineTransform::scale(k).translated(r.getX(), r.getY())));
+-        g.fillRect(r);
++        const float size = jlimit(0.58f, 1.0f, 0.92f / sc);
++        const int count = (int)(r.getWidth() * r.getHeight() / 51.0f);
++        for (int i = 0; i < count; ++i) {
++            auto p = r.getRelativePoint(rnd.nextFloat(), rnd.nextFloat());
++            g.setColour(col::coatLo.withAlpha(col::coatLoA * 0.58f));
++            g.fillEllipse(p.x, p.y, size, size * 0.84f);
++            g.setColour(col::coatHi.withAlpha(col::coatHiA));
++            g.fillEllipse(p.x - size * 0.25f, p.y - size * 0.4f, size, size * 0.64f);
++        }
+     }
+     /* the light across the sheet: a lamp above the upper left, its glow seen only there; darker toward the lower right */
+     g.setGradientFill(ColourGradient(Colour(0x00ffffff), r.getX(), r.getY(), col::shadow.withAlpha(col::shadeA), r.getRight(),
+@@ -545,14 +528,46 @@ void drawMetalCheek(juce::Graphics &g, juce::Rectangle<float> r, int seed)
+ 
+ void drawTag(juce::Graphics &g, juce::Rectangle<float> r)
+ {
+-    const juce::Image &tag = get().tag;
+-    if (tag.isNull())
+-        return;
+-    auto fit = juce::RectanglePlacement(juce::RectanglePlacement::centred).appliedTo(tag.getBounds().toFloat(), r);
++    auto place = juce::RectanglePlacement(juce::RectanglePlacement::centred);
++    auto fit = place.appliedTo(juce::Rectangle<float>(900, 107), r);
++    juce::Graphics::ScopedSaveState saved(g);
++    g.addTransform(juce::AffineTransform::scale(fit.getWidth() / 600, fit.getHeight() / 73)
++                       .translated(fit.getX(), fit.getY()));
++    juce::Path frame;
++    for (float x : { 0.0f, 26.0f, 52.0f }) {
++        frame.startNewSubPath(x, 72);
++        frame.lineTo(x + 51, 1);
++        frame.lineTo(x + 69, 1);
++        frame.lineTo(x + 18, 72);
++        frame.closeSubPath();
++    }
++    frame.startNewSubPath(85, 69);
++    frame.lineTo(136, 4);
++    frame.lineTo(586, 4);
++    frame.quadraticTo(603, 4, 591, 24);
++    frame.lineTo(566, 69);
++    frame.closeSubPath();
+     g.setColour(col::legend);
+-    g.drawImage(tag, fit, juce::RectanglePlacement::stretchToFit, true);
++    frame.startNewSubPath(99, 64); frame.lineTo(141, 8); frame.lineTo(586, 8);
++    frame.quadraticTo(596, 8, 585, 24); frame.lineTo(562, 64); frame.closeSubPath();
++    frame.setUsingNonZeroWinding(false);
++    g.fillPath(frame);
++    juce::Path letters;
++    letters.restoreFromString(
++        "m 46 0 l 6 0 0 6 0 20 5 25 33 25 33 31 0 31 0 42 41 42 47 36 47 21 42 16 14 16 14 11 46 11 z "
++        "m 47 0 l 60 0 67 23 74 0 86 0 93 23 99 0 112 0 99 42 87 42 80 20 73 42 61 42 z "
++        "m 114 0 l 154 0 154 11 141 11 141 42 127 42 127 11 114 11 z "
++        "m 158 0 l 195 0 202 7 202 35 195 42 158 42 z m 172 11 l 187 11 189 14 189 28 187 31 172 31 z "
++        "m 206 0 l 247 0 253 6 253 22 246 28 241 28 257 42 239 42 222 26 220 26 220 42 206 42 z m 220 11 l 239 11 239 17 220 17 z "
++        "m 258 0 l 297 0 303 6 303 16 299 21 303 25 303 36 297 42 258 42 258 31 289 31 289 26 268 26 268 16 289 16 289 11 258 11 z "
++        "m 306 26 l 326 0 343 0 343 24 350 24 350 34 343 34 343 42 330 42 330 34 306 34 z m 320 24 l 330 24 330 11 z "
++        "m 353 0 l 367 0 380 20 393 0 407 0 407 42 394 42 394 21 380 41 366 21 366 42 353 42 z "
++        "m 412 0 l 457 0 457 10 430 31 457 31 457 42 412 42 412 32 438 11 412 11 z");
++    letters.setUsingNonZeroWinding(false);
++    g.fillPath(letters, juce::AffineTransform(0.94f, -0.62f, 150, 0, 1, 15));
+ }
+ 
++
+ void drawSym(juce::Graphics &g, Sym s, juce::Rectangle<float> r, float thick)
+ {
+     using namespace juce;
+@@ -656,8 +671,6 @@ void setTheme(int t)
+         menuBg = Colour(0xff40452f); coatHiA = 0.12f; coatLoA = 0.38f; lampA = 0.10f; shadeA = 0.25f;
+         break;
+     }
+-    if (store != nullptr)
+-        store->coat.clear();   /* (the coat's tile has the theme's colours in it) */
+ }
+ 
+ } // namespace pkui

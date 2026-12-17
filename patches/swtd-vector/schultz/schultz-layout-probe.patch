@@ -1,0 +1,47 @@
+diff --git a/tools/render/render.cpp b/tools/render/render.cpp
+index 4b8f110..11efb77 100644
+--- a/tools/render/render.cpp
++++ b/tools/render/render.cpp
+@@ -16,10 +16,34 @@ int main(int argc, char **argv)
+         SzProcessor proc;
+         proc.setCurrentProgram(preset);
+         SzEditor ed(proc);
++        const auto inventory = [&] {
++            if (!std::getenv("SZ_LAYOUT")) return;
++            const auto visit = [&](auto&& self, juce::Component& parent, juce::String path) -> void {
++                int i = 0;
++                for (auto* child : parent.getChildren()) {
++                    const auto id = path + "/" + juce::String(i++);
++                    auto label = child->getName();
++                    int param = -1;
++                    const auto inspect = [&](auto* c) { if (c) { param = c->prm; label = c->label; } };
++                    inspect(dynamic_cast<sz_ui::Fader*>(child));
++                    inspect(dynamic_cast<sz_ui::LedList*>(child));
++                    inspect(dynamic_cast<sz_ui::Select*>(child));
++                    std::cout << id << '\t' << typeid(*child).name() << '\t'
++                              << label.replaceCharacter(10,' ') << '\t' << param << '\t'
++                              << child->getBounds().toString() << '\t' << child->isVisible() << '\n';
++                    self(self,*child,id);
++                }
++            };
++            visit(visit, ed, "");
++            for (int r=0; r<6; ++r) for (int c=0; c<6; ++c)
++                std::cout << "matrix" << '\t' << r << '\t' << c << '\t' << ed.getPanel().paramAt(r,c,false)
++                          << '\t' << ed.getPanel().paramAt(r,c,true) << '\n';
++        };
+         juce::String mode = argc > 4 ? juce::String(argv[4]) : juce::String();
+         if (mode == "full" || mode == "rack" || mode == "faders") {
+             ed.setView(mode == "full" ? SzProcessor::VIEW_FULL : mode == "rack" ? SzProcessor::VIEW_RACK : SzProcessor::VIEW_FADERS);
+             ed.setSize((int)(sz_ui::Panel::W * scale), ed.getHeight() * (int)(sz_ui::Panel::W * scale) / ed.getWidth());
++            inventory();
+             auto img = ed.createComponentSnapshot(ed.getLocalBounds(), true, 1.0f);
+             juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(out);
+             f.deleteFile();
+@@ -31,6 +55,7 @@ int main(int argc, char **argv)
+         auto &panel = ed.getPanel();
+         panel.setTransform({});
+         panel.shift = shift;
++        inventory();
+         auto img = panel.createComponentSnapshot(panel.getLocalBounds(), true, scale);
+         juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(out);
+         f.deleteFile();

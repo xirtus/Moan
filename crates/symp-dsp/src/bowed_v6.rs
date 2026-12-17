@@ -174,8 +174,8 @@ pub struct SympBowedV6Engine {
     legato_dip_s: f32,
     release_env: f32,
     phase: f32,
-    vib_phase: f32,
-    drift_phase: f32,
+    vib_phase: f64,
+    drift_phase: f64,
     // Bow-position fractional delay comb buffer
     comb_buf: [f32; COMB_BUF_LEN],
     comb_w: usize,
@@ -494,10 +494,10 @@ impl SympInstrument for SympBowedV6Engine {
                 // Human vibrato with natural 190 ms onset + slow organic rate drift
                 let eff_vib = (self.vibrato_depth + self.cc1_mod * 0.55).clamp(0.0, 1.0);
                 let vib_ramp = ((self.age_s - 0.16) / 0.26).clamp(0.0, 1.0);
-                self.drift_phase = (self.drift_phase + 0.41 * inv_sr) % 1.0;
-                let rate_mod = 1.0 + 0.05 * (self.drift_phase * TAU).sin();
-                self.vib_phase = (self.vib_phase + self.vibrato_rate * rate_mod * inv_sr) % 1.0;
-                let vib_wave = (self.vib_phase * TAU).sin();
+                self.drift_phase = (self.drift_phase + f64::from(0.41 * inv_sr)) % 1.0;
+                let rate_mod = 1.0 + 0.05 * (self.drift_phase as f32 * TAU).sin();
+                self.vib_phase = (self.vib_phase + f64::from(self.vibrato_rate * rate_mod * inv_sr)) % 1.0;
+                let vib_wave = (self.vib_phase as f32 * TAU).sin();
                 let vib_semi = vib_wave * eff_vib * vib_ramp * 0.26;
 
                 let f0 = midi_note_to_hz(self.current_midi + self.pitch_bend_semi + vib_semi)

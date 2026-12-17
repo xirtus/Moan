@@ -28,6 +28,7 @@ pub fn init(render_state: Option<&RenderState>) {
     let Some(rs) = render_state else {
         return;
     };
+    crate::symp_faceplates::moan_vox::init(rs);
     let device = &rs.device;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("symp_liquid_glass_shader"),

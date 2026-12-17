@@ -433,6 +433,8 @@ pub trait SympInstrument {
     fn load_preset(&mut self, index: usize);
     /// Update sample rate without allocations.
     fn set_sample_rate(&mut self, sr: f32);
+    /// Update the transport tempo for time-synchronized controls.
+    fn set_tempo(&mut self, _bpm: f32) {}
     /// Reset all voice/filter/delay state deterministically.
     fn reset(&mut self);
     /// Render one stereo block (`out_l.len() == out_r.len()`). Strict 0-alloc RT contract.
@@ -466,3 +468,5 @@ pub trait SympEffect {
     /// Process stereo buffers in-place (`l.len() == r.len()`). Strict 0-alloc RT contract.
     fn process_stereo(&mut self, l: &mut [f32], r: &mut [f32]);
 }
+
+pub mod channel_volume;

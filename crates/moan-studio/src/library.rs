@@ -252,6 +252,8 @@ struct Saved {
     name: String,
     inserts: Vec<crate::model::Insert>,
     category: Option<&'static str>,
+    instrument: Option<&'static str>,
+    hosted: Option<crate::model::PluginSlot>,
     symp: Option<SympTrackUse>,
     epiano: Option<crate::model::EPianoUse>,
     sampler: Option<crate::model::SamplerUse>,
@@ -343,6 +345,8 @@ fn save_track_for_revert(t: &crate::model::Track, ti: usize, v: &mut LibraryView
             name: t.name.clone(),
             inserts: t.inserts.clone(),
             category: t.category,
+            instrument: t.instrument,
+            hosted: t.hosted_instrument.clone(),
             symp: t.symp.clone(),
             epiano: t.epiano,
             sampler: t.sampler.clone(),
@@ -429,6 +433,7 @@ pub fn load_symp_preset(p: &mut Project, v: &mut LibraryView, symp_id: &'static 
     };
     t.category = Some(entry.category);
     if t.kind == TrackKind::Instrument {
+        crate::pms_routing::detach(t);
         t.symp = Some(SympTrackUse {
             id: entry.id.to_string(),
             preset: clamped,
@@ -469,6 +474,7 @@ pub fn load_modular_preset(p: &mut Project, v: &mut LibraryView, preset: usize) 
     t.name = format!("EuropaRack — {}", patch.name());
     t.category = Some("Modular");
     if t.kind == TrackKind::Instrument {
+        crate::pms_routing::detach(t);
         t.modular = Some(EuropaRackTrackUse::factory(clamped));
         t.symp = None;
         t.epiano = None;
@@ -489,6 +495,8 @@ fn revert(p: &mut Project, v: &mut LibraryView) {
             t.name = s.name;
             t.inserts = s.inserts;
             t.category = s.category;
+            t.instrument = s.instrument;
+            t.hosted_instrument = s.hosted;
             t.symp = s.symp;
             t.epiano = s.epiano;
             t.sampler = s.sampler;
@@ -746,7 +754,10 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
         });
         if let Some(i) = column(ui, &g, cols, 2, &mut v.scroll_right, &items, sel, false) {
             match &hits[i] {
-                SearchHit::Symp(sid, pi, _) => load_symp_preset(p, v, sid, *pi),
+                SearchHit::Symp(sid, pi, _) => {
+                    load_symp_preset(p, v, sid, *pi);
+                    s.suite.symp.open_instrument(sid);
+                }
                 SearchHit::Modular(pi, _) => load_modular_preset(p, v, *pi),
                 SearchHit::Patch(ci, pi, _) => load_patch(p, v, *ci, *pi),
             }
@@ -799,13 +810,10 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
         ) {
             if i < symp_count {
                 let sid = symp_list[i].id;
-                if v.symp_selected == Some(sid) {
-                    v.symp_selected = None;
-                } else {
-                    v.symp_selected = Some(sid);
-                    v.modular_selected = false;
-                    v.category = None;
-                }
+                v.symp_selected = Some(sid);
+                v.modular_selected = false;
+                v.category = None;
+                s.suite.symp.open_instrument(sid);
             } else if i == modular_row {
                 v.modular_selected = !v.modular_selected;
                 if v.modular_selected {
@@ -843,6 +851,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
                 false,
             ) {
                 load_symp_preset(p, v, sid, pi);
+                s.suite.symp.open_instrument(sid);
             }
         } else if v.modular_selected {
             let right_col = Rect::from_min_max(pos2(split, cols.top()), cols.max);

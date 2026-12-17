@@ -1,0 +1,23 @@
+# Native studio parity
+
+The Project SYMP window opens the native Rust instruments. Browser Studio implementations supply the panel references. Screenshots and tests for the current ports have different coverage across the catalog.
+
+Click a SYMP instrument name in the Library or on an assigned channel’s **Input** slot to open its controls. The rack docks to the right of the mixer, below the timeline, and its divider resizes it. **Close** hides the panel. Click the same slot again to reopen the track’s saved preset.
+
+Select **Focus** in the SYMP catalog to hide the catalog and rack title. Use **Float** to detach the panel and drag its grip to move it. **Dock** returns it beside the mixer. **Tile left** and **Tile right** put it beside the timeline. **Esc** returns to the catalog. To capture only the faceplate, run `moan --symp org.symp.freyja --synth-only --screenshot freyja.png`.
+
+| Surface | Browser source | Native coverage verified | Remaining differences |
+| --- | --- | --- | --- |
+| Freyja | [Freyja Studio](../crates/symp-freyja/studio/index.html) | Play positions, seven-page navigation, vector dials and scopes, preset display, keyboard, and Odin patch and soundbank workflows. Canvas tests exercise oscillator and filter models, LFO modes, and pointer input. | The six detail pages use native grouped controls. Odin tuning-file export, independent tuning resets, plug-in preferences, and mode-by-mode comparison remain open. |
+| Halcyon | [Halcyon Studio](../crates/symp-halcyon/studio/index.html) | The native renderer tessellates the Studio SVG. All 45 controls on the web panel use its SVG coordinates. The advanced drawer exposes the five additional engine parameters. SysEx loading and the assigned-track keyboard use the native engine. | Browser filter and pattern effects, live voice telemetry, and computer-keyboard performance shortcuts need comparison. |
+| HexaFM | [HexaFM Studio](../crates/hexafm/studio/index.html) | All 32 algorithm buttons, six operators, envelopes, and keyboard deck. All 180 native parameters remain accessible. The display renders a patch preview through a separate engine instance. | The browser audio monitor and remaining detailed Studio surfaces need comparison. |
+| Monolith 4 | [Monolith Studio](../../symp/docs/monolith/index.html) | Nine responsive modules, eight sequencer steps, eight patch slots, the keyboard and wheels, and 96 native parameters. | The engine offers 240 presets. Rate and decay CV, ties, ratchets, and live output monitoring remain open. |
+| 808, 909, 606 | [SYMP hardware gallery](../../symp/docs/hardware/index.html) | Native hardware geometry, drag-to-paint programming, track commit and recall, and arrangement playback. The 808 uses its authored SVG. | The gallery provides still references for these panels. |
+| Virus V | [SYMP hardware gallery](../../symp/docs/hardware/index.html) | Authored vector faceplate, 39 native control slots, snapshot and copy workflows, and live pointer tests at a narrow width. | The gallery provides a still reference. |
+| Riptide | [Riptide Studio](../crates/riptide/studio/index.html) | 216 native bindings across two scenes, including model-specific oscillator controls, filters and routing, mixer mutes, and four insert/send slots. The first 80 automation positions remain stable. | The native scope and meter show an engine-rendered patch preview. The DAW owns power and audio routing. |
+| PMS Studio | [PMS native stage](PMS_STAGE.md) | Original vector plates for 100 programs, 2,633 real instrument controls, and a perspective stage with a source and microphone controls. All 100 programs rendered within a callback-sized stack. | The stage represents one source for the selected track. Ensemble positions and individual articulated animations are open. |
+| MoanVox | [Native MoanVox source](../crates/moan-studio/src/symp_faceplates/moan_vox/README.md) | The original 37 head designs, native 3D airway views, and live physical-model pitch and articulation. | Lyrics, the phrase recorder, recorded Connected voice banks, and extra browser phoneme targets are open. |
+
+The SYMP rack currently lists 118 instruments and 13 effects. A bespoke or photographed faceplate does not establish parity with its working web editor. EuropaRack also has a separate gap. Its native catalog uses 33 modules, while the Rust registry behind the web rack lists 182. The native editor needs its own full registry integration, control and jack geometry, and cable workflow audit.
+
+The exported Halcyon and PMS violin audition patches carry one oscillator cycle through Freyja WaveDraw. A full patch port requires mapping the originating engine’s envelopes, modulation, filtering, or physical model.

@@ -181,11 +181,9 @@ impl DrawTables {
     }
 
     fn write(&mut self, draw: usize, s: &[f32], c: &[f32], cap: usize) {
-        let sr = self.sample_rate;
-        let mut tmp = vec![[0.0f32; WT_LEN]; SUBTABLES];
-        synth_subtables(&mut tmp, s, c, sr, cap, &self.trig);
-        normalize(&mut tmp);
-        self.tables[draw * SUBTABLES..(draw + 1) * SUBTABLES].copy_from_slice(&tmp);
+        let tables = &mut self.tables[draw * SUBTABLES..(draw + 1) * SUBTABLES];
+        synth_subtables(tables, s, c, self.sample_rate, cap, &self.trig);
+        normalize(tables);
     }
 
     /// Odin `createWavedrawTable` for slot 0..3.

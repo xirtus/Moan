@@ -1114,7 +1114,7 @@ fn strip_keys(p: &Project, v: &MixerView) -> Vec<StripKey> {
         match v.mode {
             MixerMode::Single => vec![StripKey::Track(p.selected_track.min(p.tracks.len() - 1))],
             MixerMode::Tracks | MixerMode::All => (0..p.tracks.len())
-                .filter(|i| strip_visible(p.tracks[*i].kind, &v.filters))
+                .filter(|i| strip_visible(p.tracks[*i].kind, &v.filters) && p.in_tab(*i))
                 .map(StripKey::Track)
                 .collect(),
         }
@@ -1687,6 +1687,7 @@ pub fn channel_strip(
     r: &Rows,
     ns: &'static str,
     name_style: NameStyle,
+    rack: &mut crate::symp_ui::SympRackState,
 ) {
     let selected = matches!(key, StripKey::Track(i) if i == p.selected_track);
     let inactive = matches!(key, StripKey::Track(i)
@@ -1813,12 +1814,38 @@ pub fn channel_strip(
         }
         eq_thumb(g, row(r.eq, 24.0), eq_params);
         let input_r = row(r.input, 16.0);
-        match (kind, instrument) {
-            (Some(TrackKind::Instrument | TrackKind::Drummer), Some(inst)) => {
+        let assigned_symp = match key {
+            StripKey::Track(i) if matches!(kind, Some(TrackKind::Instrument | TrackKind::Drummer)) => {
+                p.tracks[i].symp.as_ref()
+                    .and_then(|symp| moan_symp::find_entry(&symp.id))
+                    .filter(|entry| entry.kind == moan_symp::SympKind::Instrument)
+                    .map(|entry| (i, entry))
+            }
+            _ => None,
+        };
+        match (assigned_symp, kind, instrument) {
+            (Some((i, entry)), _, _) => {
+                let name = entry.name.strip_prefix("SYMP ").unwrap_or(entry.name);
+                slot(g, input_r, name, plug, plug_text);
+                let response = ui
+                    .interact(
+                        input_r.intersect(g.clip_rect()),
+                        id(ns, (key, "symp_editor")),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Open {}", entry.name));
+                if response.clicked() {
+                    p.selected_track = i;
+                    rack.open_instrument(entry.id);
+                    ui.ctx().request_repaint();
+                }
+            }
+            (_, Some(TrackKind::Instrument | TrackKind::Drummer), Some(inst)) => {
                 slot(g, input_r, inst, plug, plug_text)
             }
             // An aux strip's input is the bus it listens to: Aux 1 takes Bus 1, and so on.
-            (Some(TrackKind::Aux), _) => {
+            (_, Some(TrackKind::Aux), _) => {
                 let n = match key {
                     StripKey::Track(i) => p.aux_bus_of(i),
                     _ => 1,
@@ -1831,7 +1858,7 @@ pub fn channel_strip(
                 slot(g, input_r, &text, plug, plug_text);
             }
             // An external MIDI strip shows where its notes go: the port and the channel.
-            (Some(TrackKind::ExternalMidi), _) => {
+            (_, Some(TrackKind::ExternalMidi), _) => {
                 let text = match key {
                     StripKey::Track(i) => {
                         let t = &p.tracks[i];
@@ -1846,7 +1873,7 @@ pub fn channel_strip(
                 let fitted = elide(g, &text, &FontId::proportional(10.5), input_r.width() - 8.0);
                 slot(g, input_r, &fitted, plug, plug_text);
             }
-            (Some(TrackKind::Audio), _) => {
+            (_, Some(TrackKind::Audio), _) => {
                 if let StripKey::Track(i) = key {
                     let slot_id = id(ns, (key, "input"));
                     input_slot(ui, g, input_r, p, &mut v.inputs, i, slot_id);
@@ -3129,7 +3156,14 @@ fn strip_visible(kind: TrackKind, filters: &[bool; 8]) -> bool {
     }
 }
 
+/// Draws the Mixer.
 pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
+    let _ = show_with_room(ui, p, s, meters);
+}
+
+/// Draws the Mixer. Returns the empty part of the strip area right of the last strip, when
+/// there is room there for the workspace's pedalboard.
+pub fn show_with_room(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) -> Option<Rect> {
     let area = ui.available_rect_before_wrap();
     ui.allocate_rect(area, Sense::hover());
     let bar = Rect::from_min_size(area.min, vec2(area.width(), TOOLBAR_H));
@@ -3207,8 +3241,14 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
             &r,
             "mixer",
             NameStyle::Coloured,
+            &mut s.suite.symp,
         );
     }
+    let free = Rect::from_min_max(
+        pos2(strips_area.left() + 4.0 + total_w - v.scroll_x + 8.0, body.top() + 2.0),
+        pos2(strips_area.right() - 4.0, body.bottom() - 2.0),
+    );
+    (free.width() >= 240.0 && free.height() >= 160.0).then_some(free)
 }
 
 #[cfg(test)]

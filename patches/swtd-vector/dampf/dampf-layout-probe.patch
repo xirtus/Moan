@@ -1,0 +1,18 @@
+diff --git a/tools/render/render.cpp b/tools/render/render.cpp
+index 80ecdbd..08d5dce 100644
+--- a/tools/render/render.cpp
++++ b/tools/render/render.cpp
+@@ -22,6 +22,13 @@ int main(int argc, char **argv)
+         auto &panel = ed.getPanel();
+         panel.setTransform({});
+         for (int i = 0; i < 60; i++) panel.refresh();
++        if (std::getenv("DP_LAYOUT") != nullptr)
++            for (auto* child : panel.getChildren()) {
++                auto* control = dynamic_cast<dp_ui::Control*>(child);
++                std::cout << typeid(*child).name() << '\t' << child->getName() << '\t'
++                          << (control ? control->param() : -1) << '\t' << child->getBounds().toString()
++                          << '\t' << child->isVisible() << '\n';
++            }
+         auto img = panel.createComponentSnapshot(panel.getLocalBounds(), true, scale);
+         juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(out);
+         f.deleteFile();

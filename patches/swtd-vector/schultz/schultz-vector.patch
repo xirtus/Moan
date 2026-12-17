@@ -1,0 +1,336 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d2cf98a..1126522 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -67,8 +67,7 @@ juce_add_plugin(Schultz
+ juce_add_binary_data(SZData SOURCES
+     fonts/FiraSans-SemiBold.ttf
+     fonts/FiraSans-Bold.ttf
+-    fonts/AnonymousPro-Bold.ttf
+-    res/swtdr34mz-tag.png)
++    fonts/AnonymousPro-Bold.ttf)
+ 
+ target_sources(Schultz PRIVATE
+     swtd-remote/SwtdRemote.cpp src/PluginProcessor.cpp
+diff --git a/src/Art.cpp b/src/Art.cpp
+index acc06c3..ee3b0a9 100644
+--- a/src/Art.cpp
++++ b/src/Art.cpp
+@@ -19,20 +19,6 @@ struct Rng {
+ };
+ inline juce::uint8 clamp8(float v) { return (juce::uint8)juce::jlimit(0, 255, (int)std::lround(v)); }
+ 
+-/* smooth value noise (for the coat's slow unevenness and where the lamp's reflection shows) */
+-float vnoise(float x, float y, juce::uint32 seed)
+-{
+-    auto h = [seed](int i, int j) {
+-        juce::uint32 n = (juce::uint32)i * 374761393u + (juce::uint32)j * 668265263u + seed * 2246822519u;
+-        n = (n ^ (n >> 13)) * 1274126177u;
+-        return (float)((n ^ (n >> 16)) & 0xffff) / 65535.0f;
+-    };
+-    int xi = (int)std::floor(x), yi = (int)std::floor(y);
+-    float fx = x - (float)xi, fy = y - (float)yi;
+-    fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+-    float a = h(xi, yi), b = h(xi + 1, yi), c = h(xi, yi + 1), d = h(xi + 1, yi + 1);
+-    return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+-}
+ } // namespace
+ 
+ namespace sz_art {
+@@ -46,27 +32,24 @@ Image front(int w, int h)
+     /* the coat: a dark slate grey with a hint of blue, a fine sprayed grain, slow unevenness; lit from the top left; a
+        lamp's reflection to the upper right, showing only where the coat is a touch smoother */
+     Image img(Image::RGB, (int)((float)w * SCALE), (int)((float)h * SCALE), false);
+-    {
+-        Image::BitmapData bd(img, Image::BitmapData::writeOnly);
+-        Rng rng(0x5C407Au);
+-        const int W = img.getWidth(), H = img.getHeight();
+-        for (int y = 0; y < H; y++)
+-            for (int x = 0; x < W; x++) {
+-                float u = (float)x / (float)W, v = (float)y / (float)H;
+-                float b = 66.0f - 8.0f * v - 5.0f * u;                                   /* the room's light */
+-                b += 3.0f * (vnoise(u * 9.0f, v * 2.0f, 7) - 0.5f) + 2.0f * (vnoise(u * 40.0f, v * 8.0f, 9) - 0.5f);
+-                float lx = (u - 0.74f) / 0.09f, ly = (v - 0.12f) / 0.5f;
+-                float lamp = std::exp(-(lx * lx + ly * ly));
+-                float patch = juce::jlimit(0.0f, 1.0f, (vnoise(u * 60.0f, v * 11.0f, 3) - 0.42f) * 3.0f);
+-                b += lamp * (5.0f + 16.0f * patch);
+-                b += rng.bi() * 3.2f;                                                     /* the sprayed grain */
+-                if (rng.next() < 0.004f) b += rng.next() * 9.0f;                          /* (a coarser fleck now and then) */
+-                bd.setPixelColour(x, y, Colour(clamp8(b * 0.95f), clamp8(b * 0.98f), clamp8(b * 1.04f + 1.0f)));
+-            }
+-    }
+     juce::Graphics g(img);
+     g.addTransform(juce::AffineTransform::scale(SCALE));
+     const float W = (float)w, H = (float)h;
++    juce::ColourGradient slate(Colour(0xff3f4146), 0, 0, Colour(0xff323438), W*.37f, H*1.55f, false);
++    slate.addColour(.52, Colour(0xff383b40));
++    g.setGradientFill(slate);
++    g.fillRect(0.f, 0.f, W, H);
++    const float xLamp = .74f*W, yLamp = .12f*H;
++    juce::ColourGradient lamp(Colour(0x16fff5e6), xLamp, yLamp, Colour(0x00fff5e6), xLamp + .18f*W, yLamp, true);
++    lamp.addColour(.55, Colour(0x07fff5e6));
++    g.setGradientFill(lamp);
++    g.fillRect(0.f, 0.f, W, H);
++    Rng brush(0x5C407Au);
++    for (int i=0; i<h*5; ++i) {
++        const float x=brush.next()*W, y=brush.next()*H;
++        g.setColour((i%2 ? juce::Colours::white : juce::Colours::black).withAlpha(.045f*brush.next()));
++        g.drawLine(x,y,x+30+300*brush.next(),y,.38f);
++    }
+     /* the folded edges: a lit top, a dark bottom, the ends' chamfers */
+     g.setColour(Colour(0x55ffffff)); g.drawLine(0, 0.6f, W, 0.6f, 1.2f);
+     g.setColour(Colour(0x22ffffff)); g.drawLine(0, 2.0f, W, 2.0f, 1.0f);
+@@ -363,18 +346,10 @@ Image grime(int w, int h, float scale, juce::uint32 seed)
+ }
+ 
+ /* ------------------------------------------------------------------------------ the palette --- */
+-namespace {
+-struct V3 { float x, y, z; };
+-inline V3 norm3(V3 a) { float l = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); return { a.x / l, a.y / l, a.z / l }; }
+-inline float dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+-inline float smooth(float a, float b, float x) { float t = juce::jlimit(0.0f, 1.0f, (x - a) / (b - a)); return t * t * (3 - 2 * t); }
+-}
+ /* the lamp over the panel's top right, a little in front of it; the eye in front of the middle */
+ const Light LAMP = { 1500.0f, 40.0f, 700.0f, 1000.0f, 700.0f, 2600.0f };
+ 
+-/* the cap: a height field (the dished top with its grip ridges, rounded edges; its front face), shaded pixel by pixel:
+-   moulded dark grey plastic, satin, the lamp's highlight, the painted line (worn by thumbs), a speck of dust; each cap
+-   its own (tint, wear, how it sits) */
++/* Three grip ridges either side of a painted reference line on a dished cap. */
+ Image cap(juce::uint32 seed, float scale, float px0, float py0)
+ {
+     long key = 700000000L + (long)(int)(scale * 4) * 1000003L + (long)(seed % 999983u);
+@@ -395,84 +370,45 @@ Image cap(juce::uint32 seed, float scale, float px0, float py0)
+         g.setColour(Colour(0x90000000));
+         g.fillRoundedRectangle(juce::Rectangle<float>(CAP_CX - 19.0f - 0.5f, CAP_CY - 10.5f + 2.0f, 38.0f, 25.0f), 3.0f);
+     }
+-    /* the lamp seen from the cap's place, the eye */
+-    V3 l = norm3({ LAMP.lx - px0, LAMP.ly - py0, LAMP.lz });
+-    V3 eye = norm3({ LAMP.vx - px0, LAMP.vy - py0, LAMP.vz });
+-    V3 hv = norm3({ l.x + eye.x, l.y + eye.y, l.z + eye.z });
+-    const float tilt = rn.bi() * 0.012f, ca = std::cos(tilt), sa = std::sin(tilt);
+-    const float tint = rn.bi() * 0.018f, wear = rn.next(), polish = 0.3f + 0.5f * rn.next();
+-    const float A = 19.0f, B = 10.5f, R = 3.0f, FRONT = 4.6f;    /* half width, half depth of the top, its corner; the front face */
+-    const juce::uint32 ns = seed * 7u + 3u;
+-    /* the rounded box's signed distance (negative inside) */
+-    auto sdBox = [](float x, float y, float a, float b, float r) {
+-        float qx = std::abs(x) - a + r, qy = std::abs(y) - b + r;
+-        float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
+-        return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+-    };
+-    auto height = [&](float x, float y) {
+-        float d = sdBox(x, y, A, B, R);
+-        float dy = y / B;
+-        float z = 4.0f + 0.85f * dy * dy;                                       /* the dish: lower in the middle */
+-        float ady = std::abs(dy);
+-        if (ady > 0.42f && ady < 0.93f) {                                       /* the grip: ridges across */
+-            float ph = (ady - 0.42f) / 0.51f * 3.0f;
+-            float r0 = std::sin(ph * PI);
+-            z += 0.16f * r0 * r0 * smooth(0.0f, 1.2f, -d);
+-        }
+-        if (-d < 1.6f) { float t = 1.6f - std::max(0.0f, -d); z -= t * t * 0.55f; }   /* the rounded edge */
+-        z += 0.015f * vnoise(x * 6.0f, y * 6.0f, ns);                          /* (moulded: never perfectly smooth) */
+-        return z;
+-    };
+-    juce::Image::BitmapData bd(img, juce::Image::BitmapData::readWrite);
+-    const int SS = 2;                                                           /* (2 x 2 samples a pixel) */
+-    for (int yy = 0; yy < IH; yy++)
+-        for (int xx = 0; xx < IW; xx++) {
+-            float cr = 0, cg = 0, cb = 0, ca2 = 0;
+-            for (int sy = 0; sy < SS; sy++)
+-                for (int sx = 0; sx < SS; sx++) {
+-                    float ux = ((float)xx + ((float)sx + 0.5f) / SS) / scale - CAP_CX, uy = ((float)yy + ((float)sy + 0.5f) / SS) / scale - CAP_CY;
+-                    float x = ux * ca + uy * sa, y = -ux * sa + uy * ca;       /* (how it sits: a hair askew) */
+-                    float r, g2, b2;
+-                    float dTop = sdBox(x, y, A, B, R);
+-                    if (dTop <= 0) {
+-                        const float e = 0.08f;
+-                        float h0 = height(x, y);
+-                        V3 n = norm3({ -(height(x + e, y) - h0) / e, -(height(x, y + e) - h0) / e, 1.0f });
+-                        float alb = 0.15f + tint;
+-                        bool line = std::abs(y) < 0.8f && std::abs(x) < A - 2.2f;
+-                        float gl = polish * (1.0f - smooth(0.0f, 0.8f, std::abs(y) / B));   /* (thumbs polish the middle) */
+-                        if (line) {
+-                            /* the paint: thinner in the middle where thumbs pass, here and there a little gone */
+-                            float thin = wear * (1.0f - smooth(2.0f, 9.0f, std::abs(x))) * smooth(0.55f, 0.85f, vnoise(x * 0.7f, 0.5f, ns + 9));
+-                            alb = (0.82f - 0.1f * vnoise(x * 3.0f, y * 3.0f, ns + 2)) * (1.0f - 0.6f * thin) + (0.15f + tint) * 0.6f * thin;
+-                        }
+-                        float diff = std::max(0.0f, dot3(n, l));
+-                        float nh = std::max(0.0f, dot3(n, hv));
+-                        float fres = std::pow(1.0f - std::max(0.0f, dot3(n, eye)), 4.0f);
+-                        float bevel = 1.0f - smooth(0.0f, 1.6f, -dTop);                 /* (the rounded edge: catches the lamp) */
+-                        float spec = (0.22f + 0.4f * gl) * std::pow(nh, 22.0f + 70.0f * gl) + 0.06f * std::pow(nh, 5.0f) + 0.12f * fres
+-                                   + 0.55f * bevel * std::pow(nh, 14.0f);
+-                        if (line) spec *= 0.5f;
+-                        float lv = alb * (0.38f + 0.85f * diff);
+-                        r = lv + spec; g2 = lv + spec * 0.97f; b2 = lv * 1.04f + spec * 0.9f;
+-                    } else if (std::abs(x) < A && y > 0 && y < B + FRONT && sdBox(x, y - FRONT * 0.5f, A, B + FRONT * 0.5f, 2.0f) <= 0) {
+-                        /* the front face: facing the eye and down - in its own shadow, a sheen along it */
+-                        V3 n = norm3({ 0.0f, 0.85f, 0.5f });
+-                        float t = (y - B) / FRONT;
+-                        float diff = std::max(0.0f, dot3(n, l));
+-                        float side = std::abs(x) > A - 2.0f ? (std::abs(x) - (A - 2.0f)) / 2.0f : 0.0f;
+-                        float lv = (0.12f + tint) * (0.32f + 0.6f * diff) * (1.0f - 0.35f * t) * (1.0f - 0.4f * side);
+-                        float spec = 0.05f * (1.0f - t) + 0.08f * std::pow(std::max(0.0f, dot3(n, hv)), 8.0f);
+-                        r = lv + spec; g2 = lv + spec; b2 = lv * 1.04f + spec * 0.92f;
+-                    } else continue;
+-                    cr += r; cg += g2; cb += b2; ca2 += 1.0f;
+-                }
+-            if (ca2 <= 0) continue;
+-            float a = ca2 / (float)(SS * SS);
+-            Colour c = Colour::fromFloatRGBA(juce::jlimit(0.0f, 1.0f, cr / ca2), juce::jlimit(0.0f, 1.0f, cg / ca2), juce::jlimit(0.0f, 1.0f, cb / ca2), 1.0f);
+-            Colour under = bd.getPixelColour(xx, yy);
+-            bd.setPixelColour(xx, yy, under.interpolatedWith(c, a).withAlpha(juce::jmax(under.getFloatAlpha(), a)));
++    {
++        juce::Graphics g(img);
++        g.addTransform(juce::AffineTransform::scale(scale));
++        g.addTransform(juce::AffineTransform::rotation(rn.bi()*.012f, CAP_CX, CAP_CY));
++        const float tint = rn.bi()*.018f, wear = rn.next(), polish = .3f+.5f*rn.next();
++        const juce::Rectangle<float> top(CAP_CX-19, CAP_CY-10.5f, 38, 21);
++        const auto base = top.withHeight(25.6f);
++        juce::ColourGradient frontFace(Colour(0xff37383a),0,CAP_CY+8,Colour(0xff0c0c0e),0,base.getBottom(),false);
++        g.setGradientFill(frontFace);
++        g.fillRoundedRectangle(base, 2.f);
++        juce::ColourGradient bevel(Colour(0xff858585),top.getRight(),top.getY(),
++                                   Colour(0xff111215),top.getX(),top.getBottom(),false);
++        bevel.addColour(.2,Colour(0xff595959));
++        bevel.addColour(.6,Colour(0xff27282a));
++        g.setGradientFill(bevel);
++        g.fillRoundedRectangle(top,3.f);
++        const auto plastic = Colour::greyLevel(.15f+tint);
++        juce::ColourGradient dish(plastic.brighter(.14f),0,top.getY(),plastic.darker(.32f),0,top.getBottom(),false);
++        dish.addColour(.28,plastic.darker(.16f));
++        dish.addColour(.54,plastic.brighter(.12f*polish));
++        dish.addColour(.81,plastic);
++        g.setGradientFill(dish);
++        g.fillRoundedRectangle(top.reduced(1.f),2.4f);
++        for (int side : {-1,1}) for (int ridge=0; ridge<3; ++ridge) {
++            const float y=CAP_CY+(float)side*(5.2f+(float)ridge*1.72f);
++            g.setColour(Colour(0x8b090a0b));
++            g.drawLine(CAP_CX-16.9f,y+.56f,CAP_CX+16.9f,y+.56f,.67f);
++            g.setColour(Colour(0x5caaa9a3));
++            g.drawLine(CAP_CX-16.9f,y,CAP_CX+16.9f,y,.63f);
+         }
++        const float lx=CAP_CX+(LAMP.lx-px0)*.009f, ly=CAP_CY+(LAMP.ly-py0)*.002f;
++        juce::ColourGradient highlight(Colour(0x24fff5e0),lx,ly,Colour(0x00fff5e0),lx+15,ly,true);
++        g.setGradientFill(highlight);
++        g.fillRoundedRectangle(top,3.f);
++        juce::ColourGradient line(Colour(0xffcfcecc),CAP_CX-16.8f,0,Colour(0xffe6e5e3),CAP_CX+16.8f,0,false);
++        line.addColour(.5,Colour(0xffd5d2cf).darker(.16f*wear));
++        g.setGradientFill(line);
++        g.fillRect(CAP_CX-16.8f,CAP_CY-.8f,33.6f,1.6f);
++    }
+     /* a speck of dust on some caps */
+     {
+         juce::Graphics g(img);
+diff --git a/src/PluginEditor.cpp b/src/PluginEditor.cpp
+index b3a32f4..0f46ac5 100644
+--- a/src/PluginEditor.cpp
++++ b/src/PluginEditor.cpp
+@@ -409,7 +409,6 @@ Panel::Panel(SzProcessor &p) : proc(p)
+     addAndMakeVisible(display);
+     display.setBounds(381, 92, 160, 72);
+     display.setTooltip("Click: the programs");
+-    tag = juce::ImageCache::getFromMemory(BinaryData::swtdr34mztag_png, BinaryData::swtdr34mztag_pngSize);
+     layout();
+     buildPalette();
+     shownProgram = proc.currentSound();
+@@ -780,11 +779,67 @@ void Panel::paint(juce::Graphics &g)
+         g.drawText("Shift", Rectangle<float>(875, 333, 60, 14), juce::Justification::centred);
+     }
+     /* the maker's tag, where a hardware maker prints its name */
+-    if (tag.isValid()) {
+-        float th = 17.0f, tw = th * (float)tag.getWidth() / (float)tag.getHeight();
+-        g.setOpacity(0.9f);
+-        g.drawImage(tag, Rectangle<float>(718.0f - tw * 0.5f, 320.0f, tw, th), juce::RectanglePlacement::centred);
+-        g.setOpacity(1.0f);
++    {
++        static const auto mark = juce::Drawable::parseSVGPath(R"svg(M640 908 c-63 -90 -233 -329 -377 -531 -145 -203 -263 -370 -263
++-373 0 -2 60 -4 134 -4 l135 0 197 278 c109 152 276 387 372 522 96 134 177
++250 179 257 4 10 -24 13 -129 13 l-134 0 -114 -162z M785 549 c-203 -287 -374
++-528 -378 -535 -7 -12 13 -14 115 -14 l123 0 156 223 c86 122 254 361 373 530
++119 169 216 310 216 312 0 3 -53 5 -117 5 l-118 0 -370 -521z M1436 953 c-44
++-65 -209 -303 -368 -530 -158 -226 -288 -414 -288 -417 0 -3 60 -6 133 -6
++l133 0 86 122 c46 68 209 302 362 520 152 218 279 404 282 412 5 14 -11 16
++-128 16 l-133 0 -79 -117z M1604 613 c-175 -252 -339 -489 -366 -527 -26 -38
++-48 -73 -48 -78 0 -4 1621 -8 3603 -8 3962 0 3668 -5 3762 60 24 17 59 49 78
++73 19 23 106 184 195 357 120 236 162 328 167 367 12 88 -25 160 -99 194 -40
++18 -155 19 -3508 19 l-3466 0 -318 -457z m7261 365 c15 -7 33 -24 41 -39 31
++-60 22 -85 -148 -417 -180 -351 -211 -395 -304 -426 -45 -15 -321 -16 -3518
++-14 -2302 2 -3470 6 -3472 13 -2 6 56 96 129 201 73 105 206 299 297 431 91
++133 174 246 185 251 31 16 6756 16 6790 0z M2190 819 c-62 -28 -87 -53 -126
++-131 -45 -88 -47 -156 -8 -187 25 -20 40 -21 220 -21 106 0 199 -3 208 -6 22
++-8 20 -36 -5 -68 l-20 -26 -247 0 -248 0 -69 -70 -69 -70 323 0 c217 0 336 4
++362 12 62 18 115 71 155 153 45 95 48 145 11 183 l-27 27 -208 5 c-186 4 -207
++7 -210 22 -2 10 8 29 22 43 l25 25 225 0 225 0 29 43 c16 23 34 52 41 65 l12
++22 -288 0 c-268 0 -291 -2 -333 -21z M2858 792 c-34 -46 -35 -53 -62 -257 -15
++-116 -29 -229 -33 -252 l-6 -43 80 0 80 0 34 42 c90 112 251 299 255 295 4 -4
++-20 -247 -31 -309 l-4 -28 83 0 c70 0 86 3 97 19 8 10 102 124 209 252 108
++129 213 255 234 282 l38 47 -90 0 -90 0 -147 -176 c-81 -96 -149 -173 -152
++-171 -2 3 3 56 11 118 8 63 18 140 21 172 l6 57 -70 0 -70 0 -133 -161 c-184
++-223 -170 -208 -164 -184 3 11 14 81 25 155 12 74 23 147 26 163 4 27 4 27
++-54 27 -59 0 -59 0 -93 -48z M3856 781 c-25 -33 -46 -62 -46 -65 0 -3 45 -6
++101 -6 l100 0 -121 -235 -121 -235 90 0 89 0 120 233 120 232 104 3 104 3 32
++64 32 65 -280 0 -279 0 -45 -59z M4507 798 c-28 -49 -277 -545 -277 -553 0 -3
++116 -5 258 -5 297 0 322 5 402 77 40 36 64 73 124 192 42 82 79 166 84 187 12
++56 -2 101 -41 124 -29 18 -51 20 -279 20 l-246 0 -25 -42z m388 -108 c17 -19
++17 -22 1 -62 -33 -88 -103 -203 -136 -225 -30 -21 -45 -23 -161 -23 l-129 0
++82 165 83 165 121 0 c108 0 123 -2 139 -20z M5205 738 c-26 -57 -92 -192 -147
++-300 l-98 -198 91 0 90 0 49 105 50 105 37 0 c36 -1 41 -5 116 -105 l77 -105
++111 0 110 0 -57 78 c-32 42 -65 88 -76 101 -10 13 -18 27 -18 31 0 4 26 10 58
++13 101 9 167 55 215 152 42 84 52 129 37 165 -24 57 -42 60 -333 60 l-264 0
++-48 -102z m454 -42 c10 -11 9 -21 -3 -45 -29 -56 -46 -61 -203 -61 -79 0 -143
++2 -143 5 0 2 12 29 27 60 l27 55 142 0 c110 0 144 -3 153 -14z M5971 780 c-23
++-34 -41 -63 -41 -66 0 -2 85 -4 189 -4 207 0 221 -4 201 -54 -14 -39 -46 -46
++-209 -46 l-148 0 -23 -52 c-12 -29 -24 -59 -27 -65 -4 -10 28 -13 140 -13 80
++0 152 -3 161 -6 20 -8 20 -43 0 -72 -15 -22 -19 -22 -225 -22 l-210 0 -20 -47
++c-12 -27 -25 -58 -30 -71 l-9 -23 269 3 269 3 44 30 c78 56 137 209 93 245
++-22 18 -19 22 24 47 29 17 47 39 70 84 38 76 40 118 7 156 l-24 28 -230 3
++-231 3 -40 -61z M6814 727 c-87 -62 -193 -136 -235 -165 -69 -47 -79 -59 -103
++-115 -14 -34 -26 -65 -26 -69 0 -5 77 -8 170 -8 103 0 170 -4 170 -10 0 -5
++-11 -34 -24 -65 l-25 -55 82 0 82 0 27 63 c25 58 28 62 63 65 33 3 39 8 61 55
++31 68 30 77 -7 77 -36 0 -40 -14 45 188 l64 152 -92 0 -92 0 -160 -113z m97
++-89 c-5 -13 -21 -49 -35 -80 l-26 -58 -81 0 -82 0 109 79 c60 44 112 80 116
++80 4 1 4 -9 -1 -21z M7280 788 c-12 -29 -65 -150 -118 -268 -52 -118 -101
++-230 -108 -247 l-14 -33 83 0 84 0 31 72 c17 40 47 109 68 153 l38 80 20 -150
++c19 -139 23 -150 43 -153 16 -2 58 34 178 155 86 87 155 151 152 143 -3 -8
++-32 -79 -65 -157 l-60 -143 83 0 82 0 115 278 c63 152 118 287 122 300 7 22 6
++22 -87 22 l-95 0 -164 -177 -163 -176 -6 39 c-4 21 -13 101 -20 177 l-12 137
++-82 0 -83 0 -22 -52z M8113 828 c-14 -19 -63 -106 -63 -112 0 -3 70 -7 156 -8
++l156 -3 -234 -175 c-219 -163 -236 -178 -256 -225 -12 -28 -22 -54 -22 -58 0
++-4 130 -7 289 -7 l289 0 41 66 c22 36 41 67 41 69 0 3 -75 6 -167 7 l-167 3
++232 173 c205 153 235 179 257 222 14 27 25 52 25 55 0 3 -128 5 -284 5 -215 0
++-286 -3 -293 -12z)svg");
++        constexpr float outlineScale = 17.f / 1070.f;
++        g.setColour(juce::Colours::white.withAlpha(.9f));
++        g.fillPath(mark, juce::AffineTransform::scale(outlineScale, -outlineScale)
++                         .translated(718.f - 4500.f * outlineScale, 337.f));
+     }
+ 
+     /* ---- the matrix: the rows' LEDs, the boxes, the print ---- */
+diff --git a/src/PluginEditor.h b/src/PluginEditor.h
+index f07a4e1..5776589 100644
+--- a/src/PluginEditor.h
++++ b/src/PluginEditor.h
+@@ -190,7 +190,7 @@ private:
+     std::unique_ptr<Encoder> enc[6];
+     Key store, compare, mode, shiftKey;
+     Display display{ *this };
+-    juce::Image front, grimeImg, tag;
++    juce::Image front, grimeImg;
+     int dragParam = -1;
+     float dragAcc = 0, dragLast = 0;
+     int lastMidi = 0, lastArrived = 0;
+diff --git a/tools/render/CMakeLists.txt b/tools/render/CMakeLists.txt
+index b9b6ee4..54f31fb 100644
+--- a/tools/render/CMakeLists.txt
++++ b/tools/render/CMakeLists.txt
+@@ -17,7 +17,7 @@ endif()
+ set(R ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+ juce_add_console_app(sz_render PRODUCT_NAME "sz_render")
+ juce_add_binary_data(SZRenderData SOURCES
+-    ${R}/fonts/FiraSans-SemiBold.ttf ${R}/fonts/FiraSans-Bold.ttf ${R}/fonts/AnonymousPro-Bold.ttf ${R}/res/swtdr34mz-tag.png)
++    ${R}/fonts/FiraSans-SemiBold.ttf ${R}/fonts/FiraSans-Bold.ttf ${R}/fonts/AnonymousPro-Bold.ttf)
+ target_sources(sz_render PRIVATE render.cpp
+     ${R}/swtd-remote/SwtdRemote.cpp ${R}/src/PluginProcessor.cpp ${R}/src/PluginEditor.cpp ${R}/src/Art.cpp
+     ${R}/dsp/schultz.c ${R}/dsp/params.c ${R}/dsp/params_data.c ${R}/dsp/presets.c ${R}/dsp/sysex.c)

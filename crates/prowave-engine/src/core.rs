@@ -452,17 +452,14 @@ pub enum Command {
     NoteOff {
         pitch: u8,
     },
-    /// Releases a live pitch only on its instrument track, like Logic's per-track MIDI
-    /// routing. Other tracks and timeline notes are unaffected; unknown tracks are ignored.
-    /// A controller played live on `track` (computer keyboard, a bend or modulation control): a
-    /// controller `number` 0-127 with a 7-bit `value`, or [`crate::PITCH_BEND_CONTROL`] with a
-    /// 14-bit one. It reaches an external instrument as MIDI and a SoundFont instrument as the
-    /// same message; the other instruments ignore it.
+    /// Live MIDI CC or channel pressure (7-bit), or pitch bend (14-bit).
+    /// Routed to the external port or the track's instrument, where supported.
     LiveControl {
         track: u16,
         number: u8,
         value: u16,
     },
+    /// Releases a live pitch only on its instrument track.
     NoteOffTrack {
         pitch: u8,
         track: u16,
@@ -2896,6 +2893,14 @@ impl EngineCore {
     pub fn process(&mut self, out: &mut [f32]) {
         flush_denormals();
         self.drain_commands();
+        if !self.sf_tracks.is_empty() {
+            let bpm = self.tempo_map.tempo_at(self.beat);
+            for &track in &self.sf_tracks {
+                if let Some(player) = self.sf[track as usize].as_mut() {
+                    player.set_instrument_tempo(bpm);
+                }
+            }
+        }
         let frame_secs = 1.0 / self.sr as f64;
         let (mut pk_l, mut pk_r) = (0f32, 0f32);
         for c in self.song.clips.iter_mut() {

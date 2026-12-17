@@ -1,0 +1,7 @@
+foreach(probe IN ITEMS inventory sizing)
+    juce_add_console_app(${probe} PRODUCT_NAME "${probe}")
+    target_sources(${probe} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/${probe}.cpp" ${FB_SOURCES})
+    target_include_directories(${probe} PRIVATE ${R}/dsp ${R}/src ${R}/swtd-remote ${R}/swtd-drag)
+    target_compile_definitions(${probe} PRIVATE ${FB_DEFS})
+    target_link_libraries(${probe} PRIVATE FBRenderData juce::juce_audio_utils juce::juce_recommended_config_flags)
+endforeach()

@@ -160,13 +160,14 @@ pub struct Freyja {
     play_mode: PlayMode,
     mono_notes: Vec<(i32, i32)>,
     last_note: i32,
+    pub(crate) tuning_hz: [f32; 128],
     breath: f32,
     channel_pressure: f32,
     soft_pedal: f32,
     wavedraw: [[f32; WAVEDRAW_STEPS]; 3],
     chipdraw: [[f32; CHIPDRAW_STEPS]; 3],
     specdraw: [[f32; SPECDRAW_STEPS]; 3],
-    draw_dirty: bool,
+    draw_dirty: u16,
     patch_name: alloc::string::String,
     scratch_offs: Vec<i32>,
     /// Stereo DC blocker states for output warmth stage (~10 Hz high-pass).
@@ -281,13 +282,14 @@ impl Freyja {
             play_mode: PlayMode::Poly,
             mono_notes: Vec::with_capacity(128),
             last_note: -1,
+            tuning_hz: [0.0; 128],
             breath: 0.0,
             channel_pressure: 0.0,
             soft_pedal: 0.0,
             wavedraw: [default_wavedraw(); 3],
             chipdraw: [default_chipdraw(); 3],
             specdraw: [default_specdraw(); 3],
-            draw_dirty: true,
+            draw_dirty: 0x1ff,
             patch_name: alloc::string::String::new(),
             scratch_offs: Vec::with_capacity(64),
             out_dc_x: [0.0; 2],
@@ -340,12 +342,15 @@ impl Freyja {
         for o in 0..3 {
             if !has(&alloc::format!("osc{}_wavedraw_values_0", o + 1)) {
                 self.wavedraw[o] = default_wavedraw();
+                self.draw_dirty |= 1 << o;
             }
             if !has(&alloc::format!("osc{}_chipdraw_values_0", o + 1)) {
                 self.chipdraw[o] = default_chipdraw();
+                self.draw_dirty |= 1 << (3 + o);
             }
             if !has(&alloc::format!("osc{}_specdraw_values_0", o + 1)) {
                 self.specdraw[o] = default_specdraw();
+                self.draw_dirty |= 1 << (6 + o);
             }
         }
         // migratePatch: these moved from parameters into the osc/misc trees.
@@ -415,16 +420,19 @@ impl Freyja {
         }
     }
 
-    fn rebuild_draw_tables(&mut self) {
-        if !self.draw_dirty {
-            return;
-        }
+    pub(crate) fn rebuild_draw_tables(&mut self) {
+        let dirty = core::mem::take(&mut self.draw_dirty);
         for o in 0..3 {
-            self.draw.set_wavedraw(o, &self.wavedraw[o], false);
-            self.draw.set_chipdraw(o, &self.chipdraw[o]);
-            self.draw.set_specdraw(o, &self.specdraw[o]);
+            if dirty & (1 << o) != 0 {
+                self.draw.set_wavedraw(o, &self.wavedraw[o], false);
+            }
+            if dirty & (1 << (3 + o)) != 0 {
+                self.draw.set_chipdraw(o, &self.chipdraw[o]);
+            }
+            if dirty & (1 << (6 + o)) != 0 {
+                self.draw.set_specdraw(o, &self.specdraw[o]);
+            }
         }
-        self.draw_dirty = false;
     }
 
     fn set_play_mode(&mut self, m: PlayMode) {
@@ -690,21 +698,21 @@ impl Freyja {
         if let Some(i) = key.strip_prefix("_wavedraw_values_").and_then(|s| s.parse::<usize>().ok()) {
             if i < WAVEDRAW_STEPS {
                 self.wavedraw[o][i] = v;
-                self.draw_dirty = true;
+                self.draw_dirty |= 1 << o;
             }
             return;
         }
         if let Some(i) = key.strip_prefix("_chipdraw_values_").and_then(|s| s.parse::<usize>().ok()) {
             if i < CHIPDRAW_STEPS {
                 self.chipdraw[o][i] = v;
-                self.draw_dirty = true;
+                self.draw_dirty |= 1 << (3 + o);
             }
             return;
         }
         if let Some(i) = key.strip_prefix("_specdraw_values_").and_then(|s| s.parse::<usize>().ok()) {
             if i < SPECDRAW_STEPS {
                 self.specdraw[o][i] = v;
-                self.draw_dirty = true;
+                self.draw_dirty |= 1 << (6 + o);
             }
             return;
         }
@@ -901,8 +909,9 @@ impl Freyja {
 
     /// Set a drawn wave from the UI (values are Odin's -1..1 draw values).
     pub fn set_wavedraw(&mut self, osc: usize, values: &[f32; WAVEDRAW_STEPS]) {
-        self.wavedraw[osc.min(2)] = *values;
-        self.draw_dirty = true;
+        let osc = osc.min(2);
+        self.wavedraw[osc] = *values;
+        self.draw_dirty |= 1 << osc;
         self.rebuild_draw_tables();
     }
 
@@ -961,6 +970,10 @@ impl Freyja {
 
     /// Odin `midiNoteOn`.
     fn note_on(&mut self, note: i32, vel: i32, arp_mod_1: f32, arp_mod_2: f32, add_to_mono: bool) {
+        let tuned = self.tuning_hz.get(note as usize).copied().unwrap_or(0.0);
+        if tuned < 0.0 {
+            return;
+        }
         if self.play_mode != PlayMode::Poly && add_to_mono {
             self.mono_notes.push((note, vel));
         }
@@ -990,6 +1003,7 @@ impl Freyja {
         if self.last_note == -1 {
             self.last_note = note;
         }
+        let previous = self.tuning_hz.get(self.last_note as usize).copied().unwrap_or(0.0);
         // Subtle per-voice analog stereo spread & component pitch variance when unison == 1
         // so polyphonic chords bloom in 3D stereo instead of collapsing dead-center mono.
         const POLY_PAN_SPREAD: [f32; 8] = [-0.38, 0.38, -0.26, 0.26, -0.46, 0.46, -0.18, 0.18];
@@ -1001,6 +1015,12 @@ impl Freyja {
                 (pans[k], pans[shuffle[k]])
             };
             self.voices[v].start(note, vel, self.last_note, pan, detune, gain, unison > 1, arp_mod_1, arp_mod_2, &mut self.rng);
+            if tuned > 0.0 || previous > 0.0 {
+                self.voices[v].set_glide_frequencies(
+                    if previous > 0.0 { previous } else { midi_to_freq(self.last_note) },
+                    if tuned > 0.0 { tuned } else { midi_to_freq(note) },
+                );
+            }
             self.voices[v].amp.set_midi_velocity(vel);
             self.matrix.most_recent_voice = v;
         }
@@ -1272,6 +1292,32 @@ impl Freyja {
     pub fn active_voices(&self) -> usize {
         self.voices.iter().filter(|v| v.active).count()
     }
+
+    #[cfg(feature = "symp")]
+    pub(crate) fn draw_point(&self, oscillator: usize, index: usize) -> f32 {
+        if index < WAVEDRAW_STEPS {
+            self.wavedraw[oscillator][index]
+        } else if index < WAVEDRAW_STEPS + CHIPDRAW_STEPS {
+            self.chipdraw[oscillator][index - WAVEDRAW_STEPS]
+        } else {
+            self.specdraw[oscillator][index - WAVEDRAW_STEPS - CHIPDRAW_STEPS]
+        }
+    }
+
+    #[cfg(feature = "symp")]
+    pub(crate) fn set_draw_point(&mut self, oscillator: usize, index: usize, value: f32) {
+        let (point, table) = if index < WAVEDRAW_STEPS {
+            (&mut self.wavedraw[oscillator][index], oscillator)
+        } else if index < WAVEDRAW_STEPS + CHIPDRAW_STEPS {
+            (&mut self.chipdraw[oscillator][index - WAVEDRAW_STEPS], 3 + oscillator)
+        } else {
+            (&mut self.specdraw[oscillator][index - WAVEDRAW_STEPS - CHIPDRAW_STEPS], 6 + oscillator)
+        };
+        if *point != value {
+            *point = value;
+            self.draw_dirty |= 1 << table;
+        }
+    }
 }
 
 fn b_true(v: f32) -> bool {
@@ -1318,6 +1364,18 @@ mod tests {
     use super::*;
     use crate::presets::FACTORY;
     use alloc::vec;
+
+    #[test]
+    fn keyboard_tuning_reaches_oscillators_and_disables_unmapped_keys() {
+        let mut synth = Freyja::new(48_000.0);
+        synth.tuning_hz[60] = 257.0;
+        synth.tuning_hz[61] = -1.0;
+        synth.handle_midi(MidiEvent::NoteOn { note: 61, velocity: 100 });
+        assert_eq!(synth.active_voices(), 0);
+        synth.handle_midi(MidiEvent::NoteOn { note: 60, velocity: 100 });
+        let voice = synth.voices.iter().find(|voice| voice.active).unwrap();
+        assert_eq!(voice.osc[0].analog.wt.base.freq_glide_target, 257.0);
+    }
 
     #[test]
     fn factory_presets_punch_loudness_stereo_and_bounds() {

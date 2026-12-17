@@ -2012,6 +2012,11 @@ impl SympInstrument for SympDdspEngine {
         let sustain_lvl = self.cfg.sustain;
         let plucked = self.cfg.plucked;
         let trans_boost = self.cfg.transient_boost;
+        // The solo violin's post-body saturation regenerates upper partials
+        // above the trained spectral taper. Leave ~2 dB more headroom here,
+        // compensating small-signal gain without dulling bow transients.
+        let drive = if self.preset == DdspPreset::SoloViolinNeural { 0.8 } else { 1.0 };
+        let makeup = 0.88 / drive;
         let poly_scale = if self.cfg.polyphonic { 0.46 } else { 0.72 };
         let is_trained_flagship = self.preset.index() <= 3;
         let res_params = self.res_params;
@@ -2206,8 +2211,8 @@ impl SympInstrument for SympDdspEngine {
             let body_l = pre_l * (1.0 - ir_w) + ir_l * ir_w;
             let body_r = pre_r * (1.0 - ir_w) + ir_r * ir_w;
 
-            let dry_l = self.saturator_l.process(body_l) * 0.88;
-            let dry_r = self.saturator_r.process(body_r) * 0.88;
+            let dry_l = self.saturator_l.process(body_l * drive) * makeup;
+            let dry_r = self.saturator_r.process(body_r * drive) * makeup;
             let mono_send = 0.5 * (dry_l + dry_r);
             let (wet_l, wet_r) = self.chamber.process(mono_send);
 
@@ -2691,14 +2696,14 @@ mod tests {
     #[test]
     fn solo_violin_centroid_hf_hiss_and_rolloff_monotonicity() {
         let sr = 48_000.0_f32;
-        let measure_centroid_and_hf = |rolloff_val: f32| -> (f32, f32) {
+        let measure_centroid_and_hf = |note: u8, rolloff_val: f32| -> (f32, f32) {
             let mut eng = SympDdspEngine::new(sr, DdspPreset::SoloViolinNeural);
             eng.set_param(2, rolloff_val);
             eng.reset();
             let ev = [SympEvent {
                 sample_offset: 0,
                 kind: SympEventKind::NoteOn {
-                    note: 69, // A4 = 440 Hz
+                    note,
                     velocity: 0.85,
                 },
             }];
@@ -2744,9 +2749,14 @@ mod tests {
             (centroid, hf_db)
         };
 
-        let (c_bright, _) = measure_centroid_and_hf(0.0);
-        let (c_def, hf_def) = measure_centroid_and_hf(0.36);
-        let (c_dark, _) = measure_centroid_and_hf(1.0);
+        // Cover the other three open strings with the same sustain criterion.
+        for note in [55, 62, 76] {
+            let (_, hf_db) = measure_centroid_and_hf(note, 0.36);
+            assert!(hf_db <= -34.0, "Violin note {note} >6 kHz power: {hf_db:.2} dB");
+        }
+        let (c_bright, _) = measure_centroid_and_hf(69, 0.0);
+        let (c_def, hf_def) = measure_centroid_and_hf(69, 0.36);
+        let (c_dark, _) = measure_centroid_and_hf(69, 1.0);
         assert!(
             c_bright > c_def && c_def > c_dark,
             "Harmonic Rolloff not monotonic: c_bright={c_bright}, c_def={c_def}, c_dark={c_dark}"

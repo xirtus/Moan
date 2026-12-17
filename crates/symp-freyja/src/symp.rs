@@ -8,19 +8,48 @@ use alloc::vec::Vec;
 use symp_model::{ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument};
 
 use crate::params::PARAMS;
-use crate::patch::{self, OdinPatch};
+use crate::patch::{self, OdinPatch, Var};
 use crate::presets::FACTORY;
+use crate::rack_controls::RACK_CONTROLS;
 use crate::synth::{Freyja, MidiEvent, INIT_PATCH};
+use crate::tables::{CHIPDRAW_STEPS, SPECDRAW_STEPS, WAVEDRAW_STEPS};
 
-/// Number of automatable parameters.
-pub const PARAM_COUNT: usize = PARAMS.len();
+const SCALAR_COUNT: usize = PARAMS.len() + RACK_CONTROLS.len();
+const DRAW_STRIDE: usize = WAVEDRAW_STEPS + CHIPDRAW_STEPS + SPECDRAW_STEPS;
+const TUNING_START: usize = SCALAR_COUNT + 3 * DRAW_STRIDE;
+pub const PARAM_COUNT: usize = TUNING_START + 128;
+pub const INIT_PRESET: usize = FACTORY.len();
+
+const fn scalar(index: usize) -> crate::params::OdinParam {
+    if index < PARAMS.len() {
+        PARAMS[index]
+    } else {
+        RACK_CONTROLS[index - PARAMS.len()]
+    }
+}
 
 const fn build_specs() -> [ParamSpec; PARAM_COUNT] {
     let mut out = [ParamSpec::new(0, "", "", 0.0, 1.0, 0.0, "", false); PARAM_COUNT];
     let mut i = 0;
-    while i < PARAM_COUNT {
-        let p = PARAMS[i];
+    while i < SCALAR_COUNT {
+        let p = scalar(i);
         out[i] = ParamSpec::new(i as u32, p.1, p.2, p.3, p.4, p.5, "", p.6);
+        i += 1;
+    }
+    while i < TUNING_START {
+        let location = (i - SCALAR_COUNT) % DRAW_STRIDE;
+        let (name, min) = if location < WAVEDRAW_STEPS {
+            ("WaveDraw", -1.0)
+        } else if location < WAVEDRAW_STEPS + CHIPDRAW_STEPS {
+            ("ChipDraw", -1.0)
+        } else {
+            ("SpecDraw", 0.0)
+        };
+        out[i] = ParamSpec::new(i as u32, name, "draw", min, 1.0, 0.0, "", false);
+        i += 1;
+    }
+    while i < PARAM_COUNT {
+        out[i] = ParamSpec::new(i as u32, "Note frequency", "tuning", -1.0, f32::MAX, 0.0, "Hz", false);
         i += 1;
     }
     out
@@ -31,14 +60,81 @@ pub static PARAM_SPECS: [ParamSpec; PARAM_COUNT] = build_specs();
 
 /// Index of an Odin parameter id in the SYMP parameter table.
 pub fn param_index(odin_id: &str) -> Option<usize> {
-    PARAMS.iter().position(|p| p.0 == odin_id)
+    PARAMS.iter().position(|p| p.0 == odin_id).or_else(|| {
+        RACK_CONTROLS.binary_search_by_key(&odin_id, |p| p.0)
+            .ok().map(|i| PARAMS.len() + i)
+    })
+}
+
+/// Parameter identifier for grouping controls in the native rack.
+pub fn control_key(index: usize) -> Option<&'static str> {
+    (index < SCALAR_COUNT).then(|| scalar(index).0)
+}
+
+/// Project-local tuning values. Zero selects ordinary 12-TET, negative disables a key.
+pub fn tuning_values_mut(values: &mut [f32]) -> Option<&mut [f32]> {
+    values.get_mut(TUNING_START..PARAM_COUNT)
+}
+
+/// Parameter IDs for the active Odin oscillator's drawing editor.
+pub fn draw_range(oscillator: usize, model: i32) -> Option<core::ops::Range<usize>> {
+    if oscillator >= 3 {
+        return None;
+    }
+    let start = SCALAR_COUNT + oscillator * DRAW_STRIDE;
+    match model {
+        20 => Some(start..start + WAVEDRAW_STEPS),
+        21 => Some(start + WAVEDRAW_STEPS..start + WAVEDRAW_STEPS + CHIPDRAW_STEPS),
+        22 => Some(start + WAVEDRAW_STEPS + CHIPDRAW_STEPS..start + DRAW_STRIDE),
+        _ => None,
+    }
+}
+
+/// Export the rack's current controls in Odin's native patch format.
+pub fn export_patch(values: &[f32], name: &str) -> Option<Vec<u8>> {
+    if values.len() != PARAM_COUNT || values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut patch = patch::parse(INIT_PATCH)?;
+    for (i, &(key, ..)) in PARAMS.iter().enumerate() {
+        if matches!(key, "pitchbend" | "modwheel") {
+            continue;
+        }
+        if let Some((_, value)) = patch.params.iter_mut().find(|(id, _)| id == key) {
+            *value = values[i];
+        } else {
+            patch.params.push((alloc::string::String::from(key), values[i]));
+        }
+    }
+    for (node, properties) in &mut patch.nodes {
+        if node == "draw" {
+            properties.clear();
+            for oscillator in 0..3 {
+                for (model, field) in [(20, "wavedraw"), (21, "chipdraw"), (22, "specdraw")] {
+                    for (offset, i) in draw_range(oscillator, model)?.enumerate() {
+                        let key = alloc::format!("osc{}_{field}_values_{offset}", oscillator + 1);
+                        properties.push((key, Var::Num(f64::from(values[i]))));
+                    }
+                }
+            }
+        } else {
+            for (key, value) in properties {
+                if key == "patch_name" {
+                    *value = Var::Str(alloc::string::String::from(name));
+                } else if let Some(i) = param_index(key) {
+                    *value = Var::Num(f64::from(values[i]));
+                }
+            }
+        }
+    }
+    Some(patch.to_bytes())
 }
 
 /// SYMP Freyja as a SYMP instrument.
 pub struct SympFreyjaEngine {
     synth: Freyja,
-    values: [f32; PARAM_COUNT],
-    init_values: [f32; PARAM_COUNT],
+    values: [f32; SCALAR_COUNT],
+    init_values: [f32; SCALAR_COUNT],
     preset: usize,
     events: Vec<(usize, MidiEvent)>,
 }
@@ -46,9 +142,9 @@ pub struct SympFreyjaEngine {
 impl SympFreyjaEngine {
     /// Builds the engine (allocates wavetables: call off the audio thread) and loads preset 0.
     pub fn new(sample_rate: f32) -> Self {
-        let mut init_values = [0.0; PARAM_COUNT];
-        for (i, p) in PARAMS.iter().enumerate() {
-            init_values[i] = p.5;
+        let mut init_values = [0.0; SCALAR_COUNT];
+        for (i, value) in init_values.iter_mut().enumerate() {
+            *value = scalar(i).5;
         }
         if let Some(init) = patch::parse(INIT_PATCH) {
             overlay(&mut init_values, &init);
@@ -66,12 +162,15 @@ impl SympFreyjaEngine {
 
     /// Load any `.odin` patch (e.g. a user file). Returns false if it can't be parsed.
     pub fn load_odin(&mut self, bytes: &[u8]) -> bool {
+        if !bytes.starts_with(b"Odin\0") {
+            return false;
+        }
         match patch::parse(bytes) {
-            Some(p) => {
+            Some(p) if !p.params.is_empty() => {
                 self.apply(&p);
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -87,7 +186,14 @@ impl SympFreyjaEngine {
     }
 }
 
-fn overlay(values: &mut [f32; PARAM_COUNT], p: &OdinPatch) {
+fn overlay(values: &mut [f32; SCALAR_COUNT], p: &OdinPatch) {
+    for node in ["osc", "fx", "lfo", "misc", "mod"] {
+        for (key, value) in p.node(node).into_iter().flatten() {
+            if let (Some(i), Some(value)) = (param_index(key), value.num()) {
+                values[i] = value as f32;
+            }
+        }
+    }
     for (id, v) in &p.params {
         if let Some(i) = param_index(id) {
             values[i] = *v;
@@ -109,38 +215,66 @@ impl SympInstrument for SympFreyjaEngine {
         &PARAM_SPECS
     }
     fn get_param(&self, id: u32) -> f32 {
-        self.values.get(id as usize).copied().unwrap_or(0.0)
+        let index = id as usize;
+        if let Some(&value) = self.values.get(index) {
+            value
+        } else if index < TUNING_START {
+            let offset = index - SCALAR_COUNT;
+            self.synth.draw_point(offset / DRAW_STRIDE, offset % DRAW_STRIDE)
+        } else if index < PARAM_COUNT {
+            self.synth.tuning_hz[index - TUNING_START]
+        } else {
+            0.0
+        }
     }
     fn set_param(&mut self, id: u32, value: f32) {
-        if let Some(spec) = PARAM_SPECS.get(id as usize) {
+        let index = id as usize;
+        if let Some(spec) = PARAM_SPECS.get(index).filter(|_| value.is_finite()) {
             let v = spec.clamp(value);
-            self.values[id as usize] = v;
-            self.synth.set(PARAMS[id as usize].0, v);
+            if index < SCALAR_COUNT {
+                if self.values[index] != v {
+                    self.values[index] = v;
+                    self.synth.set(scalar(index).0, v);
+                }
+            } else if index < TUNING_START {
+                let offset = index - SCALAR_COUNT;
+                self.synth.set_draw_point(offset / DRAW_STRIDE, offset % DRAW_STRIDE, v);
+            } else {
+                self.synth.tuning_hz[index - TUNING_START] = v;
+            }
         }
     }
     fn preset_count(&self) -> usize {
-        FACTORY.len()
+        FACTORY.len() + 1
     }
     fn preset_meta(&self, index: usize) -> PresetMeta {
-        let index = index.min(FACTORY.len() - 1);
+        if index >= INIT_PRESET {
+            return PresetMeta { index: INIT_PRESET, name: "Init Patch", category: "Init", author: "" };
+        }
         let (category, name, _) = FACTORY[index];
         PresetMeta { index, name, category, author: author_of(name) }
     }
     /// Parses the factory patch (small allocations): call from the control thread.
     fn load_preset(&mut self, index: usize) {
-        let index = index.min(FACTORY.len() - 1);
+        let index = index.min(INIT_PRESET);
         self.preset = index;
-        if let Some(p) = patch::parse(FACTORY[index].2) {
+        let bytes = FACTORY.get(index).map_or(INIT_PATCH, |preset| preset.2);
+        if let Some(p) = patch::parse(bytes) {
             self.apply(&p);
         }
     }
     fn set_sample_rate(&mut self, sr: f32) {
         if (sr - self.synth.sample_rate()).abs() > 0.5 {
             // Wavetables are built per sample rate, so this rebuilds the engine (allocates).
+            let tuning = self.synth.tuning_hz;
             self.synth = Freyja::new(sr);
+            self.synth.tuning_hz = tuning;
             let i = self.preset;
             self.load_preset(i);
         }
+    }
+    fn set_tempo(&mut self, bpm: f32) {
+        self.synth.set_bpm(bpm);
     }
     fn reset(&mut self) {
         self.synth.reset_engine();
@@ -203,7 +337,8 @@ mod tests {
     #[test]
     fn adapter_plays_every_preset() {
         let mut e = SympFreyjaEngine::new(48_000.0);
-        assert_eq!(e.preset_count(), 260);
+        assert_eq!(e.preset_count(), 261);
+        assert_eq!(e.preset_meta(INIT_PRESET).name, "Init Patch");
         let (mut l, mut r) = (alloc::vec![0.0f32; 512], alloc::vec![0.0f32; 512]);
         for i in 0..e.preset_count() {
             e.load_preset(i);
@@ -236,5 +371,51 @@ mod tests {
         assert_eq!(e.get_param(i), 1234.0);
         e.set_param(i, 1e9);
         assert_eq!(e.get_param(i), PARAM_SPECS[i as usize].max);
+    }
+
+    #[test]
+    fn native_patch_properties_stay_after_odin_automation() {
+        let mut e = SympFreyjaEngine::new(48_000.0);
+        e.load_preset(INIT_PRESET);
+        assert_eq!(param_index("osc1_oct"), Some(0));
+        let oscillator = param_index("osc1_type").unwrap() as u32;
+        assert!(oscillator as usize >= PARAMS.len());
+        assert_eq!(e.get_param(oscillator), 2.0);
+        e.set_param(oscillator, 20.0);
+        let point = draw_range(0, 20).unwrap().start as u32 + 17;
+        e.set_param(point, -0.75);
+        assert_eq!(e.get_param(point), -0.75);
+        let route = param_index("source_row_8").unwrap() as u32;
+        e.set_param(route, 1000.0);
+        assert_eq!(e.get_param(route), 1000.0);
+        assert!(!e.load_odin(b"anything else"));
+        assert_eq!(e.get_param(route), 1000.0);
+        assert!(e.load_odin(INIT_PATCH));
+        assert_eq!(e.get_param(route), 0.0);
+        assert_ne!(e.get_param(point), -0.75);
+    }
+
+    #[test]
+    fn rack_patch_preserves_drawings_and_modulation_when_exported() {
+        let mut engine = SympFreyjaEngine::new(48_000.0);
+        engine.load_preset(INIT_PRESET);
+        let shape = draw_range(1, 22).unwrap().start as u32 + 25;
+        let model = param_index("osc2_type").unwrap() as u32;
+        let lfo_wave = param_index("lfo4_wave").unwrap() as u32;
+        let source = param_index("source_row_8").unwrap() as u32;
+        let destination = param_index("dest_2_row_8").unwrap() as u32;
+        let depth = param_index("amount_1_row_8").unwrap() as u32;
+        let fields = [(shape, 0.6), (model, 22.0), (lfo_wave, 22.0), (source, 303.0), (destination, 301.0), (depth, -0.45)];
+        for (id, value) in fields {
+            engine.set_param(id, value);
+        }
+        let values: Vec<_> = engine.param_specs().iter().map(|spec| engine.get_param(spec.id)).collect();
+        let bytes = export_patch(&values, "Glass Harmonics").unwrap();
+        assert_eq!(patch::parse(&bytes).unwrap().name(), Some("Glass Harmonics"));
+        engine.load_preset(INIT_PRESET);
+        assert!(engine.load_odin(&bytes));
+        for (id, value) in fields {
+            assert_eq!(engine.get_param(id), value);
+        }
     }
 }

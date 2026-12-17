@@ -1,0 +1,1178 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -69,10 +69,7 @@ juce_add_binary_data(MZData SOURCES
+     fonts/RobotoCond-ExtraBold.ttf
+     fonts/Roboto-ExtraBold.ttf
+     fonts/RobotoSemiCond-Light.ttf
+-    fonts/RobotoSemiCond-SemiBold.ttf
+-    assets/plate.jpg
+-    assets/logo.png
+-    assets/swtdr34mz.png)
++    fonts/RobotoSemiCond-SemiBold.ttf)
+ 
+ target_sources(Matratze PRIVATE
+     src/PluginProcessor.cpp
+diff --git a/src/Art.cpp b/src/Art.cpp
+index 104c05d..2181341 100644
+--- a/src/Art.cpp
++++ b/src/Art.cpp
+@@ -9,7 +9,6 @@ using juce::Colour;
+ using juce::Image;
+ 
+ namespace {
+-constexpr float LX = -0.55f, LY = -0.83f;   /* the lamp: up left */
+ const juce::Point<float> LIGHT(-0.55f, -0.83f);
+ struct Rng {
+     juce::uint32 s;
+@@ -17,27 +16,6 @@ struct Rng {
+     float next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (float)(s >> 8) / 16777216.0f; }   /* 0..1 */
+     float bi() { return next() * 2.0f - 1.0f; }
+ };
+-inline float clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+-inline float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
+-inline juce::uint8 u8(float v) { return (juce::uint8)juce::jlimit(0, 255, (int)std::lround(v)); }
+-
+-/* a picture made pixel by pixel: f(dx, dy) -> r, g, b (0..255, not premultiplied) and alpha (0..1) */
+-template <typename F>
+-Image pixels(int S, F f)
+-{
+-    Image img(Image::ARGB, juce::jmax(1, S), juce::jmax(1, S), true);
+-    juce::Image::BitmapData bd(img, juce::Image::BitmapData::writeOnly);
+-    const float c = (float)S * 0.5f;
+-    for (int y = 0; y < S; y++)
+-        for (int x = 0; x < S; x++) {
+-            float r, g, b, a;
+-            f((float)x - c + 0.5f, (float)y - c + 0.5f, r, g, b, a);
+-            a = clamp01(a);
+-            auto *p = (juce::PixelARGB *)bd.getPixelPointer(x, y);
+-            p->setARGB(u8(a * 255.0f), u8(clampf(r, 0, 255) * a), u8(clampf(g, 0, 255) * a), u8(clampf(b, 0, 255) * a));
+-        }
+-    return img;
+-}
+ } // namespace
+ 
+ namespace mz_art {
+@@ -74,46 +52,6 @@ void Cache::trim()
+ }
+ 
+ /* -------------------------------------------------------------------------------------------------- knobs --- */
+-/* ------------------------------------------------------------------------------------- knobs and jacks --- */
+-/* lit, not painted: each point's surface direction (normal) against the lamp up left, a little in front, and the
+- * room reflected in the glossy parts. Made at twice the pixels and scaled down (smooth flutes and rings). */
+-namespace {
+-struct V3 { float x, y, z; };
+-inline V3 nrm(float x, float y, float z) { float n = std::sqrt(x * x + y * y + z * z) + 1e-9f; return { x / n, y / n, z / n }; }
+-const V3 LMP = nrm(-0.5f, -0.75f, 1.1f);
+-const V3 HV = nrm(LMP.x, LMP.y, LMP.z + 1.0f);
+-inline float dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+-inline float smoothstep(float e0, float e1, float x) { float t = clamp01((x - e0) / (e1 - e0)); return t * t * (3.0f - 2.0f * t); }
+-float envRefl(V3 n)
+-{
+-    float rx = 2 * n.z * n.x, ry = 2 * n.z * n.y, rz = 2 * n.z * n.z - 1;
+-    float up = clamp01(-ry * 0.6f + rz * 0.5f + 0.3f);
+-    float lamp = std::exp(-((rx - LMP.x) * (rx - LMP.x) + (ry - LMP.y) * (ry - LMP.y) + (rz - LMP.z) * (rz - LMP.z)) / 0.05f);
+-    float win = std::exp(-((rx + 0.1f) * (rx + 0.1f) + (ry + 0.9f) * (ry + 0.9f)) / 0.02f) * 0.4f;
+-    return 0.08f + 0.35f * up + 1.6f * lamp + win;
+-}
+-/* a picture made at twice the size, pixel by pixel (r, g, b 0..1, body coverage 0/1, shadow 0..1), scaled down */
+-template <typename F>
+-Image lit(int S, F f)
+-{
+-    const int S2 = S * 2;
+-    Image img(Image::ARGB, juce::jmax(1, S2), juce::jmax(1, S2), true);
+-    {
+-        juce::Image::BitmapData bd(img, juce::Image::BitmapData::writeOnly);
+-        const float c = (float)S2 * 0.5f;
+-        for (int y = 0; y < S2; y++)
+-            for (int x = 0; x < S2; x++) {
+-                float r = 0, g = 0, b = 0, body = 0, sh = 0;
+-                f(((float)x - c + 0.5f) * 0.5f, ((float)y - c + 0.5f) * 0.5f, r, g, b, body, sh);
+-                float a = body + sh * (1.0f - body);
+-                auto *p = (juce::PixelARGB *)bd.getPixelPointer(x, y);
+-                p->setARGB(u8(a * 255.0f), u8(clamp01(r) * 255.0f * body), u8(clamp01(g) * 255.0f * body), u8(clamp01(b) * 255.0f * body));
+-            }
+-    }
+-    return img.rescaled(juce::jmax(1, S), juce::jmax(1, S), juce::Graphics::highResamplingQuality);
+-}
+-} // namespace
+-
+ float knobLift(float r) { return r * 0.30f; }
+ juce::Point<float> knobTop(float r, juce::uint32 seed)
+ {
+@@ -124,338 +62,240 @@ juce::Point<float> knobTop(float r, juce::uint32 seed)
+     return { tx, -h * 0.5f + ty - knobLift(r) * 0.5f };
+ }
+ 
+-Image knob(float rFull, char kind, juce::uint32 seed, float use)
++namespace {
++using Point = juce::Point<float>;
++
++juce::Rectangle<float> disc(Point c, float r)
+ {
+-    /* a tall Moog knob seen a little from the front: glossy black fluted skirt whose side shows below its top, a
+-     * narrow top ring, a big spun-aluminium cap (a pointer knob: a smaller cap).
+-     * Eight years on stage and in the studio (use: 0 rarely touched .. 1 turned every day): each sits a little
+-     * differently (pushed further down or not, a hair askew on its shaft), the flutes' crests rubbed glossy where the
+-     * fingers grip, dust and grime in the grooves, the cap dulled and greasy where it is touched, fine scratches,
+-     * a fingerprint; the rarely used ones dusty but crisp. */
+-    Rng R(seed);
+-    const float rr = rFull;
+-    const int pad = (int)(rr * 0.8f);
+-    const int S = (int)(2.0f * rr + 2.0f * (float)pad);
+-    const float h = knobLift(rr) * (0.9f + 0.2f * R.next());            /* (how far down it was pushed) */
+-    const float tiltX = (R.next() - 0.5f) * 0.07f * rr;                 /* (a hair askew: the top off its foot) */
+-    const float tiltY = (R.next() - 0.5f) * 0.05f * rr;
+-    const float nfl = kind == 'c' ? 18.0f : 14.0f;
+-    const float ph = R.next() * 6.28f;
+-    const float capr = rr * (kind == 'c' ? 0.74f : kind == 's' ? 0.42f : 0.8f);
+-    const float bright = 0.96f + 0.08f * R.next();
+-    const float wear = juce::jlimit(0.0f, 1.0f, use * (0.75f + 0.5f * R.next()));
+-    const float dust = (1.0f - use) * (0.6f + 0.4f * R.next());
+-    std::vector<float> rings((size_t)(capr * 2.0f) + 8);
+-    {
+-        Rng rn(seed + 77u);
+-        float prev = 0;
+-        for (auto &v : rings) { float n = (rn.next() + rn.next() + rn.next() - 1.5f) * 1.4f; v = (n + prev) * 0.5f; prev = n; }
++    return { c.x - r, c.y - r, 2.0f * r, 2.0f * r };
++}
++
++// Reflections from the two strip lights and the dark room between them.
++juce::ColourGradient chrome(Point c, float r)
++{
++    auto light = LIGHT * r;
++    juce::ColourGradient metal(Colour(0xfffcfdff), c + light, Colour(0xff333843), c - light, false);
++    metal.addColour(0.19, Colour(0xff909ba7));
++    metal.addColour(0.34, Colour(0xfff8fbff));
++    metal.addColour(0.48, Colour(0xffabb2bb));
++    metal.addColour(0.52, Colour(0xff424754));
++    metal.addColour(0.76, Colour(0xff949fac));
++    metal.addColour(0.90, Colour(0xfff6f3e9));
++    return metal;
++}
++
++void drawCap(juce::Graphics &g, Point c, float r, float wear)
++{
++    g.setColour(Colour(0xff101116));
++    g.fillEllipse(disc(c, r * 1.04f));
++    g.setGradientFill(chrome(c, r));
++    g.fillEllipse(disc(c, r));
++
++    auto axis = LIGHT * r;
++    juce::ColourGradient face(Colour(0xfff7f6f0), c + axis, Colour(0xffb9c0cc), c - axis, false);
++    face.addColour(0.46, Colour(0xff969da7));
++    face.addColour(0.74, Colour(0xffd7dee6));
++    g.setGradientFill(face);
++    g.fillEllipse(disc(c, r * 0.91f));
++
++    // Opposing fans of reflected light on spun aluminium.
++    for (float sign : { -1.0f, 1.0f }) {
++        auto end = c + axis * sign;
++        auto across = Point(-axis.y, axis.x) * 0.52f;
++        juce::Path fan;
++        fan.startNewSubPath(c);
++        fan.lineTo(c + (end - c) * 0.75f - across);
++        fan.quadraticTo(c + (end - c) * 1.06f, c + (end - c) * 0.75f + across);
++        fan.closeSubPath();
++        auto clear = juce::Colours::white.withAlpha(0.0f);
++        juce::ColourGradient glint(clear, end - across, clear, end + across, false);
++        glint.addColour(0.5, juce::Colours::white.withAlpha(0.80f - wear * 0.2f));
++        g.setGradientFill(glint);
++        g.fillPath(fan);
+     }
+-    /* the cap's history: grease (where the thumb rests), a fingerprint, scratches (short arcs and lines) */
+-    const float gx = (R.next() - 0.5f) * capr * 0.6f, gy = (R.next() - 0.3f) * capr * 0.6f, gr = capr * (0.45f + 0.3f * R.next());
+-    const bool print = R.next() < 0.35f + 0.5f * use;
+-    const float fx = (R.next() - 0.5f) * capr * 0.8f, fy = (R.next() - 0.5f) * capr * 0.8f;
+-    struct Scratch { float x0, y0, x1, y1; };
+-    std::vector<Scratch> scr;
+-    int nscr = (int)(1 + use * 5.0f * R.next() + R.next() * 2.0f);
+-    for (int k = 0; k < nscr; k++) {
+-        float a = R.next() * 6.283f, rad = capr * (0.2f + 0.7f * R.next()), l = capr * (0.15f + 0.35f * R.next()), b = a + (R.next() - 0.5f) * 1.2f;
+-        float x0 = std::cos(a) * rad, y0 = std::sin(a) * rad;
+-        scr.push_back({ x0, y0, x0 + std::cos(b) * l, y0 + std::sin(b) * l });
++    for (int i = 1; i <= 18; ++i) {
++        g.setColour(Colour(i % 2 ? 0x20ffffff : 0x1b111820));
++        g.drawEllipse(disc(c, r * 0.05f * (float)i), r * 0.015f);
+     }
+-    auto noise = [](float x, float y, juce::uint32 sd) {   /* (smooth value noise, for grime and grease) */
+-        int xi = (int)std::floor(x), yi = (int)std::floor(y);
+-        float fx_ = x - (float)xi, fy_ = y - (float)yi;
+-        auto hs = [sd](int a, int b) { juce::uint32 h_ = (juce::uint32)a * 374761393u + (juce::uint32)b * 668265263u + sd * 2246822519u; h_ = (h_ ^ (h_ >> 13)) * 1274126177u; return (float)((h_ ^ (h_ >> 16)) & 0xffff) / 65535.0f; };
+-        fx_ = fx_ * fx_ * (3 - 2 * fx_); fy_ = fy_ * fy_ * (3 - 2 * fy_);
+-        float a = hs(xi, yi), b = hs(xi + 1, yi), c = hs(xi, yi + 1), d = hs(xi + 1, yi + 1);
+-        return a + (b - a) * fx_ + (c - a) * fy_ + (a - b - c + d) * fx_ * fy_;
+-    };
+-    const float ns = 6.0f / rr;   /* (grime's grain: a few blotches a knob) */
+-    return lit(S, [&](float dx, float dy, float &cr, float &cg, float &cb, float &body, float &sh) {
+-        const float tdx = dx - tiltX;
+-        const float ty = dy + h * 0.5f - tiltY;
+-        const float td = std::hypot(tdx, ty), tth = std::atan2(ty, tdx);
+-        const float rtop = rr * 0.95f * (1.0f + 0.045f * std::abs(std::cos(tth * nfl * 0.5f + ph)) - 0.03f);
+-        const bool top = td <= rtop;
+-        const float footy = h * 0.5f + std::sqrt(juce::jmax(0.0f, rr * rr - dx * dx));
+-        const bool side = !top && std::abs(dx) < rr && dy < footy && dy > -h * 0.5f + tiltY;
+-        float v = 0, tintR = 1.0f, tintB = 1.03f;
+-        if (side) {
+-            float a = std::asin(juce::jlimit(-1.0f, 1.0f, dx / rr));
+-            float flute = std::sin(a * nfl * 0.5f + ph);
+-            V3 n = nrm(std::sin(a) - 0.6f * flute, 0.25f, std::cos(a));
+-            float sd = juce::jmax(0.0f, dot3(n, LMP)), shh = juce::jmax(0.0f, dot3(n, HV));
+-            /* crests rubbed glossy by the fingers; grime and dust settled in the grooves, more toward the foot */
+-            float crest = clamp01(std::cos(a * nfl * 0.5f + ph) * 1.5f);
+-            float low = smoothstep(-h * 0.5f, footy, dy);
+-            float grime = clamp01(1.0f - crest) * (0.35f * dust + 0.15f * wear) * (0.4f + 0.6f * low) * (0.6f + 0.8f * noise(dx * ns, dy * ns, seed));
+-            v = 0.03f + 0.05f * sd + (0.7f + 0.5f * wear * crest) * std::pow(shh, 18.0f - 6.0f * wear * crest) + 0.06f * std::pow(shh, 4.0f);
+-            v *= 0.75f + 0.25f * smoothstep(footy, -h * 0.5f, dy);
+-            v = v * (1.0f - grime) + grime * 0.16f;
+-            tintR = 1.0f + grime * 0.08f;
+-        } else if (top && td > capr) {
+-            float tt = clamp01((td - capr) / (rr * 0.96f - capr));
+-            float ux = tdx / (td + 1e-6f), uy = ty / (td + 1e-6f);
+-            float fl = -std::sin(tth * nfl + ph) * 0.4f * tt;
+-            V3 n = nrm(ux * (0.25f + 0.9f * tt * tt) - uy * fl, uy * (0.25f + 0.9f * tt * tt) + ux * fl, 1.0f);
+-            float rd = juce::jmax(0.0f, dot3(n, LMP)), rh = juce::jmax(0.0f, dot3(n, HV));
+-            /* the top ring: polished smooth by thumbs on the used ones, dust in the flutes' ends on the others */
+-            float valley = clamp01(-std::cos(tth * nfl + ph)) * tt;
+-            v = 0.035f + 0.05f * rd + (0.7f + 0.4f * wear) * std::pow(rh, 40.0f - 15.0f * wear) + 0.08f * std::pow(rh, 6.0f) + envRefl(n) * 0.02f;
+-            float dg = valley * dust * 0.5f * (0.5f + noise(tdx * ns * 2, ty * ns * 2, seed + 3));
+-            v = v * (1 - dg) + dg * 0.2f;
+-        } else if (top) {
+-            float t_ = td / capr, chamf = smoothstep(0.9f, 0.99f, t_);
+-            float ux = tdx / (td + 1e-6f), uy = ty / (td + 1e-6f);
+-            V3 n = nrm(ux * 0.85f * chamf, uy * 0.85f * chamf, 1.0f);
+-            float thh = -uy * HV.x + ux * HV.y;
+-            float s_ = std::sqrt(clamp01(1.0f - thh * thh));
+-            float ringv = rings[(size_t)juce::jlimit(0, (int)rings.size() - 1, (int)(td * 2.0f))] * 0.014f;
+-            float litv = juce::jlimit(-1.0f, 1.0f, -(tdx * HV.x + ty * HV.y) / capr);
+-            float cd = juce::jmax(0.0f, dot3(n, LMP));
+-            /* grease where it is touched: the brushed sheen blurred, a dull haze over it */
+-            float gd = std::hypot(tdx - gx, ty - gy) / gr;
+-            float grease = wear * clamp01(1.0f - gd) * (0.55f + 0.45f * noise(tdx * ns * 3, ty * ns * 3, seed + 9));
+-            float aniso = std::pow(s_, 40.0f - 30.0f * grease);
+-            float al = 0.5f + 0.1f * cd + (0.38f - 0.18f * grease) * aniso + 0.12f * std::pow(s_, 5.0f) + ringv - 0.06f * t_ + 0.12f * litv + 0.05f * grease;
+-            if (print) {   /* a fingerprint's ridges, faint */
+-                float pd = std::hypot(tdx - fx, (ty - fy) * 1.25f);
+-                float pm = clamp01(1.0f - pd / (capr * 0.42f));
+-                al += pm * pm * 0.05f * std::sin(pd * 2.2f * 25.0f / rr) * (0.4f + wear);
+-            }
+-            for (auto &k : scr) {   /* scratches catch the lamp */
+-                float vx = k.x1 - k.x0, vy = k.y1 - k.y0, l2 = vx * vx + vy * vy;
+-                float u = juce::jlimit(0.0f, 1.0f, ((tdx - k.x0) * vx + (ty - k.y0) * vy) / (l2 + 1e-6f));
+-                float dd = std::hypot(tdx - (k.x0 + vx * u), ty - (k.y0 + vy * u));
+-                if (dd < 0.6f) al += (0.6f - dd) * 0.18f * (0.5f + 0.5f * std::abs(vx * HV.y - vy * HV.x) / std::sqrt(l2 + 1e-6f));
+-            }
+-            float chs = std::pow(juce::jmax(0.0f, dot3(n, HV)), 25.0f - 10.0f * wear);   /* (the bevel's edge worn round on used ones) */
+-            v = (al * (1 - chamf) + chamf * (0.22f + 0.9f * chs)) * bright * (1.0f - 0.08f * dust);
+-            tintR = 1.0f + 0.03f * grease;
+-            tintB = 1.03f - 0.03f * grease;
+-        }
+-        cr = v * tintR; cg = v * 1.01f; cb = v * tintB;
+-        body = (top || side) ? 1.0f : 0.0f;
+-        float sdist = std::hypot(dx - rr * 0.2f, dy - h * 0.5f - rr * 0.25f);
+-        float s1 = std::pow(clamp01(1.0f - (sdist - rr * 0.8f) / (rr * 0.7f)), 1.5f) * 0.6f;
+-        float cdist = std::hypot(dx, (dy - h * 0.5f) / 0.95f);
+-        sh = juce::jmax(s1, clamp01(1.0f - (cdist - rr) / (rr * 0.1f)) * 0.8f);
+-    });
++}
+ }
+ 
+-Image toggle(float u, float pos, juce::uint32 seed)
++Image knob(float rFull, char kind, juce::uint32 seed, float use)
+ {
+-    /* a real bat-handle toggle, lit like the knobs: a washer and a chrome hex nut on a threaded bushing, the polished
+-     * lever rising out of it (3-D: thrown to its side or upright), a ball at its end, its shadow on the panel.
+-     * u: pixels a unit; pos: -1 .. 1 (left, middle, right). Seen a little from the front, like the knobs. */
+-    Rng R(seed);
+-    const float rot = R.next() * juce::MathConstants<float>::pi / 3.0f;
+-    const float nut = 8.2f * u, washer = nut * 1.3f;
+-    const int S = (int)(64.0f * u);
+-    const float tilt = 0.55f;                                  /* (height on the picture: y - z * tilt) */
+-    /* the lever in 3-D: from the bushing's top to the tip; thrown 52 degrees to the side, or upright */
+-    const float base_z = 3.0f * u, len = 16.0f * u;
+-    const float ang = pos * juce::degreesToRadians(52.0f);
+-    const float bx = 0, by = 0, bz = base_z;
+-    const float tx = std::sin(ang) * len, ty = -0.12f * len * (1.0f - std::abs(pos)) , tz = base_z + std::cos(ang) * len;
+-    const float r0 = 1.9f * u, r1 = 2.6f * u, ball = 2.6f * u;   /* (a bat: wider toward its end, the end rounded) */
+-    auto proj = [&](float x, float y, float z) { return juce::Point<float>(x, y - z * tilt); };
+-    const auto P0 = proj(bx, by, bz), P1 = proj(tx, ty, tz);
+-    const auto S0 = juce::Point<float>(bx - LMP.x / LMP.z * bz, by - LMP.y / LMP.z * bz);   /* (where the light throws them) */
+-    const auto S1 = juce::Point<float>(tx - LMP.x / LMP.z * tz, ty - LMP.y / LMP.z * tz);
+-    auto segDist = [](juce::Point<float> p, juce::Point<float> a, juce::Point<float> b, float &t) {
+-        auto ab = b - a;
+-        float l2 = ab.x * ab.x + ab.y * ab.y;
+-        t = l2 > 1e-6f ? juce::jlimit(0.0f, 1.0f, ((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / l2) : 0.0f;
+-        return p.getDistanceFrom(a + ab * t);
+-    };
+-    return lit(S, [&](float dx, float dy, float &cr, float &cg, float &cb, float &body, float &sh) {
+-        juce::Point<float> p(dx, dy);
+-        float v = 0;
+-        body = 0;
+-        /* the panel's shadow: the washer's, the lever's and the ball's, softly */
+-        float st;
+-        float sdl = segDist(p, S0, S1, st);
+-        float swr = juce::jmax(0.0f, 1.0f - (sdl - (r0 + (r1 - r0) * st)) / (2.5f * u));
+-        float sball = juce::jmax(0.0f, 1.0f - (p.getDistanceFrom(S1) - ball) / (3.0f * u));
+-        float swash = juce::jmax(0.0f, 1.0f - (std::hypot(dx - 1.2f * u, dy - 2.0f * u) - washer) / (2.0f * u));
+-        sh = juce::jmax(juce::jmax(swr * 0.45f, sball * 0.45f), swash * 0.6f);
+-        /* the washer and the hex nut */
+-        float d = std::hypot(dx, dy), th = std::atan2(dy, dx);
+-        const float sixth = juce::MathConstants<float>::pi / 3.0f;
+-        float rel = th - rot;
+-        rel -= std::floor(rel / sixth) * sixth;
+-        float hexd = d * std::cos(rel - sixth * 0.5f);
+-        if (d <= washer) {
+-            float ww = clamp01((d - nut * 0.9f) / (washer - nut * 0.9f));
+-            V3 n = nrm(dx / (d + 1e-6f) * 0.25f * ww, dy / (d + 1e-6f) * 0.25f * ww, 1.0f);
+-            float hh = juce::jmax(0.0f, dot3(n, HV));
+-            v = 0.32f + 0.2f * juce::jmax(0.0f, dot3(n, LMP)) + 0.5f * std::pow(hh, 30.0f) + 0.03f * std::sin(d / u * 7.0f);
+-            body = 1;
+-        }
+-        if (hexd <= nut) {
+-            float face = std::floor((th - rot) / sixth);
+-            float fa = rot + face * sixth + sixth * 0.5f;
+-            float bev = smoothstep(0.7f, 0.95f, hexd / nut);
+-            V3 n = nrm(std::cos(fa) * bev, std::sin(fa) * bev, 1.0f);
+-            float hh = juce::jmax(0.0f, dot3(n, HV));
+-            v = 0.4f + 0.22f * juce::jmax(0.0f, dot3(n, LMP)) + 0.75f * std::pow(hh, 28.0f) + envRefl(n) * 0.12f;
+-            body = 1;
+-        }
+-        if (d <= nut * 0.52f) {   /* the threaded bushing */
+-            v = 0.42f + 0.25f * juce::jlimit(-1.0f, 1.0f, -(dx * LMP.x + dy * LMP.y) / (nut * 0.52f)) + 0.1f * std::sin(d / u * 5.0f);
+-            if (d <= nut * 0.3f) v = 0.05f;
+-        }
+-        /* the lever: a tapered polished rod, then the ball */
+-        float t;
+-        float dl = segDist(p, P0, P1, t);
+-        float rad = r0 + (r1 - r0) * t;
+-        if (dl <= rad) {
+-            auto ax = P1 - P0;
+-            float L = ax.getDistanceFromOrigin() + 1e-6f;
+-            juce::Point<float> nn(-ax.y / L, ax.x / L);
+-            float side = ((p.x - P0.x) * nn.x + (p.y - P0.y) * nn.y) / rad;   /* -1 .. 1 across the rod */
+-            V3 n = nrm(nn.x * side, nn.y * side, std::sqrt(juce::jmax(0.0f, 1.0f - side * side)));
+-            float hh = juce::jmax(0.0f, dot3(n, HV));
+-            v = 0.3f + 0.2f * juce::jmax(0.0f, dot3(n, LMP)) + 1.0f * std::pow(hh, 30.0f) + envRefl(n) * 0.3f - 0.12f * std::abs(side);
+-            body = 1;
+-        }
+-        float db = p.getDistanceFrom(P1);
+-        if (db <= ball) {
+-            float zx = (dx - P1.x) / ball, zy = (dy - P1.y) / ball;
+-            V3 n = nrm(zx, zy, std::sqrt(juce::jmax(0.0f, 1.0f - zx * zx - zy * zy)));
+-            float hh = juce::jmax(0.0f, dot3(n, HV));
+-            v = 0.3f + 0.2f * juce::jmax(0.0f, dot3(n, LMP)) + 1.2f * std::pow(hh, 40.0f) + envRefl(n) * 0.3f;
+-            body = 1;
++    const int pad = (int)(rFull * 0.8f);
++    const int S = (int)(2.0f * rFull + 2.0f * (float)pad);
++    Image result(Image::ARGB, S, S, true);
++    juce::Graphics g(result);
++    auto centre = result.getBounds().toFloat().getCentre();
++    auto foot = centre.translated(0, knobLift(rFull) * 0.5f);
++    auto top = foot + knobTop(rFull, seed);
++    auto shadow = foot.translated(0.2f * rFull, 0.25f * rFull);
++    float radius = 1.5f * rFull;
++    juce::ColourGradient shade(Colour(0xcc000000), shadow, Colour(0x00000000), shadow.translated(radius, 0), true);
++    shade.addColour(0.55, Colour(0x99000000));
++    shade.addColour(0.84, Colour(0x2e000000));
++    g.setGradientFill(shade);
++    g.fillEllipse(disc(shadow, radius));
++    g.setColour(Colour(0xd8000000));
++    g.fillEllipse(disc(foot, 1.035f * rFull));
++
++    const int flutes = kind == 'c' ? 18 : 14;
++    float pitch = juce::MathConstants<float>::twoPi / (float)flutes;
++    float phase = Rng(seed).next() * pitch;
++    auto rim = [&](float angle, float r) { return top + Point(std::cos(angle), std::sin(angle)) * (r * rFull); };
++    g.setGradientFill(juce::ColourGradient(Colour(0xff3c3d41), foot.translated(-rFull, 0),
++                                          Colour(0xff060609), foot.translated(rFull, 0), false));
++    g.fillEllipse(disc(foot, rFull));
++    for (int i = 0; i < flutes; ++i) {
++        float a = phase + (float)i * pitch;
++        Point n(std::cos(a), std::sin(a));
++        float exposure = juce::jmax(0.0f, n.x * LIGHT.x + n.y * LIGHT.y);
++        if (n.y > 0) {
++            auto edge = foot + n * rFull;
++            g.setColour(Colour(0xff08090b));
++            g.drawLine({ rim(a, 0.92f), edge }, rFull * 0.11f);
++            g.setColour(Colour(0x357a8692));
++            g.drawLine({ rim(a, 0.92f), edge }, rFull * 0.028f);
+         }
+-        cr = v; cg = v * 1.005f; cb = v * 1.02f;
+-    });
++        juce::Path flute;
++        flute.startNewSubPath(top);
++        flute.lineTo(rim(a - pitch * 0.52f, 0.93f));
++        flute.quadraticTo(rim(a, 1.04f), rim(a + pitch * 0.52f, 0.93f));
++        flute.closeSubPath();
++        juce::ColourGradient reflection(Colour(0xff06070a), rim(a - pitch * 0.5f, 0.96f),
++                                        Colour(0xff090a0d), rim(a + pitch * 0.5f, 0.96f), false);
++        reflection.addColour(0.36, Colour(0xff29292d).interpolatedWith(Colour(0xff9fa4ab), exposure * exposure));
++        reflection.addColour(0.64, Colour(0xff141419));
++        g.setGradientFill(reflection);
++        g.fillPath(flute);
++    }
++    auto axis = LIGHT * (rFull * 0.86f);
++    juce::ColourGradient ring(Colour(0xff747679), top + axis, Colour(0xff040507), top - axis, false);
++    ring.addColour(0.09, Colour(0xff26272b));
++    ring.addColour(0.35, Colour(0xff101014));
++    g.setGradientFill(ring);
++    g.fillEllipse(disc(top, rFull * 0.854f));
++    drawCap(g, top, rFull * (kind == 'c' ? 0.74f : kind == 's' ? 0.42f : 0.8f), use);
++    return result;
+ }
+ 
+ Image jack(float rr, juce::uint32 seed)
+ {
+-    /* a chrome hex nut on a threaded bushing, the deep hole in it */
+-    Rng R(seed);
+-    const float rot = R.next() * juce::MathConstants<float>::pi / 3.0f;
++    Rng random(seed);
++    const float rot = random.next() * juce::MathConstants<float>::pi / 3.0f;
+     const int pad = (int)(rr * 0.6f);
+     const int S = (int)(2.0f * rr + 2.0f * (float)pad);
+-    return lit(S, [&](float dx, float dy, float &cr, float &cg, float &cb, float &body, float &sh) {
+-        const float sixth = juce::MathConstants<float>::pi / 3.0f;
+-        float d = std::hypot(dx, dy), th = std::atan2(dy, dx);
+-        float rel = th - rot;
+-        rel -= std::floor(rel / sixth) * sixth;
+-        float hexd = d * std::cos(rel - sixth * 0.5f);
+-        float face = std::floor((th - rot) / sixth);
+-        float fa = rot + face * sixth + sixth * 0.5f;
+-        float bev = smoothstep(0.78f, 0.95f, hexd / rr);
+-        V3 n = nrm(std::cos(fa) * bev * 0.9f, std::sin(fa) * bev * 0.9f, 1.0f);
+-        float diff = juce::jmax(0.0f, dot3(n, LMP)), hh = juce::jmax(0.0f, dot3(n, HV));
+-        float v = 0.38f + 0.25f * diff + 0.7f * std::pow(hh, 30.0f) + envRefl(n) * 0.12f;
+-        if (d <= rr * 0.55f) v = 0.35f + 0.25f * juce::jlimit(-1.0f, 1.0f, -(dx * LMP.x + dy * LMP.y) / (rr * 0.55f)) + 0.08f * std::sin(d * 2.2f * 25.0f / rr);
+-        if (d <= rr * 0.36f) v = 0.02f + 0.06f * clamp01((dx * LMP.x + dy * LMP.y) / (rr * 0.36f));
+-        cr = v; cg = v * 1.005f; cb = v * 1.02f;
+-        body = hexd <= rr * 0.95f ? 1.0f : 0.0f;
+-        float sd = std::hypot(dx - rr * 0.12f, dy - rr * 0.2f);
+-        sh = std::pow(clamp01(1.0f - (sd - rr * 0.85f) / (rr * 0.4f)), 1.5f) * 0.5f;
+-    });
+-}
++    Image result(Image::ARGB, S, S, true);
++    juce::Graphics g(result);
++    auto c = result.getBounds().toFloat().getCentre();
++    auto shadow = c - LIGHT * (rr * 0.22f);
++    juce::ColourGradient shade(Colour(0xee000000), shadow, Colour(0x00000000), shadow.translated(rr * 1.3f, 0), true);
++    shade.addColour(0.65, Colour(0x99000000));
++    g.setGradientFill(shade);
++    g.fillEllipse(disc(shadow, rr * 1.3f));
+ 
+-/* a grain per pixel, -1..1 (the same for the same pixel and seed) */
+-static float grain(float x, float y, juce::uint32 seed)
+-{
+-    juce::uint32 h = (juce::uint32)(int)std::floor(x) * 73856093u ^ (juce::uint32)(int)std::floor(y) * 19349663u ^ seed * 83492791u;
+-    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+-    return (float)(h & 0xffffu) / 32767.5f - 1.0f;
++    juce::Path nut;
++    nut.addPolygon(c, 6, rr * 1.097f, rot + juce::MathConstants<float>::halfPi);
++    g.setGradientFill(chrome(c, rr));
++    g.fillPath(nut);
++    g.setColour(Colour(0x99090c12));
++    g.strokePath(nut, juce::PathStrokeType(rr * 0.055f));
++    juce::Path face;
++    face.addPolygon(c, 6, rr * 0.94f, rot + juce::MathConstants<float>::halfPi);
++    g.setGradientFill(juce::ColourGradient(Colour(0xfff5f6fb), c + LIGHT * rr, Colour(0xff777d87), c - LIGHT * rr, false));
++    g.fillPath(face);
++    g.setColour(Colour(0xff30343d));
++    g.fillEllipse(disc(c, rr * 0.60f));
++    g.setGradientFill(chrome(c, -rr * 0.55f));
++    g.fillEllipse(disc(c, rr * 0.55f));
++    g.setColour(Colour(0xff07080b));
++    g.fillEllipse(disc(c, rr * 0.36f));
++    return result;
+ }
+ 
+ Image button(float w, bool lit, juce::uint32 seed)
+ {
+-    Rng R(seed);
+-    const float age = 0.9f + 0.12f * R.next();   /* (each cap a little differently worn) */
+-    /* eight years of use (7.12.): the rubber's grain, the middle polished smooth where the finger lands (a little
+-     * off centre, each cap elsewhere), grime in the edge's crease, the colour a touch faded on some */
+-    const float px = (R.next() - 0.5f) * w * 0.18f, py = (R.next() - 0.5f) * w * 0.18f, grime = 0.6f + 0.6f * R.next();
+-    const float fade = 0.9f + 0.1f * R.next();
+     const int pad = (int)(w * 0.35f);
+     const int S = (int)(w + 2.0f * (float)pad);
+-    const float hw = w * 0.5f, rr = w * 0.16f;
+-    return pixels(S, [&](float dx, float dy, float &cr, float &cg, float &cb, float &a) {
+-        auto sdfAt = [&](float x, float y) {
+-            float qx = std::abs(x) - (hw - rr), qy = std::abs(y) - (hw - rr);
+-            return std::hypot(juce::jmax(qx, 0.0f), juce::jmax(qy, 0.0f)) + juce::jmin(juce::jmax(qx, qy), 0.0f) - rr;
+-        };
+-        float sdf = sdfAt(dx, dy), ssdf = sdfAt(dx - w * 0.08f, dy - w * 0.12f);
+-        float sh = std::pow(clamp01(1.0f - ssdf / (w * 0.15f)), 2.0f) * 0.67f;
+-        float k = lit ? 1.0f : 0.55f * age;
+-        float dd = std::hypot(dx, dy) / hw;
+-        float shade = 1.0f + 0.18f * clampf(-(dx * LX + dy * LY) / hw, -1, 1);
+-        float dimple = 1.0f - 0.12f * std::exp(-(std::pow(dx - LX * hw * 0.1f, 2.0f) + std::pow(dy - LY * hw * 0.1f, 2.0f)) / std::pow(hw * 0.45f, 2.0f)) * ((dx * LX + dy * LY) < 0 ? 1.0f : 0.0f);
+-        float edge = clamp01(-sdf / (w * 0.07f));
+-        float s = shade * dimple * (0.72f + 0.28f * edge);
+-        s *= 1.0f + 0.05f * grain(dx, dy, seed) + 0.03f * grain(dx * 0.35f, dy * 0.35f, seed + 7u);
+-        float crease = clamp01(1.0f - (-sdf) / (w * 0.10f)) * clamp01(-sdf / (w * 0.02f));
+-        s *= 1.0f - 0.22f * grime * crease;
+-        float polish = std::exp(-(std::pow(dx - px, 2.0f) + std::pow(dy - py, 2.0f)) / std::pow(hw * 0.42f, 2.0f)) * clamp01(-sdf / (w * 0.08f));
+-        cr = 40.0f * k * s * fade + 60.0f * k * (1.0f - fade); cg = 225.0f * k * s * fade; cb = 235.0f * k * s * fade;
+-        cr += 26.0f * polish * age; cg += 30.0f * polish * age; cb += 30.0f * polish * age;
+-        if (lit) {
+-            float h = 255.0f * 0.15f * std::exp(-std::pow(dd / 0.55f, 2.0f));
+-            cr = cr * 0.85f + h; cg = cg * 0.85f + h; cb = cb * 0.85f + h;
+-        }
+-        float cov = clamp01(0.5f - sdf);
+-        cr *= cov; cg *= cov; cb *= cov;
+-        a = juce::jmax(sh * (1.0f - cov), cov);
+-        if (a > 0.0f) { cr /= a; cg /= a; cb /= a; }
+-    });
++    Image result(Image::ARGB, S, S, true);
++    juce::Graphics g(result);
++    auto c = result.getBounds().toFloat().getCentre();
++    auto body = disc(c, w * 0.5f);
++    for (int i = 0; i < 8; ++i) {
++        g.setColour(Colour(0x25000000));
++        g.fillRoundedRectangle(body.translated(w * 0.07f, w * 0.11f).expanded(w * (float)i * 0.017f), w * 0.18f);
++    }
++    auto axis = LIGHT * (0.54f * w);
++    juce::ColourGradient edge(Colour(lit ? 0xffe2ffff : 0xff69bbc2), c + axis,
++                              Colour(lit ? 0xff0a828a : 0xff043535), c - axis, false);
++    edge.addColour(0.42, Colour(lit ? 0xff56e7f1 : 0xff217881));
++    g.setGradientFill(edge);
++    g.fillRoundedRectangle(body, w * 0.16f);
++    Rng random(seed);
++    auto centre = c.translated(random.bi() * w * 0.034f, -w * 0.06f);
++    g.setGradientFill(juce::ColourGradient(Colour(lit ? 0xffbaffff : 0xff349ba6), centre,
++                                           Colour(lit ? 0xff11c6d2 : 0xff095961), c - axis, true));
++    g.fillRoundedRectangle(body.reduced(w * 0.059f), w * 0.115f);
++    g.setColour(Colour(lit ? 0x99ffffff : 0x44ffffff));
++    g.drawHorizontalLine((int)(body.getY() + w * 0.08f), c.x - w * 0.32f, c.x + w * 0.32f);
++    return result;
+ }
+ 
+ Image led(float r, bool on)
+ {
+     const int pad = (int)(r * 0.6f) + 1;
+     const int S = (int)(2.0f * r * 1.35f + 2.0f * (float)pad);
+-    return pixels(S, [&](float dx, float dy, float &cr, float &cg, float &cb, float &a) {
+-        float d = std::hypot(dx, dy);
+-        float v = 25.0f + 20.0f * clampf(-(dx + dy) / (r * 1.4f), -1, 1);
+-        cr = cg = cb = v;
+-        if (d < r) {
+-            float k = on ? 1.0f : 0.25f;
+-            float hl = std::exp(-(std::pow(dx + r * 0.35f, 2.0f) + std::pow(dy + r * 0.4f, 2.0f)) / std::pow(r * 0.35f, 2.0f)) * 200.0f;
+-            float m = 0.7f + 0.3f * (1.0f - d / r);
+-            cr = 40.0f * k * m + hl; cg = 225.0f * k * m + hl; cb = 235.0f * k * m + hl;
+-        }
+-        a = clamp01((r * 1.35f + 0.7f - d) / 1.4f);
+-    });
++    Image result(Image::ARGB, S, S, true);
++    juce::Graphics g(result);
++    auto c = result.getBounds().toFloat().getCentre();
++    auto axis = LIGHT * r;
++    g.setGradientFill(juce::ColourGradient(Colour(0xff030507), c + axis, Colour(0xff535969), c - axis, false));
++    g.fillEllipse(disc(c, r * 1.35f));
++    juce::ColourGradient lens(Colour(on ? 0xffedffff : 0xff34616a), c + axis * 0.3f,
++                              Colour(on ? 0xff078e97 : 0xff032429), c - axis, true);
++    lens.addColour(0.51, Colour(on ? 0xff24ebf6 : 0xff0c4449));
++    g.setGradientFill(lens);
++    g.fillEllipse(disc(c, r));
++    g.setColour(Colour(0xe0ffffff));
++    g.fillEllipse(disc(c + axis * 0.5f, r * 0.24f));
++    return result;
+ }
+ 
+ Image glow(float r, float strength)
+ {
+     const int S = (int)(r * 6.0f);
+-    return pixels(S, [&](float dx, float dy, float &cr, float &cg, float &cb, float &a) {
+-        float d = std::hypot(dx, dy);
+-        cr = 40.0f; cg = 225.0f; cb = 235.0f;
+-        a = std::exp(-std::pow(d / (r * 1.6f), 2.0f)) * strength;
+-    });
++    Image result(Image::ARGB, S, S, true);
++    juce::Graphics g(result);
++    auto c = result.getBounds().toFloat().getCentre();
++    Colour cyan(0xff28e1eb);
++    juce::ColourGradient bloom(cyan.withAlpha(strength), c, cyan.withAlpha(0.0f), c.translated(3 * r, 0), true);
++    bloom.addColour(0.3, cyan.withAlpha(0.728f * strength));
++    bloom.addColour(0.6, cyan.withAlpha(0.282f * strength));
++    bloom.addColour(0.85, cyan.withAlpha(0.079f * strength));
++    g.setGradientFill(bloom);
++    g.fillEllipse(disc(c, 3 * r));
++    return result;
+ }
+ 
+-Image hub(float R0, float unitPx)
++Image hub(float r, float unitPx)
+ {
+-    const int S = (int)(R0 * 2.4f);
+-    return pixels(S, [&](float dx, float dy, float &cr, float &cg, float &cb, float &a) {
+-        float d = std::hypot(dx, dy);
+-        float sdf = d - R0 * 0.52f;
+-        for (int k = 0; k < 6; k++) {
+-            float an = (float)k * 1.0471976f + 1.5707963f;
+-            float cx = R0 * 0.66f * std::cos(an), cy = R0 * 0.66f * std::sin(an);
+-            sdf = juce::jmin(sdf, std::hypot(dx - cx, dy - cy) - R0 * 0.30f);
++    const int S = (int)(r * 2.4f);
++    Image result(Image::ARGB, S, S, true);
++    juce::Graphics g(result);
++    auto c = result.getBounds().toFloat().getCentre();
++    for (int pass = 0; pass < 3; ++pass) {
++        juce::Path body;
++        float inset = (float)pass * 1.7f * unitPx;
++        body.addEllipse(disc(c, 0.52f * r - inset));
++        for (int k = 0; k < 6; ++k) {
++            float a = (float)k * 1.0471976f + 1.5707963f;
++            body.addEllipse(disc(c + Point(std::cos(a), std::sin(a)) * (r * 0.66f), 0.30f * r - inset));
+         }
+-        float lit = clampf(-(dx * LX + dy * LY) / R0, -1, 1);
+-        const float px = unitPx;   /* (pixels a unit) */
+-        float rim = std::exp(-std::pow((sdf + 2.5f * px) / (1.6f * px), 2.0f));
+-        float v = 34.0f + 18.0f * lit + 120.0f * rim * (0.5f + 0.5f * lit);
+-        cr = v; cg = v; cb = v * 1.05f;
+-        a = clamp01(-sdf * 2.0f / (px * 2.0f) + 0.5f);
+-    });
++        g.setGradientFill(juce::ColourGradient(Colour(pass == 1 ? 0xff494a50 : 0xff121216), c + LIGHT * r,
++                                              Colour(pass == 1 ? 0xffb2b2b8 : 0xff353539), c - LIGHT * r, false));
++        g.fillPath(body);
++    }
++    return result;
+ }
+ 
+ void drawCentred(juce::Graphics &g, const Image &img, float x, float y, float d, float opacity)
+diff --git a/src/Art.h b/src/Art.h
+index ce8330f..02705ee 100644
+--- a/src/Art.h
++++ b/src/Art.h
+@@ -37,7 +37,6 @@ struct Cache
+ juce::Image knob(float rPx, char kind, juce::uint32 seed, float use = 0.3f);   /* use: how much it was turned over the years (0..1) */
+ float knobLift(float r);
+ juce::Point<float> knobTop(float r, juce::uint32 seed);   /* the top's centre, from the element's centre (as drawn) */
+-juce::Image toggle(float pxPerUnit, float pos, juce::uint32 seed);   /* a whole toggle (nut, lever, shadow) at a position -1..1 */   /* how much higher its top is drawn than its foot (the knob's height, seen a little from the front) */   /* kind: 'k' knob, 'c' the big CUTOFF, 's' a pointer knob */
+ juce::Image jack(float rPx, juce::uint32 seed);
+ juce::Image button(float wPx, bool lit, juce::uint32 seed);
+ juce::Image led(float rPx, bool on);
+diff --git a/src/PluginEditor.cpp b/src/PluginEditor.cpp
+index b49a440..da135aa 100644
+--- a/src/PluginEditor.cpp
++++ b/src/PluginEditor.cpp
+@@ -5,7 +5,6 @@
+ #include "SwtdPresets.h"
+ #include "PatchFolderIO.h"
+ #include "Toggle3D.h"
+-#include "BinaryData.h"
+ #include <cmath>
+ 
+ using namespace mz_layout;
+@@ -94,16 +93,90 @@ float buttonRoom(const mz_layout::Element &e, float most)
+     }
+     return room;
+ }
+-} // namespace
++// Plate measurements, illumination and ink passes follow tools/make_panel.py and tools/make_logo.py.
++void paintPlate(juce::Graphics &g, juce::Rectangle<float> area)
++{
++    juce::Graphics::ScopedSaveState saved(g);
++    auto a = area.getTopLeft(), b = area.getBottomRight();
++    g.setGradientFill(juce::ColourGradient(Colour(0xff414245), a, Colour(0xff36373a), b, false));
++    g.fillRect(area);
++    auto light = area.getRelativePoint(0.3f, 0.05f);
++    juce::ColourGradient lamp(Colour(0x09ffffff), light, Colour(0x00ffffff),
++                              light.translated(area.getWidth() * 0.72f, 0.0f), true);
++    lamp.addColour(0.55, Colour(0x03ffffff));
++    g.setGradientFill(lamp);
++    g.fillRect(area);
++    g.setColour(Colour(0x45000000));
++    g.drawRect(area, 2.6f);
++    g.setColour(Colour(0x26ffffff));
++    g.fillRect(area.withHeight(2.0f));
++    g.setColour(Colour(0x18ffffff));
++    g.fillRect(area.withWidth(2.0f));
+ 
+-namespace mzp {
++    juce::Random noise(42);
++    for (int i = 0; i < 670; ++i) {
++        auto p = area.reduced(8.0f).getRelativePoint(noise.nextFloat(), noise.nextFloat());
++        float size = 0.5f + 1.6f * noise.nextFloat();
++        g.setColour(Colour(0xffb6b6b0).withAlpha(0.07f + 0.19f * noise.nextFloat()));
++        g.fillEllipse(p.x, p.y, size, size * 0.8f);
++        if (i % 19 == 0) {
++            juce::Path lint;
++            lint.startNewSubPath(p);
++            lint.quadraticTo(p.translated(3, -1), p.translated(6, 2));
++            g.strokePath(lint, juce::PathStrokeType(0.44f));
++        }
++    }
++    float scratch = a.x + area.getWidth() * 0.62f;
++    g.setColour(Colour(0x88787876));
++    g.drawLine(scratch, b.y - 8, scratch + 26, b.y - 11, 0.8f);
++    juce::Path chip;
++    chip.addTriangle(b, b.translated(0, -7), b.translated(-9, 0));
++    g.setColour(Colour(0xff1e1e20));
++    g.fillPath(chip);
++}
++
++void paintName(juce::Graphics &g, juce::Point<float> origin, const art::Fonts &fonts)
++{
++    juce::Graphics::ScopedSaveState saved(g);
++    g.addTransform(juce::AffineTransform::translation(origin.x, origin.y));
++    juce::GlyphArrangement title;
++    title.addLineOfText(fonts.labelFont(80), "SYMP Milieu", 0, 0);
++    juce::Path outline;
++    title.createPath(outline);
++    outline.applyTransform(outline.getTransformToScaleToFit(26, 23, 408, 67, false));
++    const Colour cyan(0xff40acd0), red(0xfff04a3e);
++    {
++        juce::Graphics::ScopedSaveState hatch(g);
++        g.reduceClipRegion(outline);
++        juce::Random rng(5);
++        for (float x = 20; x < 440; x += 5 + rng.nextFloat() * 6) {
++            g.setColour((rng.nextBool() ? red : cyan).withAlpha(0.45f));
++            g.drawLine(x, 16, x + rng.nextFloat() * 10 - 5, 92, 0.35f);
++        }
++        g.setColour(cyan.withAlpha(0.35f));
++        for (float y = 28; y < 90; y += 13) g.drawLine(0, y, 460, y + 1, 0.3f);
++    }
++    g.setColour(Colour(0xffe2e4e6));
++    g.strokePath(outline, juce::PathStrokeType(0.86f));
++    for (float shift : { -0.75f, 0.75f }) {
++        g.setColour(shift < 0 ? cyan : red);
++        g.strokePath(outline, juce::PathStrokeType(0.52f), juce::AffineTransform::translation(shift, shift));
++    }
++}
+ 
+-UiResources::UiResources()
++void paintMaker(juce::Graphics &g, juce::Point<float> origin, const art::Fonts &fonts)
+ {
+-    plate = juce::ImageCache::getFromMemory(BinaryData::plate_jpg, BinaryData::plate_jpgSize);
+-    logo = juce::ImageCache::getFromMemory(BinaryData::logo_png, BinaryData::logo_pngSize);
+-    maker = juce::ImageCache::getFromMemory(BinaryData::swtdr34mz_png, BinaryData::swtdr34mz_pngSize);
++    juce::GlyphArrangement stamp;
++    stamp.addLineOfText(fonts.headingFont(24).withExtraKerningFactor(0.12f), "SYMP", 0, 0);
++    juce::Path mark;
++    stamp.createPath(mark);
++    mark.applyTransform(juce::AffineTransform::shear(-0.16f, 0.0f));
++    g.setColour(Colour(0xebffffff));
++    g.fillPath(mark, mark.getTransformToScaleToFit(origin.x, origin.y, 100.0f, 20.0f, false));
+ }
++} // namespace
++
++namespace mzp {
+ UiResources::~UiResources() { cache.images.clear(); }
+ 
+ /* ------------------------------------------------------------------------------------------------ a part --- */
+@@ -325,7 +398,7 @@ public:
+     void paint(juce::Graphics &g) override
+     {
+         int n = opts.size(), i = index();
+-        /* the traced chrome toggle of SOLARIUM-23A / HEXENKESSEL (Toggle3D.cpp), thrown toward its position's name */
++        /* the vector chrome toggle (Toggle3D.cpp), thrown toward its position's name */
+         juce::Point<float> c(cx - (float)getX(), cy - (float)getY());
+         const float u = 1.55f;   /* (panel units a toggle unit: as large as on SOLARIUM-23A) */
+         float d = density(g);
+@@ -1171,10 +1244,7 @@ public:
+         auto &res = panel.res;
+         auto b = getLocalBounds().toFloat();
+         /* the plate itself (its texture), a little darker: a studio's desk */
+-        auto src = juce::Rectangle<float>(PLATE_X0, PLATE_Y0, b.getWidth(), b.getHeight());
+-        float sc = (float)res.plate.getWidth() / W;
+-        g.setOpacity(1.0f);
+-        g.drawImage(res.plate.getClippedImage((src * sc).toNearestInt()), b);
++        paintPlate(g, b);
+         g.setColour(Colour(0x40000000));
+         g.fillRect(b);
+         for (auto &f : frames) {
+@@ -1441,10 +1511,11 @@ void Panel::paintFace(juce::Graphics &g, float d, juce::Rectangle<float> clip)
+ {
+     using namespace art;
+     /* the case, the plate, its dust */
+-    float ps = W / (float)res.plate.getWidth();
+     g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+-    g.setOpacity(1.0f);
+-    g.drawImageTransformed(res.plate, juce::AffineTransform::scale(ps));
++    g.setGradientFill(juce::ColourGradient(Colour(0xff19191a), W * 0.28f, -H * 0.1f,
++                                          Colour(0xff101011), W * 0.83f, H * 0.5f, true));
++    g.fillRect(0.0f, 0.0f, W, H);
++    paintPlate(g, { PLATE_X0, PLATE_Y0, PLATE_X1 - PLATE_X0, PLATE_Y1 - PLATE_Y0 });
+     auto &fonts = res.fonts;
+     auto fT = fonts.headingFont(11.5f * PRINT);
+     /* the modules' frames, names and dividers */
+@@ -1679,7 +1750,7 @@ void Panel::paintPerformanceStatic(juce::Graphics &g, float d)
+     auto &fonts = res.fonts;
+     /* the logo (tools/make_logo.py: ink outlines off register, coloured linework, hair) */
+     g.setOpacity(1.0f);
+-    g.drawImage(res.logo, juce::Rectangle<float>(cx - 230.0f, y0 + 4.0f, 460.0f, 104.0f), juce::RectanglePlacement::stretchToFit);
++    paintName(g, { cx - 230.0f, y0 + 4.0f }, fonts);
+     textAt(g, cx, y0 + 112.0f, "SEMI-MODULAR PARA / POLY SYNTHESIZER", fonts.subFont(13.0f), TXT);
+     g.setColour(LINE.withAlpha(0.78f));
+     g.drawLine(x0 + 20.0f, y0 + 132.0f, x1 - 20.0f, y0 + 132.0f, 1.0f);
+@@ -1695,12 +1766,7 @@ void Panel::paintPerformanceStatic(juce::Graphics &g, float d)
+     sub(x0 + 22.0f, y0 + 262.0f, x0 + 405.0f, y0 + 372.0f, "VOICES");
+     sub(x0 + 22.0f, y0 + 392.0f, x0 + 405.0f, y0 + 488.0f, "LOW SPLIT");
+     /* the maker: the SWTDR34MZ logo, printed like the rest (a little off-white, not glowing) */
+-    {
+-        float lw = 170.0f, lh = lw * (float)res.maker.getHeight() / (float)juce::jmax(1, res.maker.getWidth());
+-        g.setOpacity(0.92f);
+-        g.drawImage(res.maker, juce::Rectangle<float>(x0 + 22.0f, y1 - 20.0f - lh * 0.5f, lw, lh), juce::RectanglePlacement::stretchToFit);
+-        g.setOpacity(1.0f);
+-    }
++    paintMaker(g, { x0 + 22.0f, y1 - 20.0f - 85.0f * 88.0f / 720.0f }, fonts);
+ }
+ 
+ } // namespace mzp
+diff --git a/src/PluginEditor.h b/src/PluginEditor.h
+index bfd931e..1b75eb4 100644
+--- a/src/PluginEditor.h
++++ b/src/PluginEditor.h
+@@ -19,11 +19,9 @@ namespace mzp {
+ 
+ struct UiResources
+ {
+-    UiResources();
+     ~UiResources();
+     mz_art::Fonts fonts;
+     mz_art::Cache cache;
+-    juce::Image plate, logo, maker;   /* maker: the SWTDR34MZ logo */
+ };
+ 
+ class Panel;
+diff --git a/src/Toggle3D.cpp b/src/Toggle3D.cpp
+index 4b6fcb3..6b45791 100644
+--- a/src/Toggle3D.cpp
++++ b/src/Toggle3D.cpp
+@@ -1,299 +1,27 @@
+ /* SPDX-License-Identifier: MPL-2.0
+  * Copyright (C) 2026 swtdr34mz (MATRATZE) */
+-/* The toggle switches of HEXENKESSEL / SOLARIUM-23A (src/ui/Look.cpp, namespace tg), unchanged but for one thing:
+- * MATRATZE's levers are thrown left and right (their positions are printed side by side). */
+ #include "Toggle3D.h"
++#include "Art.h"
+ #include <cmath>
+-#include <functional>
+-#include <thread>
+-#include <vector>
+-#include <algorithm>
+ 
+-/* ------------------------------------------------------------------------------- the toggles --- */
+-/* The toggle switches of HEXENKESSEL (1.9.2): traced, not drawn - a washer, a hex nut with its corners turned off, a
+-   threaded bushing and a polished chrome bat, each a distance field; the switch marched pixel by pixel (four rays a
+-   pixel), lit by a soft box and mirroring a room with windows, its soft shadow on the panel. */
+-namespace tg
+-{
+-struct V3 {
+-    float x, y, z;
+-};
+-inline V3 norm3(V3 v)
+-{
+-    float l = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+-    return l > 0.0f ? V3{v.x / l, v.y / l, v.z / l} : V3{0, 0, 1};
+-}
+-inline float dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+-inline float clamp01(float x) { return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x; }
+-inline float smooth(float a, float b, float x)
+-{
+-    float t = clamp01((x - a) / (b - a));
+-    return t * t * (3.0f - 2.0f * t);
+-}
+-const V3 L = norm3({-0.55f, -0.75f, 0.95f});          /* the key light, from the upper left */
+-const V3 H = norm3({L.x, L.y, L.z + 1.0f});           /* (halfway to the eye, straight above) */
+-const V3 LAMP = norm3({0.62f, -0.5f, 0.75f});         /* the lamp, upper right */
+-inline void put(juce::Image::BitmapData &bd, int x, int y, float r, float g, float b, float a)
+-{
+-    bd.setPixelColour(x, y, juce::Colour::fromFloatRGBA(clamp01(r), clamp01(g), clamp01(b), clamp01(a)));
+-}
+-/* the rows shared out over the cores */
+-void tgRows(int rows, const std::function<void(int)> &row)
+-{
+-    const int cores = juce::jlimit(1, 16, (int)std::thread::hardware_concurrency());
+-    if (rows < 16 || cores == 1) {
+-        for (int y = 0; y < rows; ++y)
+-            row(y);
+-        return;
+-    }
+-    std::vector<std::thread> th;
+-    for (int k = 0; k < cores; ++k)
+-        th.emplace_back([&, k] {
+-            for (int y = rows * k / cores; y < rows * (k + 1) / cores; ++y)
+-                row(y);
+-        });
+-    for (auto &t : th)
+-        t.join();
+-}
+-struct TgScene {
+-    V3 a, b;          /* the lever's base and tip */
+-    float nutRot = 0.0f;
+-    V3 panel{0.45f, 0.33f, 0.06f};
+-};
+-inline V3 v3(float x, float y, float z) { return {x, y, z}; }
+-inline V3 sub3(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+-inline V3 add3(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+-inline V3 mul3(V3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+-inline float len3(V3 a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
+-inline float len2(float x, float y) { return std::sqrt(x * x + y * y); }
+-/* a hexagon (2D, apothem r) */
+-inline float sdHex(float px, float py, float r)
+-{
+-    const float kx = -0.866025404f, ky = 0.5f, kz = 0.577350269f;
+-    px = std::fabs(px), py = std::fabs(py);
+-    float d = 2.0f * std::min(kx * px + ky * py, 0.0f);
+-    px -= d * kx, py -= d * ky;
+-    px -= juce::jlimit(-kz * r, kz * r, px);
+-    py -= r;
+-    return len2(px, py) * (py > 0.0f ? 1.0f : -1.0f);
+-}
+-/* a cone with rounded ends between a (radius r1) and b (radius r2) */
+-inline float sdRoundCone(V3 p, V3 a, V3 b, float r1, float r2)
+-{
+-    V3 ba = sub3(b, a);
+-    float l2 = dot3(ba, ba), rr = r1 - r2, a2 = l2 - rr * rr, il2 = 1.0f / l2;
+-    V3 pa = sub3(p, a);
+-    float y = dot3(pa, ba), z = y - l2;
+-    V3 xv = sub3(mul3(pa, l2), mul3(ba, y));
+-    float x2 = dot3(xv, xv), y2 = y * y * l2, z2 = z * z * l2;
+-    float k = (rr > 0 ? 1.0f : -1.0f) * rr * rr * x2;
+-    if ((z > 0 ? 1.0f : -1.0f) * a2 * z2 > k)
+-        return std::sqrt(x2 + z2) * il2 - r2;
+-    if ((y > 0 ? 1.0f : -1.0f) * a2 * y2 < k)
+-        return std::sqrt(x2 + y2) * il2 - r1;
+-    return (std::sqrt(x2 * a2 * il2) + y * rr) * il2 - r1;
+-}
+-/* an upright cylinder from z0 to z1, its edges rounded by e */
+-inline float sdCyl(V3 p, float r, float z0, float z1, float e)
+-{
+-    float dx = len2(p.x, p.y) - (r - e), dz = std::fabs(p.z - (z0 + z1) * 0.5f) - ((z1 - z0) * 0.5f - e);
+-    return std::min(std::max(dx, dz), 0.0f) + len2(std::max(dx, 0.0f), std::max(dz, 0.0f)) - e;
+-}
+-constexpr float NUT_Z0 = 0.5f, NUT_Z1 = 3.1f, BUSH_Z1 = 6.0f;
+-/* the scene: its distance, and which part (1 washer, 2 nut, 3 bushing, 4 lever) */
+-inline float tgMap(const TgScene &s, V3 p, int &id)
+-{
+-    float best = 1e9f;
+-    /* the washer */
+-    float dw = sdCyl(p, 7.7f, 0.0f, NUT_Z0, 0.15f);
+-    if (dw < best)
+-        best = dw, id = 1;
+-    /* the nut: a hexagon, its top corners turned off round */
+-    float cr = std::cos(s.nutRot), sr = std::sin(s.nutRot);
+-    float hx = p.x * cr - p.y * sr, hy = p.x * sr + p.y * cr;
+-    float dh = sdHex(hx, hy, 6.4f);
+-    float dz = std::fabs(p.z - (NUT_Z0 + NUT_Z1) * 0.5f) - (NUT_Z1 - NUT_Z0) * 0.5f;
+-    float dn = std::max(dh, dz);
+-    float turned = len2(p.x, p.y) + (p.z - NUT_Z1 + 0.6f) * 1.1f - 7.35f;     /* (the chamfer: a cone, the corners only) */
+-    dn = std::max(dn, turned);
+-    if (dn < best)
+-        best = dn, id = 2;
+-    /* the bushing: threads round it, a turned rim on top */
+-    if (p.z > NUT_Z1 - 0.5f) {
+-        float thread = 0.22f * std::fabs(std::sin((p.z + std::atan2(p.y, p.x) * 0.09f) * 9.0f));
+-        float db = sdCyl(p, 4.3f - thread, NUT_Z1 - 0.5f, BUSH_Z1, 0.35f);
+-        if (db < best)
+-            best = db, id = 3;
+-    }
+-    /* the lever: a collar in the bushing, then the bat - thin at its foot, full at its rounded head */
+-    float dl = std::min(sdRoundCone(p, s.a, add3(s.a, mul3(sub3(s.b, s.a), 0.10f)), 2.35f, 2.2f),
+-                        sdRoundCone(p, add3(s.a, mul3(sub3(s.b, s.a), 0.08f)), s.b, 1.25f, 1.95f));
+-    if (dl < best)
+-        best = dl, id = 4;
+-    return best;
+-}
+-inline float tgDist(const TgScene &s, V3 p)
+-{
+-    int id;
+-    return tgMap(s, p, id);
+-}
+-inline V3 tgNormal(const TgScene &s, V3 p)
+-{
+-    const float e = 0.02f;
+-    return norm3({tgDist(s, add3(p, v3(e, 0, 0))) - tgDist(s, sub3(p, v3(e, 0, 0))),
+-                  tgDist(s, add3(p, v3(0, e, 0))) - tgDist(s, sub3(p, v3(0, e, 0))),
+-                  tgDist(s, add3(p, v3(0, 0, e))) - tgDist(s, sub3(p, v3(0, 0, e)))});
+-}
+-/* a soft shadow towards a light */
+-inline float tgShadow(const TgScene &s, V3 p, V3 l)
+-{
+-    float res = 1.0f, t = 0.05f;
+-    for (int i = 0; i < 40 && t < 30.0f; ++i) {
+-        float h = tgDist(s, add3(p, mul3(l, t)));
+-        res = std::min(res, 7.0f * h / t);
+-        if (res < 0.01f)
+-            return 0.0f;
+-        t += juce::jlimit(0.08f, 1.2f, h);
+-    }
+-    return clamp01(res);
+-}
+-/* the room the chrome reflects: the key light's soft box upper left, the lamp upper right, a window strip, the
+- * ceiling's dim grey; below the horizon the panel's colour */
+-inline V3 tgEnv(const TgScene &s, V3 r)
+-{
+-    /* the room, as chrome shows it: mostly dark, with bright things in it. Below the horizon the panel (its colour,
+-     * darkened in the metal); round the horizon the walls - dark, with a big window upper left and a smaller one to
+-     * the right; above, a large soft box over the desk and the lamp. Hard, bright edges against the dark: chrome. */
+-    float az = std::atan2(r.y, r.x);
+-    auto win = [&](float centre, float width, float zlo, float zhi) {
+-        float d = std::fabs(std::remainder(az - centre, 6.2831853f));
+-        return smooth(width, width * 0.8f, d) * smooth(zlo - 0.05f, zlo + 0.02f, r.z) * (1.0f - smooth(zhi - 0.02f, zhi + 0.05f, r.z));
+-    };
+-    if (r.z < 0.0f) {
+-        /* the panel in the metal: dark close by (the switch's own shadow, the grime round it), lighter and more its
+-         * colour further off, towards the horizon */
+-        float far = smooth(-0.9f, -0.05f, r.z);
+-        V3 pc = add3(mul3(s.panel, 0.12f + 0.45f * far), v3(0.05f + 0.1f * far, 0.05f + 0.1f * far, 0.055f + 0.1f * far));
+-        float edge = 0.6f * std::exp(-std::fabs(r.z) * 12.0f) * (0.5f + win(-2.25f, 0.9f, -1.0f, 1.0f));
+-        return add3(pc, v3(edge, edge * 0.97f, edge * 0.9f));
+-    }
+-    float v = 0.30f + 0.12f * clamp01(-std::cos(az + 0.8f)) - 0.12f * r.z;   /* (a lit room: grey walls, lighter towards the key light) */
+-    v += 1.7f * win(-2.25f, 0.55f, 0.02f, 0.55f);                          /* the big window, upper left */
+-    v += 0.9f * win(-0.55f, 0.22f, 0.05f, 0.35f);                          /* a small one, upper right */
+-    v += 0.35f * win(1.6f, 0.9f, 0.0f, 0.18f);                             /* a pale wall behind you */
+-    float box = smooth(0.80f, 0.90f, dot3(r, norm3({-0.25f, -0.3f, 1.0f})));
+-    v += 1.5f * box;                                                       /* the soft box over the desk */
+-    v += 3.0f * smooth(0.975f, 0.992f, dot3(r, LAMP));                     /* the lamp */
+-    return {v * 1.0f, v * 0.99f, v * 1.02f};
+-}
++namespace tg {
+ juce::Image renderToggle(float sc, int position, int positions, int variant, juce::Colour panelUnder, bool sideways)
+ {
+     const float WU = 40.0f, HU = 54.0f;                  /* the picture, in units; the switch at its centre */
+     const int SW = juce::jmax(4, (int)std::ceil(WU * sc)), SH = juce::jmax(4, (int)std::ceil(HU * sc));
+     juce::Image img(juce::Image::ARGB, SW, SH, true);
+-    juce::Image::BitmapData bd(img, juce::Image::BitmapData::writeOnly);
+-    TgScene s;
+-    s.nutRot = 0.13f + 0.37f * (float)variant;
+-    s.panel = {panelUnder.getFloatRed(), panelUnder.getFloatGreen(), panelUnder.getFloatBlue()};
++    juce::Graphics g(img);
++    g.addTransform(juce::AffineTransform::scale(sc));
++    const juce::Point<float> centre(WU * 0.5f, HU * 0.5f - 5.0f);
++    juce::ignoreUnused(panelUnder);
+     /* the lever: up (-y on the panel), down, or (three positions) straight */
+     float lean = positions == 3 ? (position == 0 ? -1.0f : (position == 1 ? 0.0f : 1.0f)) : (position == 0 ? -1.0f : 1.0f);
+     const float th = 0.68f * lean + 0.015f * (float)(variant - 1), len = 17.5f;   /* (SOLARIUM: leaning a little more, both ways readable) */
+-    s.a = v3(0.0f, 0.0f, 5.2f);
+-    s.b = sideways ? add3(s.a, v3(std::sin(th) * len, 0.012f * (float)(variant - 1) * len, std::cos(th) * len))   /* (MATRATZE: thrown left / right) */
+-                   : add3(s.a, v3(0.012f * (float)(variant - 1) * len, std::sin(th) * len, std::cos(th) * len));
+-    /* the view: from above, a little from the front (a point at height h shows h * 0.5 further up) */
+-    const V3 rd = norm3({0.0f, -0.1f, -1.0f});   /* (SOLARIUM: seen more from above, so a lever down shows too) */
+-    const float ZT = 24.0f;
+-    const V3 Ldir = norm3({-0.4f, -0.5f, 1.25f});      /* (the shadows: from the key light, its broad box higher up) */
+-    tgRows(SH, [&](int y) {
+-        for (int x = 0; x < SW; ++x) {
+-            float accR = 0, accG = 0, accB = 0, cov = 0, shA = 0;
+-            for (int sy = 0; sy < 2; ++sy)
+-                for (int sx = 0; sx < 2; ++sx) {
+-                    float px = ((float)x + 0.25f + 0.5f * (float)sx) / sc - WU * 0.5f;
+-                    float py = ((float)y + 0.25f + 0.5f * (float)sy) / sc - HU * 0.5f + 5.0f;
+-                    /* the ray: through the panel point (px, py) at z = 0, from above it along rd */
+-                    V3 ro = v3(px, py + rd.y / rd.z * ZT, ZT);
+-                    float t = 0.0f;
+-                    int id = 0;
+-                    bool hit = false;
+-                    /* (quickly past what is far from the switch) */
+-                    if (len2(px, py) > 26.0f) {
+-                        continue;
+-                    }
+-                    for (int i = 0; i < 90; ++i) {
+-                        V3 p = add3(ro, mul3(rd, t));
+-                        if (p.z < -0.01f)
+-                            break;
+-                        float d = tgMap(s, p, id);
+-                        if (d < 0.004f) {
+-                            hit = true;
+-                            break;
+-                        }
+-                        t += d * 0.9f;
+-                        if (t > 60.0f)
+-                            break;
+-                    }
+-                    if (!hit) {
+-                        /* the panel: the switch's shadow on it, soft, darker close to the washer */
+-                        V3 pp = v3(px, py, 0.0f);
+-                        float sh = 1.0f - tgShadow(s, add3(pp, v3(0, 0, 0.02f)), Ldir);
+-                        float ao = std::exp(-std::max(0.0f, len2(px, py) - 7.7f) * 1.1f) * 0.25f;
+-                        shA += clamp01(sh * 0.55f + ao);
+-                        continue;
+-                    }
+-                    V3 p = add3(ro, mul3(rd, t));
+-                    V3 n = tgNormal(s, p);
+-                    V3 v = mul3(rd, -1.0f);
+-                    V3 r = sub3(rd, mul3(n, 2.0f * dot3(rd, n)));
+-                    float cosv = clamp01(dot3(n, v));
+-                    /* the materials: polished chrome (lever), bright nickel (nut), satin (bushing, washer) */
+-                    float rough = id == 4 ? 0.04f : (id == 2 ? 0.18f : (id == 3 ? 0.35f : 0.5f));
+-                    V3 base = id == 4 ? v3(0.92f, 0.91f, 0.90f) : (id == 2 ? v3(0.86f, 0.85f, 0.83f) : v3(0.78f, 0.77f, 0.75f));
+-                    /* (the lever, round and polished, catches the room all round it: what would mirror the panel
+-                     * right below it mirrors the walls and windows instead - as a chrome bat always looks lit) */
+-                    V3 rl = r;
+-                    if (id == 4 && rl.z < 0.0f)
+-                        rl = norm3({rl.x, rl.y, -rl.z * 0.3f});
+-                    V3 env = tgEnv(s, rl);
+-                    /* (rougher metal: the room blurred - a few reflections around the mirror direction) */
+-                    if (rough > 0.1f) {
+-                        V3 e2 = tgEnv(s, norm3(add3(rl, v3(rough, 0, 0)))), e3 = tgEnv(s, norm3(add3(rl, v3(-rough, 0, 0)))),
+-                           e4 = tgEnv(s, norm3(add3(rl, v3(0, rough, 0)))), e5 = tgEnv(s, norm3(add3(rl, v3(0, -rough, rough))));
+-                        env = mul3(add3(add3(env, e2), add3(add3(e3, e4), e5)), 0.2f);
+-                    }
+-                    float fres = 0.6f + 0.4f * std::pow(1.0f - cosv, 5.0f);
+-                    float shadow = 0.35f + 0.65f * tgShadow(s, add3(p, mul3(n, 0.05f)), Ldir);
+-                    float diff = clamp01(dot3(n, Ldir)) * shadow;
+-                    /* occlusion: deep in the nut's corners, in the threads, at the lever's foot */
+-                    float occ = clamp01(tgDist(s, add3(p, mul3(n, 0.6f))) / 0.6f);
+-                    occ = 0.45f + 0.55f * occ;
+-                    /* the threads' grime, the nut's wear; turning marks on the flat faces (fine rings) */
+-                    float grime = id == 3 ? 0.25f * (1.0f - occ) : 0.0f;
+-                    if ((id == 1 || id == 2) && n.z > 0.9f) {
+-                        float rr2 = len2(p.x, p.y);
+-                        float rings = 0.5f + 0.5f * std::sin(rr2 * 26.0f + 3.0f * std::sin(rr2 * 2.3f + (float)variant));
+-                        env = mul3(env, 0.82f + 0.3f * rings);
+-                    }
+-                    V3 c = v3(base.x * (env.x * fres * (0.75f + 0.25f * shadow) + 0.12f * diff),
+-                              base.y * (env.y * fres * (0.75f + 0.25f * shadow) + 0.12f * diff),
+-                              base.z * (env.z * fres * (0.75f + 0.25f * shadow) + 0.12f * diff));
+-                    c = mul3(c, occ * (1.0f - grime));
+-                    /* tone: soft roll-off of the hottest highlights (the metal never clips flat white) */
+-                    auto tone = [](float u) { return u / (1.0f + 0.35f * u); };
+-                    accR += tone(c.x) * 1.18f;
+-                    accG += tone(c.y) * 1.18f;
+-                    accB += tone(c.z) * 1.18f;
+-                    cov += 1.0f;
+-                }
+-            float covA = cov / 4.0f, sa = shA / 4.0f;
+-            if (cov > 0.0f) {
+-                float a = covA + sa * (1.0f - covA), k = a > 0.0f ? covA / a : 0.0f;
+-                put(bd, x, y, accR / cov * k, accG / cov * k, accB / cov * k, a);
+-            } else if (sa > 0.003f)
+-                put(bd, x, y, 0.06f, 0.045f, 0.02f, sa);
+-        }
+-    });
++    const float drift = 0.012f * (float)(variant - 1);
++    const float rise = 0.10f * (5.2f / len + std::cos(th));
++    juce::Point<float> tilt(sideways ? std::sin(th) : drift, (sideways ? drift : std::sin(th)) - rise);
++    mz_art::toggleMount(g, centre, 6.4f, (juce::uint32)variant);
++    mz_art::toggleBat(g, centre, tilt, len, (juce::uint32)variant);
+     return img;
+ }
+-} // namespace tg
++}
+diff --git a/src/Toggle3D.h b/src/Toggle3D.h
+index 1ba7bc2..0feb84e 100644
+--- a/src/Toggle3D.h
++++ b/src/Toggle3D.h
+@@ -5,7 +5,7 @@
+ 
+ namespace tg
+ {
+-/* a traced chrome toggle: a 40 x 54 unit picture at sc pixels a unit, the switch 5 units above its centre; position
++/* a vector chrome toggle: a 40 x 54 unit picture at sc pixels a unit, the switch 5 units above its centre; position
+  * 0..positions-1; variant 0..2 (the nut turned its own way); sideways: thrown left / right instead of up / down */
+ juce::Image renderToggle(float sc, int position, int positions, int variant, juce::Colour panelUnder, bool sideways);
+ }
+diff --git a/tools/render/CMakeLists.txt b/tools/render/CMakeLists.txt
+index d972bb9..1e02815 100644
+--- a/tools/render/CMakeLists.txt
++++ b/tools/render/CMakeLists.txt
+@@ -18,7 +18,7 @@ endif()
+ set(R ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+ juce_add_binary_data(MZRenderData SOURCES
+     ${R}/fonts/RobotoCond-Bold.ttf ${R}/fonts/RobotoCond-ExtraBold.ttf ${R}/fonts/Roboto-ExtraBold.ttf
+-    ${R}/fonts/RobotoSemiCond-Light.ttf ${R}/fonts/RobotoSemiCond-SemiBold.ttf ${R}/assets/plate.jpg ${R}/assets/logo.png ${R}/assets/swtdr34mz.png)
++    ${R}/fonts/RobotoSemiCond-Light.ttf ${R}/fonts/RobotoSemiCond-SemiBold.ttf)
+ set(MZ_SRC ${R}/src/PluginProcessor.cpp ${R}/src/PluginEditor.cpp ${R}/src/Art.cpp ${R}/src/Toggle3D.cpp
+     ${R}/dsp/matratze.c ${R}/dsp/params.c ${R}/dsp/patch.c ${R}/dsp/presets.c)
+ set(MZ_DEFS

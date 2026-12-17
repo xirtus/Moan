@@ -395,7 +395,7 @@ impl LinkwitzRiley4 {
 /// Per-voice oscillator and smooth random-walk state for `DopplerSwarm`.
 #[derive(Debug, Clone, Copy)]
 struct SwarmVoiceState {
-    lfo_phase: f32,
+    lfo_phase: f64,
     rw_val: f32,
     rw_target: f32,
     rw_countdown: u32,
@@ -404,7 +404,7 @@ struct SwarmVoiceState {
 impl SwarmVoiceState {
     const fn new(initial_phase: f32) -> Self {
         Self {
-            lfo_phase: initial_phase,
+            lfo_phase: initial_phase as f64,
             rw_val: 0.0,
             rw_target: 0.0,
             rw_countdown: 0,
@@ -442,7 +442,7 @@ pub struct SympSwarm {
     env_fast_r: f32,
     env_slow_l: f32,
     env_slow_r: f32,
-    orbit_phase: f32,
+    orbit_phase: f64,
 
     // Mid/Side sculpt internal LR4 crossover & side-swirl Hilbert/LFO
     ms_xover_l: LinkwitzRiley4,
@@ -604,11 +604,11 @@ impl SympSwarm {
             let voice = &mut self.voices[v];
 
             // Advance quadrature LFO
-            voice.lfo_phase += rate_hz * VOICE_RATE_RATIOS[v] * inv_sr;
+            voice.lfo_phase += f64::from(rate_hz * VOICE_RATE_RATIOS[v] * inv_sr);
             if voice.lfo_phase >= 1.0 {
                 voice.lfo_phase -= 1.0;
             }
-            let angle = voice.lfo_phase * TAU;
+            let angle = voice.lfo_phase as f32 * TAU;
             let (lfo_sin, lfo_cos) = angle.sin_cos();
 
             // Deterministic smooth random walk for organic micro-pitch Doppler drift
@@ -669,11 +669,11 @@ impl SympSwarm {
         let itd_samps = self.smooth[SwarmParam::BinauralItdMs as usize] * sr_ms;
 
         // Optional slow swirl modulation of shift frequency when Doppler Depth > 0
-        self.orbit_phase += rate_hz / sr;
+        self.orbit_phase += f64::from(rate_hz / sr);
         if self.orbit_phase >= 1.0 {
             self.orbit_phase -= 1.0;
         }
-        let wobble_hz = doppler_depth * 1.25 * (self.orbit_phase * TAU).sin();
+        let wobble_hz = doppler_depth * 1.25 * (self.orbit_phase as f32 * TAU).sin();
         let shift_l_hz = (base_shift_hz + wobble_hz) as f64;
         let shift_r_hz = if mirror { -shift_l_hz } else { shift_l_hz };
 
@@ -765,11 +765,11 @@ impl SympSwarm {
         let transient = (fast - slow).clamp(0.0, 1.0);
 
         // Advance constant-power orbit LFO
-        self.orbit_phase += rate_hz * inv_sr;
+        self.orbit_phase += f64::from(rate_hz * inv_sr);
         if self.orbit_phase >= 1.0 {
             self.orbit_phase -= 1.0;
         }
-        let (lfo_sin, lfo_cos) = (self.orbit_phase * TAU).sin_cos();
+        let (lfo_sin, lfo_cos) = (self.orbit_phase as f32 * TAU).sin_cos();
 
         // Feed stereo delay lines for modulated Haas spread & orbiting echo tail
         let fb_l = self.fb_damp_l.process(self.last_wet_r, 6_000.0, 0.7071, SvfMode::Lp12, sr);
@@ -846,11 +846,11 @@ impl SympSwarm {
         let side = 0.5 * (high_l - high_r);
 
         // Advance side-swirl LFO
-        self.orbit_phase += rate_hz * inv_sr;
+        self.orbit_phase += f64::from(rate_hz * inv_sr);
         if self.orbit_phase >= 1.0 {
             self.orbit_phase -= 1.0;
         }
-        let (lfo_sin, lfo_cos) = (self.orbit_phase * TAU).sin_cos();
+        let (lfo_sin, lfo_cos) = (self.orbit_phase as f32 * TAU).sin_cos();
 
         // Push Mid into delay_l (for decorrelated side synthesis) and Side into delay_r (for Haas spread)
         let fb_s = self.fb_damp_r.process(self.last_wet_r, 7_200.0, 0.7071, SvfMode::Lp12, sr);

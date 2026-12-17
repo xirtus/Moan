@@ -1,0 +1,37 @@
+diff --git a/tools/snapshot.cpp b/tools/snapshot.cpp
+index 8fb50f0..04ff062 100644
+--- a/tools/snapshot.cpp
++++ b/tools/snapshot.cpp
+@@ -4,6 +4,7 @@
+  *   Problem12Shot out.png [scale] [program] [layer B: 0/1] [section] [which] [page] */
+ #include "PluginProcessor.h"
+ #include "PluginEditor.h"
++#include <iostream>
+ 
+ int main(int argc, char **argv)
+ {
+@@ -59,6 +60,24 @@ int main(int argc, char **argv)
+             pollAll(k);
+     };
+     pollAll(ed.get());
++    if (std::getenv("P12_LAYOUT") && panel) {
++        const auto visit = [&](auto&& self, juce::Component& parent, juce::String path) -> void {
++            int i = 0;
++            for (auto* c : parent.getChildren()) {
++                auto id = path + "/" + juce::String(i++);
++                std::cout << id << '\t' << typeid(*c).name() << '\t' << c->getName().replaceCharacter(10,' ')
++                          << '\t' << c->getBounds().toString() << '\t' << c->isVisible() << '\n';
++                self(self,*c,id);
++            }
++        };
++        visit(visit,*ed,"");
++        for (auto sec : panel->zoomSections()) std::cout << "zoom" << '\t' << sec.area.toString() << '\n';
++        for (const auto& tab : panel->tabs()) for (const auto& fld : tab.f) {
++            auto* parameter = fld.param ? fld.param() : nullptr;
++            std::cout << "field" << '\t' << tab.name << '\t' << fld.label << '\t'
++                      << (parameter ? parameter->getParameterID() : "-") << '\t' << fld.lo << '\t' << fld.hi << '\n';
++        }
++    }
+     auto img = ed->createComponentSnapshot(ed->getLocalBounds(), true, scale);
+     juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(out);
+     f.deleteFile();

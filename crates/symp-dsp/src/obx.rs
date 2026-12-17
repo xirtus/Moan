@@ -634,22 +634,6 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
 }
 
 #[inline]
-fn poly_blamp(t: f32, dt: f32) -> f32 {
-    if dt <= 1e-7 {
-        return 0.0;
-    }
-    if t < dt {
-        let u = t / dt - 1.0;
-        -0.333_333_34 * u * u * u * dt
-    } else if t > 1.0 - dt {
-        let u = (t - 1.0) / dt + 1.0;
-        0.333_333_34 * u * u * u * dt
-    } else {
-        0.0
-    }
-}
-
-#[inline]
 fn render_wave(wave: ObxWave, p: f32, dt: f32, pw: f32) -> f32 {
     match wave {
         ObxWave::Saw => (2.0 * p - 1.0) - poly_blep(p, dt),
@@ -664,14 +648,7 @@ fn render_wave(wave: ObxWave, p: f32, dt: f32, pw: f32) -> f32 {
             y -= poly_blep(p2, dt);
             y - (2.0 * w - 1.0)
         }
-        ObxWave::Tri => {
-            let naive = if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p };
-            let mut p2 = p + 0.5;
-            if p2 >= 1.0 {
-                p2 -= 1.0;
-            }
-            naive + 8.0 * poly_blamp(p, dt) - 8.0 * poly_blamp(p2, dt)
-        }
+        ObxWave::Tri => crate::primitives::blamp_triangle(p, dt),
     }
 }
 
@@ -763,18 +740,20 @@ impl AdsrEnv {
 struct ObxThermalDrift {
     value: f32,
     target: f32,
-    phase: f32,
+    // Keep slow clocks in f64. Near half-cycle a rounded f32 increment
+    // can shift a slow modulation period by several percent at 192 kHz.
+    phase: f64,
     rate_hz: f32,
     init_value: f32,
     init_target: f32,
-    init_phase: f32,
+    init_phase: f64,
 }
 
 impl ObxThermalDrift {
     fn new(rng: &mut DetRng) -> Self {
         let init_value = rng.next_bipolar() * 0.25;
         let init_target = rng.next_bipolar() * 0.5;
-        let init_phase = (rng.next_bipolar() * 0.5 + 0.5) * 0.99;
+        let init_phase = ((rng.next_bipolar() * 0.5 + 0.5) * 0.99) as f64;
         Self {
             value: init_value,
             target: init_target,
@@ -794,7 +773,7 @@ impl ObxThermalDrift {
 
     #[inline]
     fn next(&mut self, sr: f32, rng: &mut DetRng) -> f32 {
-        self.phase += self.rate_hz / sr;
+        self.phase += self.rate_hz as f64 / sr as f64;
         if self.phase >= 1.0 {
             self.phase -= 1.0;
             self.target = rng.next_bipolar();
@@ -878,7 +857,7 @@ struct ObxStereoChorus {
     buf_l: [f32; CHORUS_BUF_LEN],
     buf_r: [f32; CHORUS_BUF_LEN],
     idx: usize,
-    lfo_phase: f32,
+    lfo_phase: f64,
     lp_l: f32,
     lp_r: f32,
 }
@@ -919,12 +898,12 @@ impl ObxStereoChorus {
         self.buf_l[self.idx] = in_l;
         self.buf_r[self.idx] = in_r;
 
-        self.lfo_phase += 0.42 / sr;
+        self.lfo_phase += 0.42 / sr as f64;
         if self.lfo_phase >= 1.0 {
             self.lfo_phase -= 1.0;
         }
-        let s1 = (self.lfo_phase * TAU).sin();
-        let s2 = ((self.lfo_phase + 0.5) * TAU).sin();
+        let s1 = (self.lfo_phase as f32 * TAU).sin();
+        let s2 = -s1;
 
         let base_ms = 6.5;
         let depth_ms = 2.6;
@@ -977,7 +956,7 @@ pub struct SympObxEngine {
     pitch_bend_semi: f32,
     mod_wheel: f32,
     tuning: TuningTable,
-    lfo_phase: f32,
+    lfo_phase: f64,
     rng: DetRng,
     rng_init: DetRng,
 
@@ -1374,11 +1353,11 @@ impl SympInstrument for SympObxEngine {
             let master = self.sm_master.next();
 
             // Global LFO
-            self.lfo_phase += lfo_rate / sr;
+            self.lfo_phase += lfo_rate as f64 / sr as f64;
             if self.lfo_phase >= 1.0 {
                 self.lfo_phase -= 1.0;
             }
-            let lfo_val = (self.lfo_phase * TAU).sin();
+            let lfo_val = (self.lfo_phase as f32 * TAU).sin();
             let eff_lfo = lfo_val * (lfo_depth + 0.35 * self.mod_wheel).clamp(0.0, 1.0);
 
             let (lfo_pitch_semi, lfo_filt_oct, lfo_pw_mod) = match lfo_target {
@@ -1614,6 +1593,25 @@ impl SympInstrument for SympObxEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obx_slow_modulation_clocks_track_wall_time() {
+        for sr in [44_100, 48_000, 96_000, 192_000] {
+            let mut engine = Box::new(SympObxEngine::new(sr as f32));
+            engine.set_param(25, 0.05);
+            // A slow sweep accumulates the largest f32 rounding errors late
+            // in the cycle, where representable phases are farthest apart.
+            engine.lfo_phase = 0.5;
+            engine.chorus.lfo_phase = 0.5;
+            let mut l = vec![0.0; sr];
+            let mut r = vec![0.0; sr];
+            engine.process(&[], &mut l, &mut r);
+            let global_ms = (engine.lfo_phase - 0.55).abs() * 1000.0 / 0.05;
+            let chorus_ms = (engine.chorus.lfo_phase - 0.92).abs() * 1000.0 / 0.42;
+            eprintln!("OB-X {sr}: global {global_ms} ms, chorus {chorus_ms} ms");
+            assert!(global_ms < 0.001 && chorus_ms < 0.001);
+        }
+    }
 
     #[test]
     fn obx_metadata_and_counts() {

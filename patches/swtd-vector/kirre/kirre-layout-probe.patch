@@ -1,0 +1,29 @@
+diff --git a/tools/render/render.cpp b/tools/render/render.cpp
+index ef2b9e2..1f41fb7 100644
+--- a/tools/render/render.cpp
++++ b/tools/render/render.cpp
+@@ -34,6 +34,24 @@ int main(int argc, char **argv)
+         shell.panel.lightsStill = true;
+         shell.panel.tick();
+         shell.palette.tick();
++        if (std::getenv("KR_LAYOUT")) {
++            const auto visit = [&](auto&& self, juce::Component& parent, juce::String path) -> void {
++                int i = 0;
++                for (auto* child : parent.getChildren()) {
++                    const auto id = path + "/" + juce::String(i++);
++                    auto label = child->getName();
++                    int param = -1;
++                    if (auto* c = dynamic_cast<kr_ui::Control*>(child)) { param=c->index(); label=c->label; }
++                    if (auto* c = dynamic_cast<kr_ui::Button*>(child)) { if (c->param) param=c->param(); label=c->name; }
++                    std::cout << id << '\t' << typeid(*child).name() << '\t'
++                              << label.replaceCharacter(10,' ') << '\t' << param << '\t'
++                              << child->getBounds().toString() << '\t' << child->isVisible() << '\n';
++                    self(self,*child,id);
++                }
++            };
++            visit(visit,shell,"");
++            for (auto sec : shell.panel.zoomSections()) std::cout << "zoom" << '\t' << sec.area.toString() << '\n';
++        }
+         auto img = shell.createComponentSnapshot(shell.getLocalBounds(), true, scale);
+         juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(out);
+         f.deleteFile();

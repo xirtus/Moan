@@ -1086,8 +1086,8 @@ struct ChipVoice {
     phase: f32,
     sub_phase: f32,
     mod_phase: f32,
-    vib_phase: f32,
-    arp_phase: f32,
+    vib_phase: f64,
+    arp_phase: f64,
     arp_step: usize,
     sweep_semi: f32,
     note_age_s: f32,
@@ -1566,12 +1566,12 @@ fn render_chip_voice(
     }
 
     // Delayed triangle vibrato (classic chiptune 60 ms onset ramp)
-    v.vib_phase += vib_rate / sr;
+    v.vib_phase += f64::from(vib_rate / sr);
     if v.vib_phase >= 1.0 {
         v.vib_phase -= 1.0;
     }
     let vib_ramp = (v.note_age_s / 0.06).min(1.0);
-    let vib_tri = 4.0 * (v.vib_phase - 0.5).abs() - 1.0;
+    let vib_tri = 4.0 * (v.vib_phase as f32 - 0.5).abs() - 1.0;
     let vib_semi = vib_tri * vib_depth * 0.65 * vib_ramp;
 
     let eff_note = (v.note as f32 + arp_offset + pitch_bend_semi + v.sweep_semi + vib_semi)
@@ -2016,7 +2016,7 @@ impl SympInstrument for SympChipBoxEngine {
                 }
                 // Advance per-voice 50/60 Hz chiptune arpeggiator
                 let arp_offset = if arp_mode != ChipArpMode::Off {
-                    self.voices[v_idx].arp_phase += arp_rate_hz / sr;
+                    self.voices[v_idx].arp_phase += f64::from(arp_rate_hz / sr);
                     if self.voices[v_idx].arp_phase >= 1.0 {
                         self.voices[v_idx].arp_phase -= 1.0;
                         self.voices[v_idx].arp_step = self.voices[v_idx].arp_step.wrapping_add(1);

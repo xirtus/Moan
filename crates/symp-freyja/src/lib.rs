@@ -28,6 +28,8 @@ pub mod params;
 pub mod patch;
 pub mod presets;
 #[cfg(feature = "symp")]
+mod rack_controls;
+#[cfg(feature = "symp")]
 pub mod symp;
 pub mod synth;
 pub mod tables;

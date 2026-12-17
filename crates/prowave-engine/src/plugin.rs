@@ -64,12 +64,15 @@ pub trait BlockInstrument: Send {
     /// Releases MIDI `pitch` (0–127).
     fn note_off(&mut self, pitch: u8);
     /// Live MIDI controller (`0..=127` for CC with 7-bit `value`, or [`crate::PITCH_BEND_CONTROL`]
-    /// with 14-bit `value` centered at 8192).
+    /// with 14-bit `value` centered at 8192, or [`crate::CHANNEL_PRESSURE_CONTROL`]
+    /// with 7-bit channel aftertouch).
     fn control(&mut self, number: u8, value: u16);
     /// Sets parameter `index` to `value` (native range or normalized per instrument contract).
     fn set_param(&mut self, index: usize, value: f32);
     /// Loads factory preset `preset` (clamped by the instrument).
     fn load_preset(&mut self, preset: usize);
+    /// Hosts can supply the current project tempo without allocating.
+    fn set_tempo(&mut self, _bpm: f32) {}
     /// Releases all sounding notes at once.
     fn all_notes_off(&mut self);
     /// Resets voice/filter/delay state deterministically.

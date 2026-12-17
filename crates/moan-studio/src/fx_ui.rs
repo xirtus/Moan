@@ -185,6 +185,58 @@ pub fn show(ctx: &egui::Context, p: &mut Project, s: &mut UiState, meters: &Mete
     finish(p, s, ti, slot, insert, edited, edits, open);
 }
 
+/// The colour and family name of an effect, as its window shows them.
+pub(crate) fn look(kind: FxKind) -> (&'static str, Color32) {
+    let (_, name, accent) = family(kind);
+    (name, accent)
+}
+
+/// The insert's editor inside a workspace tile (no window): the same header, display and
+/// controls as its window, fitted to the tile. Hosted plug-ins and Space Designer keep their
+/// own windows; their tile offers to open it.
+pub fn tile(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters, ti: usize, slot: usize) {
+    let Some(insert) = p.tracks.get(ti).and_then(|t| t.inserts.get(slot)).copied() else {
+        return;
+    };
+    if insert.hosted != 0 || insert.kind == FxKind::Reverb {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            if crate::studio_kit::key_button(ui, &tr("Open"), false, None).clicked() {
+                s.mixer.fx_window = Some((ti, slot));
+            }
+        });
+        ui.add_space(6.0);
+        return;
+    }
+    let track = p.tracks[ti].clone();
+    let reduction = meters.reduction.get(ti).copied().unwrap_or(0.0);
+    let beat = p.position_beats;
+    let mut edited = insert;
+    let mut edits: Vec<Edit> = Vec::new();
+    let (_, family_name, accent) = family(edited.kind);
+    ui.push_id(("fx-tile", ti, slot), |ui| {
+        header(ui, &mut edited, &mut edits, family_name, accent);
+        egui::Frame::NONE
+            .fill(WIN_BG)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    ui.set_width(window_width(edited.kind));
+                    visual(ui, &edited, reduction, beat, accent);
+                    ui.add_space(8.0);
+                    if edited.kind == FxKind::Amp {
+                        amp_faceplate(ui, &mut edited, &track, slot, beat, &mut edits);
+                    } else if edited.kind == FxKind::Plugin {
+                        plugin_rack(ui, &edited, &track, slot, beat, accent, &mut edits);
+                    } else {
+                        knob_rack(ui, &mut edited, &track, slot, beat, accent, &mut edits);
+                    }
+                });
+            });
+    });
+    finish(p, s, ti, slot, insert, edited, edits, true);
+}
+
 /// Logic's blue of a plug-in that is on (its power button, its slot in the Mixer).
 const POWER_BLUE: Color32 = Color32::from_rgb(0x36, 0x6f, 0xd2);
 

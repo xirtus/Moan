@@ -589,12 +589,7 @@ impl Voice {
     ) {
         self.reset(unison_active, rng);
         let (f, last) = (midi_to_freq(key), midi_to_freq(last_key));
-        for o in &mut self.osc {
-            for b in o.bases_mut() {
-                b.set_base_frequency(last);
-                b.set_glide_target(f);
-            }
-        }
+        self.set_glide_frequencies(last, f);
         let note = (key - 21).max(0);
         for fil in &mut self.filter {
             fil.set_midi(note, vel);
@@ -617,6 +612,15 @@ impl Voice {
         self.arp_mod_1 = arp_mod_1;
         self.arp_mod_2 = arp_mod_2;
         self.calc_unison_detune_factor();
+    }
+
+    pub(crate) fn set_glide_frequencies(&mut self, previous: f32, target: f32) {
+        for oscillator in &mut self.osc {
+            for base in oscillator.bases_mut() {
+                base.set_base_frequency(previous);
+                base.set_glide_target(target);
+            }
+        }
     }
 
     fn reset(&mut self, unison_active: bool, rng: &mut Rng) {

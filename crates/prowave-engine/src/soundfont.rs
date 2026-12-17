@@ -17,6 +17,8 @@ use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
 /// The `number` of a live pitch bend in [`SfPlayer::control`] and `Command::LiveControl`.
 pub const PITCH_BEND_CONTROL: u8 = 128;
+/// Live channel aftertouch for hosted instruments, matching the project event number.
+pub const CHANNEL_PRESSURE_CONTROL: u8 = 129;
 
 /// The largest SoundFont accepted, in bytes. The General MIDI banks are about 150 MB.
 pub const MAX_SOUNDFONT_BYTES: usize = 512 * 1024 * 1024;
@@ -241,6 +243,12 @@ impl SfPlayer {
         }
     }
 
+    pub(crate) fn set_instrument_tempo(&mut self, bpm: f32) {
+        if let Some(inst) = self.custom.as_mut() {
+            inst.set_tempo(bpm);
+        }
+    }
+
     /// Loads factory preset `preset` on a hosted [`BlockInstrument`] while it plays.
     /// Allocation free.
     pub fn load_instrument_preset(&mut self, preset: usize) {
@@ -307,7 +315,8 @@ impl SfPlayer {
 
     /// A live controller change: `number` 0-127 is a MIDI controller with a 7-bit `value`
     /// (1 is the modulation wheel, 64 the sustain pedal), [`PITCH_BEND_CONTROL`] is the pitch
-    /// bend with a 14-bit `value` (8192 is the centre). Allocation free.
+    /// bend with a 14-bit `value` (8192 is the centre). Custom instruments also receive
+    /// [`CHANNEL_PRESSURE_CONTROL`] with a 7-bit `value`. Allocation free.
     pub fn control(&mut self, number: u8, value: u16) {
         if let Some(c) = self.custom.as_mut() {
             c.control(number, value);

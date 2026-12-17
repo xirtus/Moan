@@ -1349,9 +1349,10 @@ mod tests {
     fn view_menu_checks_follow_the_panels() {
         let mut s = crate::UiState::new();
         let mut p = Project::demo();
-        assert!(checked("Show Library", &p, &s) && checked("Show Mixer", &p, &s));
+        // The workspace's instrument column holds the Library, so its own panel starts hidden.
+        assert!(!checked("Show Library", &p, &s) && checked("Show Mixer", &p, &s));
         apply("Show Library", &mut p, &mut s);
-        assert!(!s.show_library && !checked("Show Library", &p, &s));
+        assert!(s.show_library && checked("Show Library", &p, &s));
         apply("Show Piano Roll", &mut p, &mut s);
         assert!(checked("Show Piano Roll", &p, &s) && !checked("Show Mixer", &p, &s));
         apply("Show Mixer", &mut p, &mut s);

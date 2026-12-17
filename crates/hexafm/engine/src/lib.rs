@@ -76,6 +76,7 @@ struct VoiceSlot {
 }
 
 pub struct HexaFm {
+    volume: symp_model::channel_volume::ChannelVolume,
     t: Box<Tables>,
     ctx: Box<SrCtx>,
     voices: Box<[VoiceSlot; MAX_VOICES]>,
@@ -106,6 +107,7 @@ impl HexaFm {
     pub fn new(sample_rate: f32) -> Self {
         let ctx = Box::new(SrCtx::new(sample_rate as f64));
         let mut s = HexaFm {
+            volume: symp_model::channel_volume::ChannelVolume::new(sample_rate),
             t: Box::new(Tables::new()),
             fx: OutputFx::new(ctx.sample_rate as f32),
             ctx,
@@ -368,6 +370,7 @@ impl HexaFm {
                 self.ctl.refresh();
             }
             5 => self.ctl.portamento_cc = v,
+            7 => self.volume.set(v as f32 / 127.0),
             64 => self.set_sustain(v > 63),
             65 => self.ctl.portamento_enable = v > 63,
             120 | 123 => {
@@ -438,6 +441,7 @@ impl HexaFm {
             SympEventKind::NoteOff { note } => self.note_off(note),
             // Moan sends +-2 semitones at full deflection; HexaFM applies its own bend range.
             SympEventKind::PitchBend { semitones } => self.set_pitch_wheel(semitones / 2.0),
+            SympEventKind::ControlChange { cc: 7, .. } => {} // output-stage event
             SympEventKind::ControlChange { cc, value } => self.control_change(cc, (value.clamp(0.0, 1.0) * 127.0 + 0.5) as u8),
             SympEventKind::ChannelPressure { pressure } => self.aftertouch((pressure.clamp(0.0, 1.0) * 127.0 + 0.5) as u8),
             SympEventKind::ParamSet { .. } => {}
@@ -451,7 +455,7 @@ impl HexaFm {
             if self.block_pos >= N {
                 self.render_block();
             }
-            *o = self.block[self.block_pos];
+            *o = self.block[self.block_pos] * self.volume.tick();
             self.block_pos += 1;
         }
     }
@@ -599,6 +603,7 @@ impl SympInstrument for HexaFm {
     }
 
     fn set_sample_rate(&mut self, sr: f32) {
+        self.volume = symp_model::channel_volume::ChannelVolume::new(sr);
         *self.ctx = SrCtx::new(sr as f64);
         let (g, c, r) = (self.fx.ui_gain, self.fx.ui_cutoff, self.fx.ui_reso);
         self.fx = OutputFx::new(self.ctx.sample_rate as f32);
@@ -610,6 +615,7 @@ impl SympInstrument for HexaFm {
     }
 
     fn reset(&mut self) {
+        self.volume.reset();
         for v in self.voices.iter_mut() {
             *v = VoiceSlot { midi_note: -1, keydown_seq: -1, ..Default::default() };
         }
@@ -646,5 +652,6 @@ impl SympInstrument for HexaFm {
             self.handle(&events[ev].kind);
             ev += 1;
         }
+        self.volume.process(events, out_l, out_r);
     }
 }

@@ -240,11 +240,27 @@ const GLASS_TOLEX_CHROME: LiquidGlassStyle = LiquidGlassStyle {
     elevation_shadow: 14.0,
 };
 
-/// Complete catalog of bespoke vintage hardware + Liquid Glass faceplates for
-/// all 39 SYMP instruments and 13 SYMP studio FX processors (52 total entries).
+const REGISTER_PANEL: FaceplateTheme = FaceplateTheme {
+    instrument_or_fx_id: "org.symp.flywheel",
+    display_title: "SYMP Flywheel",
+    subtitle: "Drawbar Console",
+    material: ChassisMaterial::WalnutAndObsidian,
+    primary_accent: Rgba::rgb(245, 176, 80),
+    secondary_accent: Rgba::rgb(238, 211, 187),
+    faceplate_bg: Rgba::rgb(32, 25, 22),
+    wood_cheeks: true,
+    knob_style: KnobStyle::SlideFader,
+    hero_display: DisplayWidget::SpectrumAnalyzer32,
+    liquid_glass: GLASS_OBSIDIAN_AMBER,
+    width_px: 1080,
+    height_px: 580,
+};
+
+/// Catalog of bespoke vintage hardware + Liquid Glass faceplates for
+/// 50 SYMP instruments and 14 SYMP studio FX processors (64 total entries).
 pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
     // =========================================================================
-    // SYMP INSTRUMENTS (39)
+    // SYMP INSTRUMENTS (46)
     // =========================================================================
     FaceplateTheme {
         instrument_or_fx_id: "org.symp.apex",
@@ -381,6 +397,87 @@ pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
         width_px: 1140,
         height_px: 640,
     },
+    REGISTER_PANEL,
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.boardwalk",
+        display_title: "SYMP Boardwalk",
+        subtitle: "Transistor Drawbars",
+        primary_accent: Rgba::rgb(248, 125, 86),
+        knob_style: KnobStyle::SlideFader,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.arcade",
+        display_title: "SYMP Arcade",
+        subtitle: "Stop Tab Organ",
+        primary_accent: Rgba::rgb(180, 228, 156),
+        knob_style: KnobStyle::MiniToggleSwitch,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.gossamer",
+        display_title: "SYMP Gossamer",
+        subtitle: "Six Rank Ensemble",
+        primary_accent: Rgba::rgb(237, 204, 131),
+        knob_style: KnobStyle::SilverDaviesPointer,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.kink",
+        display_title: "SYMP Kink",
+        subtitle: "Phase Distortion",
+        primary_accent: Rgba::rgb(89, 215, 243),
+        knob_style: KnobStyle::IlluminatedCyanRing,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.sparrow",
+        display_title: "SYMP Sparrow",
+        subtitle: "Reed Electric Piano",
+        primary_accent: Rgba::rgb(154, 215, 191),
+        knob_style: KnobStyle::SilverDaviesPointer,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.tangent",
+        display_title: "SYMP Tangent",
+        subtitle: "Dual Pickup Keys",
+        primary_accent: Rgba::rgb(226, 146, 82),
+        knob_style: KnobStyle::FlutedVintageBakelite,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.spool",
+        display_title: "SYMP Spool",
+        subtitle: "Tape Strip Keyboard",
+        primary_accent: Rgba::rgb(234, 172, 86),
+        knob_style: KnobStyle::SilverDaviesPointer,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.mosaic",
+        display_title: "SYMP Mosaic",
+        subtitle: "Companding Sampler",
+        primary_accent: Rgba::rgb(158, 213, 240),
+        knob_style: KnobStyle::SilverDaviesPointer,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.folio",
+        display_title: "SYMP Folio",
+        subtitle: "Spectral Workstation",
+        primary_accent: Rgba::rgb(177, 233, 164),
+        knob_style: KnobStyle::SilverDaviesPointer,
+        ..REGISTER_PANEL
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.pinfield",
+        display_title: "SYMP Pinfield",
+        subtitle: "Patch Matrix and Spring",
+        primary_accent: Rgba::rgb(255, 146, 119),
+        knob_style: KnobStyle::SilverDaviesPointer,
+        ..REGISTER_PANEL
+    },
     FaceplateTheme {
         instrument_or_fx_id: "org.symp.tine",
         display_title: "SYMP Tine",
@@ -440,6 +537,21 @@ pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
         liquid_glass: GLASS_TOLEX_CHROME,
         width_px: 1040,
         height_px: 580,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.hexafm",
+        display_title: "SYMP HexaFM",
+        subtitle: "Six-Operator Digital FM  /  32 Algorithms",
+        material: ChassisMaterial::StudioRackSteel,
+        primary_accent: Rgba::rgb(74, 218, 168),
+        secondary_accent: Rgba::rgb(184, 128, 240),
+        faceplate_bg: Rgba::rgb(48, 35, 31),
+        wood_cheeks: false,
+        knob_style: KnobStyle::IlluminatedCyanRing,
+        hero_display: DisplayWidget::DualEnvelopeCurve,
+        liquid_glass: GLASS_RACK_STEEL,
+        width_px: 1120,
+        height_px: 640,
     },
     FaceplateTheme {
         instrument_or_fx_id: "org.symp.fm6",
@@ -832,8 +944,18 @@ pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
         height_px: 660,
     },
     // =========================================================================
-    // SYMP STUDIO FX (13)
+    // SYMP STUDIO FX (14)
     // =========================================================================
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.fx.relay",
+        display_title: "SYMP Relay",
+        subtitle: "Twenty Band Vocoder",
+        primary_accent: Rgba::rgb(123, 232, 201),
+        material: ChassisMaterial::StudioRackSteel,
+        knob_style: KnobStyle::SilverDaviesPointer,
+        wood_cheeks: false,
+        ..REGISTER_PANEL
+    },
     FaceplateTheme {
         instrument_or_fx_id: "org.symp.fx.gateverb",
         display_title: "SYMP GateVerb",
@@ -1029,6 +1151,174 @@ pub const SYMP_FACEPLATE_CATALOG: &[FaceplateTheme] = &[
         width_px: 960,
         height_px: 440,
     },
+    // =========================================================================
+    // VINTAGE ANALOG & VOCAL CLASSICS (8)
+    // =========================================================================
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.drums808",
+        display_title: "SYMP Rhythm 808",
+        subtitle: "Bridged-T Analog Rhythm Composer",
+        material: ChassisMaterial::StudioRackSteel,
+        primary_accent: Rgba::rgb(255, 86, 42),
+        secondary_accent: Rgba::rgb(255, 198, 56),
+        faceplate_bg: Rgba::rgb(26, 26, 28),
+        wood_cheeks: false,
+        knob_style: KnobStyle::FlutedVintageBakelite,
+        hero_display: DisplayWidget::StepSequencer16,
+        liquid_glass: GLASS_OBSIDIAN_AMBER,
+        width_px: 1120,
+        height_px: 560,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.drums909",
+        display_title: "SYMP Rhythm 909",
+        subtitle: "Hybrid Analog & 6-Bit Metallic Rhythm",
+        material: ChassisMaterial::CreamJapaneseAbs,
+        primary_accent: Rgba::rgb(242, 108, 36),
+        secondary_accent: Rgba::rgb(56, 60, 68),
+        faceplate_bg: Rgba::rgb(208, 206, 200),
+        wood_cheeks: false,
+        knob_style: KnobStyle::FlutedVintageBakelite,
+        hero_display: DisplayWidget::StepSequencer16,
+        liquid_glass: GLASS_CREAM_RETRO,
+        width_px: 1120,
+        height_px: 560,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.drums606",
+        display_title: "SYMP Rhythm 606",
+        subtitle: "Analog Drumatix Rhythm Synthesizer",
+        material: ChassisMaterial::BrushedTitaniumGlass,
+        primary_accent: Rgba::rgb(248, 120, 44),
+        secondary_accent: Rgba::rgb(46, 50, 58),
+        faceplate_bg: Rgba::rgb(186, 190, 196),
+        wood_cheeks: false,
+        knob_style: KnobStyle::FlutedVintageBakelite,
+        hero_display: DisplayWidget::StepSequencer16,
+        liquid_glass: GLASS_TITANIUM_FROST,
+        width_px: 980,
+        height_px: 500,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.korg20",
+        display_title: "SYMP K-20 Dual-Filter",
+        subtitle: "Dual-VCO Semi-Modular Sallen-Key Monosynth",
+        material: ChassisMaterial::WalnutAndObsidian,
+        primary_accent: Rgba::rgb(235, 238, 242),
+        secondary_accent: Rgba::rgb(255, 148, 48),
+        faceplate_bg: Rgba::rgb(18, 19, 22),
+        wood_cheeks: false,
+        knob_style: KnobStyle::FlutedVintageBakelite,
+        hero_display: DisplayWidget::FilterResponseCurve,
+        liquid_glass: GLASS_OBSIDIAN_AMBER,
+        width_px: 1140,
+        height_px: 640,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.sh101",
+        display_title: "SYMP Mono-101",
+        subtitle: "Single-VCO + Sub + 4-Pole OTA Monosynth",
+        material: ChassisMaterial::StudioRackSteel,
+        primary_accent: Rgba::rgb(68, 196, 235),
+        secondary_accent: Rgba::rgb(235, 76, 72),
+        faceplate_bg: Rgba::rgb(78, 84, 94),
+        wood_cheeks: false,
+        knob_style: KnobStyle::SlideFader,
+        hero_display: DisplayWidget::PhosphorOscilloscope,
+        liquid_glass: GLASS_RACK_STEEL,
+        width_px: 1080,
+        height_px: 560,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.proone",
+        display_title: "SYMP Mono-P1",
+        subtitle: "Dual-VCO Poly-Mod & Hard-Sync Monosynth",
+        material: ChassisMaterial::WalnutAndObsidian,
+        primary_accent: Rgba::rgb(236, 228, 212),
+        secondary_accent: Rgba::rgb(236, 68, 62),
+        faceplate_bg: Rgba::rgb(20, 20, 22),
+        wood_cheeks: true,
+        knob_style: KnobStyle::FlutedVintageBakelite,
+        hero_display: DisplayWidget::DualEnvelopeCurve,
+        liquid_glass: GLASS_OBSIDIAN_AMBER,
+        width_px: 1080,
+        height_px: 580,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.matrix15",
+        display_title: "SYMP Matrix-15",
+        subtitle: "6-Voice Analog Polysynth (15-Mode Filter)",
+        material: ChassisMaterial::StudioRackSteel,
+        primary_accent: Rgba::rgb(56, 186, 248),
+        secondary_accent: Rgba::rgb(248, 168, 64),
+        faceplate_bg: Rgba::rgb(22, 24, 30),
+        wood_cheeks: false,
+        knob_style: KnobStyle::SilverDaviesPointer,
+        hero_display: DisplayWidget::FilterResponseCurve,
+        liquid_glass: GLASS_RACK_STEEL,
+        width_px: 1160,
+        height_px: 620,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.chimera",
+        display_title: "SYMP Chimera Vocal",
+        subtitle: "FDTD Physical-Modeling Airway & Formant Voice",
+        material: ChassisMaterial::MidnightSapphire,
+        primary_accent: Rgba::rgb(56, 182, 255),
+        secondary_accent: Rgba::rgb(255, 140, 58),
+        faceplate_bg: Rgba::rgb(10, 14, 22),
+        wood_cheeks: false,
+        knob_style: KnobStyle::FrostedLiquidGlass,
+        hero_display: DisplayWidget::SpectrumAnalyzer32,
+        liquid_glass: GLASS_SAPPHIRE_CYAN,
+        width_px: 1200,
+        height_px: 680,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.bsrack",
+        display_title: "SYMP Bass Station",
+        subtitle: "Dual-DCO + 12/24 dB Acid Filter Rack",
+        material: ChassisMaterial::StudioRackSteel,
+        primary_accent: Rgba::rgb(68, 176, 255),
+        secondary_accent: Rgba::rgb(248, 132, 48),
+        faceplate_bg: Rgba::rgb(24, 28, 36),
+        wood_cheeks: false,
+        knob_style: KnobStyle::IlluminatedCyanRing,
+        hero_display: DisplayWidget::FilterResponseCurve,
+        liquid_glass: GLASS_RACK_STEEL,
+        width_px: 1080,
+        height_px: 480,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.sp12",
+        display_title: "SYMP SP-1200",
+        subtitle: "12-Bit 26 kHz Companding & SSM2044 Drum Machine",
+        material: ChassisMaterial::StudioRackSteel,
+        primary_accent: Rgba::rgb(244, 152, 56),
+        secondary_accent: Rgba::rgb(82, 212, 168),
+        faceplate_bg: Rgba::rgb(36, 38, 44),
+        wood_cheeks: false,
+        knob_style: KnobStyle::SlideFader,
+        hero_display: DisplayWidget::StepSequencer16,
+        liquid_glass: GLASS_RACK_STEEL,
+        width_px: 1120,
+        height_px: 560,
+    },
+    FaceplateTheme {
+        instrument_or_fx_id: "org.symp.virusv",
+        display_title: "SYMP Virus-V",
+        subtitle: "HyperSaw + FM + Dual Multimode Virtual Analog",
+        material: ChassisMaterial::AnodizedCrimson,
+        primary_accent: Rgba::rgb(255, 78, 96),
+        secondary_accent: Rgba::rgb(232, 238, 248),
+        faceplate_bg: Rgba::rgb(34, 14, 18),
+        wood_cheeks: false,
+        knob_style: KnobStyle::BrushedChampagneGold,
+        hero_display: DisplayWidget::PhosphorOscilloscope,
+        liquid_glass: GLASS_CRIMSON_CONSOLE,
+        width_px: 1160,
+        height_px: 600,
+    },
 ];
 
 /// Look up a hardware faceplate & Liquid Glass skin by reverse-DNS instrument or FX ID.
@@ -1068,7 +1358,7 @@ mod tests {
 
     #[test]
     fn catalog_has_expected_count_and_unique_ids() {
-        assert_eq!(SYMP_FACEPLATE_CATALOG.len(), 52);
+        assert_eq!(SYMP_FACEPLATE_CATALOG.len(), 76);
 
         let mut instrument_count = 0usize;
         let mut fx_count = 0usize;
@@ -1101,8 +1391,8 @@ mod tests {
             }
         }
 
-        assert_eq!(instrument_count, 39);
-        assert_eq!(fx_count, 13);
+        assert_eq!(instrument_count, 62);
+        assert_eq!(fx_count, 14);
     }
 
     #[test]

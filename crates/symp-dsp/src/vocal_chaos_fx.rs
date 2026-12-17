@@ -1116,8 +1116,14 @@ impl SympGutterChaosEngine {
             let mut vn = v0 + dt * am;
 
             // Smooth hyperbolic stability barrier (soft-clamps state without hard-clip artifacts)
-            xn = 4.2 * (xn * (1.0 / 4.2)).tanh();
-            vn = 14.0 * (vn * (1.0 / 14.0)).tanh();
+            // Keep normal excursions linear. Applying tanh on every RK2
+            // substep adds sample-rate-dependent damping even at rest.
+            if xn.abs() > 3.0 {
+                xn = xn.signum() * (3.0 + 1.2 * ((xn.abs() - 3.0) / 1.2).tanh());
+            }
+            if vn.abs() > 10.0 {
+                vn = vn.signum() * (10.0 + 4.0 * ((vn.abs() - 10.0) / 4.0).tanh());
+            }
 
             *x = xn;
             *dx = vn;
@@ -1338,8 +1344,12 @@ impl SympInstrument for SympGutterChaosEngine {
             let mut sum_even = 0.0_f32;
             let mut sum_odd = 0.0_f32;
             let q_mod = (bank_q * (1.0 + wind_a * wind_depth * 0.22)).clamp(1.0, 17.5);
-            let drive_l = xl * 0.45 + self.duff_dx * 0.08;
-            let drive_r = xr * 0.45 + self.duff_dx_r * 0.08;
+            // Sustained drones need continuous excitation once the initial
+            // kick decays. Inject turbulent force into the resonator bank
+            // rather than relying on incidental roundoff in the output stage.
+            let friction = thermal * if drone_mode { 1.0 } else { 0.35 };
+            let drive_l = xl * 0.45 + self.duff_dx * 0.08 + friction;
+            let drive_r = xr * 0.45 + self.duff_dx_r * 0.08 - friction * 0.85;
 
             for k in 0..GUTTER_BAND_COUNT {
                 let harm_ratio = (k + 1) as f32;
@@ -1374,8 +1384,8 @@ impl SympInstrument for SympGutterChaosEngine {
             let dry_r = self.dc_r.process(mid - side) * self.env * vel_scale;
 
             let (sp_l, sp_r) = self.space.process(dry_l, dry_r, space_mix);
-            let y_l = self.sat_l.process(sp_l * master_gain * 1.45);
-            let y_r = self.sat_r.process(sp_r * master_gain * 1.45);
+            let y_l = self.sat_l.process(sp_l * master_gain * 3.0);
+            let y_r = self.sat_r.process(sp_r * master_gain * 3.0);
 
             out_l[s] = soft_limit(y_l);
             out_r[s] = soft_limit(y_r);

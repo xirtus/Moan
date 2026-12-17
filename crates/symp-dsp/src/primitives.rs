@@ -11,7 +11,7 @@ use alloc::{boxed::Box, vec};
 #[allow(unused_imports)]
 use crate::no_std_math::{F64Ext, FloatExt};
 
-use core::f32::consts::{LN_2, PI, TAU};
+use core::f32::consts::{PI, TAU};
 
 /// Overflow-safe First-Order Antiderivative Anti-Aliasing (ADAA1) for `tanh(x)`.
 ///
@@ -21,7 +21,7 @@ use core::f32::consts::{LN_2, PI, TAU};
 #[derive(Debug, Clone, Copy)]
 pub struct Adaa1Tanh {
     x1: f32,
-    f1_x1: f32,
+    f1_x1: f64,
 }
 
 impl Adaa1Tanh {
@@ -39,19 +39,21 @@ impl Adaa1Tanh {
 
     /// Overflow-safe `ln(cosh(x))`.
     #[inline]
-    fn antiderivative(x: f32) -> f32 {
-        let ax = x.abs();
-        ax + (-2.0 * ax).exp().ln_1p() - LN_2
+    fn antiderivative(x: f32) -> f64 {
+        // The divided difference can amplify cancellation by ~100,000x.
+        // Preserve the guard digits through subtraction, especially on tails.
+        let ax = f64::from(x).abs();
+        ax + (-2.0 * ax).exp().ln_1p() - core::f64::consts::LN_2
     }
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let f1_x = Self::antiderivative(x);
-        let dx = x - self.x1;
+        let dx = f64::from(x) - f64::from(self.x1);
         let y = if dx.abs() < 1e-5 {
-            (0.5 * (x + self.x1)).tanh()
+            (0.5 * x + 0.5 * self.x1).tanh()
         } else {
-            (f1_x - self.f1_x1) / dx
+            ((f1_x - self.f1_x1) / dx) as f32
         };
         self.x1 = x;
         self.f1_x1 = f1_x;
@@ -677,10 +679,38 @@ impl CytomicSvf {
     }
 }
 
+/// Two-point PolyBLAMP (Esqueda et al. 2016). Integrating the quadratic PolyBLEP for a
+/// two-unit step gives dt/3 at the corner, so a unit step needs dt/6.
+#[inline]
+fn poly_blamp(t: f32, dt: f32) -> f32 {
+    let distance = t.min(1.0 - t);
+    if distance >= dt {
+        return 0.0;
+    }
+    let u = 1.0 - distance / dt;
+    (dt / 6.0) * u * u * u
+}
+
+/// Band-limited PolyBLAMP Triangle wave at phase `p in [0, 1)`.
+#[inline]
+pub(crate) fn blamp_triangle(p: f32, dt: f32) -> f32 {
+    let naive = if p < 0.5 {
+        4.0 * p - 1.0
+    } else {
+        3.0 - 4.0 * p
+    };
+    let mut p2 = p + 0.5;
+    if p2 >= 1.0 {
+        p2 -= 1.0;
+    }
+    // Slope changes by +8 at p=0 and -8 at p=0.5
+    naive + 8.0 * poly_blamp(p, dt) - 8.0 * poly_blamp(p2, dt)
+}
+
 /// Band-limited PolyBLEP oscillator (Sine / Saw / Square) for sub-oscillators & test signals.
 #[derive(Debug, Clone, Copy)]
 pub struct PolyBlepOsc {
-    phase: f32,
+    phase: f64,
 }
 
 impl PolyBlepOsc {
@@ -707,8 +737,8 @@ impl PolyBlepOsc {
 
     #[inline]
     pub fn next_sine(&mut self, freq_hz: f32, sample_rate: f32) -> f32 {
-        let dt = (freq_hz / sample_rate).clamp(0.0, 0.48);
-        let y = (self.phase * TAU).sin();
+        let dt = (f64::from(freq_hz) / f64::from(sample_rate)).clamp(0.0, 0.48);
+        let y = (self.phase as f32 * TAU).sin();
         self.phase += dt;
         if self.phase >= 1.0 {
             self.phase -= 1.0;
@@ -718,15 +748,18 @@ impl PolyBlepOsc {
 
     #[inline]
     pub fn next_square(&mut self, freq_hz: f32, sample_rate: f32) -> f32 {
+        // Keep the pulse accumulator in lockstep with the four-wide PWM kernel.
         let dt = (freq_hz / sample_rate).clamp(1e-6, 0.48);
-        let mut y = if self.phase < 0.5 { 1.0 } else { -1.0 };
-        y += Self::poly_blep(self.phase, dt);
-        let p2 = (self.phase + 0.5) - (self.phase + 0.5).floor();
+        let mut phase = self.phase as f32;
+        let mut y = if phase < 0.5 { 1.0 } else { -1.0 };
+        y += Self::poly_blep(phase, dt);
+        let p2 = (phase + 0.5) - (phase + 0.5).floor();
         y -= Self::poly_blep(p2, dt);
-        self.phase += dt;
-        if self.phase >= 1.0 {
-            self.phase -= 1.0;
+        phase += dt;
+        if phase >= 1.0 {
+            phase -= 1.0;
         }
+        self.phase = f64::from(phase);
         y
     }
 }
@@ -734,11 +767,16 @@ impl PolyBlepOsc {
 /// Sample-rate-invariant Modulated All-Pass Plate Reverb (Dattorro-style figure-8 tank).
 /// Fixed power-of-two ring buffers heap-allocated once at construction (zero stack bloat,
 /// 100% zero-allocation inside `process()`, supports up to 192 kHz cleanly).
-const PLATE_BUF: usize = 16384; // > 85 ms even at 192 kHz
+// The longest diffuser needs 5,364 samples at 192 kHz. The two
+// modulated tanks need up to 17,843, including the LFO excursion.
+// Keep the total sample storage below the old eight 16k lines.
+const PLATE_BUF: usize = 8192;
+const TANK_BUF: usize = 32768;
+const TANK_MASK: usize = TANK_BUF - 1;
 const PLATE_MASK: usize = PLATE_BUF - 1;
 
-fn alloc_plate_buf() -> Box<[f32; PLATE_BUF]> {
-    vec![0.0_f32; PLATE_BUF]
+fn alloc_plate_buf<const N: usize>() -> Box<[f32; N]> {
+    vec![0.0_f32; N]
         .into_boxed_slice()
         .try_into()
         .unwrap_or_else(|_| unreachable!())
@@ -782,7 +820,7 @@ impl PlateAllpass {
 
 #[derive(Clone)]
 struct PlateDelay {
-    buf: Box<[f32; PLATE_BUF]>,
+    buf: Box<[f32; TANK_BUF]>,
     idx: usize,
 }
 
@@ -802,17 +840,26 @@ impl PlateDelay {
     #[inline]
     fn push(&mut self, x: f32) {
         self.buf[self.idx] = x;
-        self.idx = (self.idx + 1) & PLATE_MASK;
+        self.idx = (self.idx + 1) & TANK_MASK;
     }
 
     #[inline]
-    fn read_linear(&self, delay: f32) -> f32 {
-        let d = delay.clamp(2.0, (PLATE_BUF - 4) as f32);
+    fn read_cubic(&self, delay: f32) -> f32 {
+        let d = delay.clamp(2.0, (TANK_BUF - 4) as f32);
         let fl = d.floor();
-        let i0 = self.idx.wrapping_sub(fl as usize) & PLATE_MASK;
-        let i1 = self.idx.wrapping_sub(fl as usize + 1) & PLATE_MASK;
+        let i0 = self.idx.wrapping_sub(fl as usize) & TANK_MASK;
+        let i1 = self.idx.wrapping_sub(fl as usize + 1) & TANK_MASK;
         let frac = d - fl;
-        self.buf[i0] + frac * (self.buf[i1] - self.buf[i0])
+        // Four-point Lagrange reduces the unintended moving low-pass
+        // of linear interpolation. The dedicated damping pole sets tone.
+        let a = self.buf[(i0 + 1) & TANK_MASK];
+        let b = self.buf[i0];
+        let c = self.buf[i1];
+        let d = self.buf[i1.wrapping_sub(1) & TANK_MASK];
+        let u = 1.0 - frac;
+        let w = frac * u;
+        (u * b + frac * c) * (1.0 + 0.5 * w)
+            - (w / 6.0) * ((1.0 + u) * a + (1.0 + frac) * d)
     }
 }
 
@@ -828,7 +875,7 @@ pub struct PlateReverb {
     tank_len_r: f32,
     lp_l: f32,
     lp_r: f32,
-    lfo_phase: f32,
+    lfo_phase: f64,
     denormal_flip: f32,
 }
 
@@ -866,8 +913,8 @@ impl PlateReverb {
         self.in_diff[3].set_delay((410.0 * s) as usize);
         self.tank_ap_l.set_delay((992.0 * s) as usize);
         self.tank_ap_r.set_delay((1341.0 * s) as usize);
-        self.tank_len_l = (4217.0 * s).clamp(64.0, (PLATE_BUF - 32) as f32);
-        self.tank_len_r = (4453.0 * s).clamp(64.0, (PLATE_BUF - 32) as f32);
+        self.tank_len_l = (4217.0 * s).clamp(64.0, (TANK_BUF - 32) as f32);
+        self.tank_len_r = (4453.0 * s).clamp(64.0, (TANK_BUF - 32) as f32);
     }
 
     pub fn clear(&mut self) {
@@ -880,6 +927,8 @@ impl PlateReverb {
         self.tank_d_r.clear();
         self.lp_l = 0.0;
         self.lp_r = 0.0;
+        self.lfo_phase = 0.0;
+        self.denormal_flip = 1e-20;
     }
 
     /// Process stereo input through modulated Dattorro plate tank (`size` and `damp` in `0..1`).
@@ -895,11 +944,11 @@ impl PlateReverb {
         x = self.in_diff[3].process(x, 0.62);
 
         // Slow tank modulation (~0.55 Hz, ±0.16 ms) dissolves metallic modes
-        self.lfo_phase += 0.55 / self.sample_rate;
+        self.lfo_phase += 0.55 / f64::from(self.sample_rate);
         if self.lfo_phase >= 1.0 {
             self.lfo_phase -= 1.0;
         }
-        let mod_ms = 0.16 * (self.lfo_phase * TAU).sin();
+        let mod_ms = 0.16 * (self.lfo_phase as f32 * TAU).sin();
         let mod_samps = mod_ms * 0.001 * self.sample_rate;
 
         let decay = 0.45 + 0.46 * size.clamp(0.0, 1.0);
@@ -907,8 +956,8 @@ impl PlateReverb {
         let damp_fc = 12_000.0 * (1500.0 / 12_000.0_f32).powf(damp.clamp(0.0, 1.0));
         let damp_a = (-TAU * damp_fc / self.sample_rate).exp().clamp(0.05, 0.98);
 
-        let fb_l = self.tank_d_r.read_linear(self.tank_len_r - mod_samps);
-        let fb_r = self.tank_d_l.read_linear(self.tank_len_l + mod_samps);
+        let fb_l = self.tank_d_r.read_cubic(self.tank_len_r - mod_samps);
+        let fb_r = self.tank_d_l.read_cubic(self.tank_len_l + mod_samps);
 
         self.lp_l = (1.0 - damp_a) * fb_l + damp_a * self.lp_l;
         self.lp_r = (1.0 - damp_a) * fb_r + damp_a * self.lp_r;
@@ -919,10 +968,10 @@ impl PlateReverb {
         self.tank_d_l.push(tl);
         self.tank_d_r.push(tr);
 
-        let out_l = 0.55 * self.tank_d_l.read_linear(self.tank_len_l * 0.31)
-            + 0.45 * self.tank_d_r.read_linear(self.tank_len_r * 0.67);
-        let out_r = 0.55 * self.tank_d_r.read_linear(self.tank_len_r * 0.29)
-            + 0.45 * self.tank_d_l.read_linear(self.tank_len_l * 0.71);
+        let out_l = 0.55 * self.tank_d_l.read_cubic(self.tank_len_l * 0.31)
+            + 0.45 * self.tank_d_r.read_cubic(self.tank_len_r * 0.67);
+        let out_r = 0.55 * self.tank_d_r.read_cubic(self.tank_len_r * 0.29)
+            + 0.45 * self.tank_d_l.read_cubic(self.tank_len_l * 0.71);
         (out_l, out_r)
     }
 }
@@ -1159,5 +1208,112 @@ mod tests {
             (final_t20 - 0.5).abs() < 1e-3,
             "Target 20 expected 0.5*1.0 = 0.5, got {final_t20}"
         );
+    }
+}
+
+#[cfg(test)]
+mod triangle_tests {
+    use super::blamp_triangle;
+
+    #[test]
+    fn triangle_corners_stay_monotone_and_symmetric() {
+        for dt in [0.0, 0.001, 0.125, 0.25, 0.45] {
+            let mut last = -1.0;
+            for i in 0..1024 {
+                let p = i as f32 / 2048.0;
+                let y = blamp_triangle(p, dt);
+                assert!(y >= last - 1e-6 && y <= 1.0);
+                assert!((y + blamp_triangle(p + 0.5, dt)).abs() < 1e-6);
+                last = y;
+            }
+        }
+    }
+
+    #[test]
+    fn coherent_triangle_rejects_folded_harmonics() {
+        // Odd cycle counts visit every phase once. Project onto all legal
+        // triangle harmonics, then use Parseval to measure the residual.
+        const N: usize = 1024;
+        for (cycles, ceiling_db) in [
+            (41, -50.0),
+            (83, -42.0),
+            (127, -39.0),
+            (201, -28.0),
+            (307, -48.0),
+        ] {
+            let dt = cycles as f32 / N as f32;
+            let samples: [f64; N] = std::array::from_fn(|i| {
+                let phase = (i * cycles % N) as f32 / N as f32;
+                blamp_triangle(phase, dt) as f64
+            });
+            let total = samples.iter().map(|y| y * y).sum::<f64>() / N as f64;
+            let mut legal = 0.0;
+            for bin in (cycles..N / 2).step_by(2 * cycles) {
+                let mut sin = 0.0;
+                let mut cos = 0.0;
+                for (i, y) in samples.iter().enumerate() {
+                    let angle = std::f64::consts::TAU * (i * bin % N) as f64 / N as f64;
+                    let (s, c) = angle.sin_cos();
+                    sin += y * s;
+                    cos += y * c;
+                }
+                legal += 2.0 * (sin * sin + cos * cos) / (N * N) as f64;
+            }
+            let residual_db = 10.0 * ((total - legal) / total).log10();
+            assert!(total > 0.15 && total < 0.34, "{cycles} cycles: {total}");
+            assert!(residual_db < ceiling_db, "{cycles} cycles: {residual_db:.2} dB");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod voice_quality {
+    use super::*;
+
+    #[test]
+    fn quiet_saturation_tracks_integral() {
+        let mut sat = Adaa1Tanh::new();
+        for amp in [0.0001, 0.001, 0.01, 0.2] {
+            sat.clear();
+            let mut prev = 0.0_f64;
+            let mut sum = 0.0;
+            for n in 0..48000 {
+                let x = (amp * (n as f64 * core::f64::consts::TAU * 997.0 / 48000.0).sin()) as f32;
+                let y = f64::from(sat.process(x));
+                // Independent Simpson quadrature along the input segment.
+                let value = f64::from(x);
+                let target = (prev.tanh() + 4.0 * ((prev + value) * 0.5).tanh() + value.tanh()) / 6.0;
+                sum += (y - target).powi(2);
+                prev = value;
+            }
+            let rms = (sum / 48000.0_f64).sqrt();
+            eprintln!("amp={amp} residual={:.3} dBFS", 20.0 * rms.log10());
+            assert!(rms < 1e-7);
+        }
+    }
+
+    #[test]
+    fn sub_oscillator_closes_after_integer_cycles() {
+        let mut osc = PolyBlepOsc::new();
+        for _ in 0..192000 {
+            osc.next_sine(25.0, 192000.0);
+        }
+        let residual = osc.next_sine(25.0, 192000.0).abs();
+        eprintln!("25 Hz residual after 1s={residual:.9}");
+        assert!(residual < 1e-6);
+    }
+
+    #[test]
+    fn plate_maintains_distinct_stereo_times() {
+        let mut p = PlateReverb::new(192000.0);
+        eprintln!("tank lengths {} {}", p.tank_len_l, p.tank_len_r);
+        assert_eq!((p.tank_len_l, p.tank_len_r), (16868.0, 17812.0));
+        let impulse = |p: &mut PlateReverb| {
+            (0..32001).map(|i| p.process(if i == 0 { 1.0 } else { 0.0 }, 0.0, 0.7, 0.3))
+                .collect::<Vec<_>>()
+        };
+        let original = impulse(&mut p);
+        p.clear();
+        assert!(original == impulse(&mut p));
     }
 }

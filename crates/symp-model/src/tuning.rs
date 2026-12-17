@@ -67,8 +67,12 @@ fn parse_scl_pitch(line: &str) -> Result<f32, &'static str> {
     } else if let Some(slash) = token.find('/') {
         let num_str = &token[..slash];
         let den_str = &token[slash + 1..];
-        let num: u64 = num_str.parse().map_err(|_| "invalid ratio numerator in .scl")?;
-        let den: u64 = den_str.parse().map_err(|_| "invalid ratio denominator in .scl")?;
+        let num: u64 = num_str
+            .parse()
+            .map_err(|_| "invalid ratio numerator in .scl")?;
+        let den: u64 = den_str
+            .parse()
+            .map_err(|_| "invalid ratio denominator in .scl")?;
         if num == 0 || den == 0 {
             return Err("ratio numerator and denominator must be > 0 in .scl");
         }
@@ -86,36 +90,13 @@ fn parse_scl_pitch(line: &str) -> Result<f32, &'static str> {
     }
 }
 
-impl TuningTable {
-    /// Standard 12-TET tuning with A4 (MIDI 69) = 440.0 Hz.
-    pub fn twelve_tet() -> Self {
-        Self::twelve_tet_a4(440.0)
-    }
+struct Scale {
+    ratios: [f32; MAX_SCL_DEGREES],
+    count: usize,
+}
 
-    /// Standard 12-TET tuning with custom A4 reference frequency.
-    pub fn twelve_tet_a4(a4_hz: f32) -> Self {
-        let mut freqs = [0.0_f32; 128];
-        let mut i = 0usize;
-        while i < 128 {
-            freqs[i] = a4_hz * 2.0_f32.powf((i as f32 - 69.0) / 12.0);
-            i += 1;
-        }
-        Self { freqs }
-    }
-
-    /// Parse a Scala `.scl` microtuning definition into a 128-note frequency table
-    /// with zero heap allocations.
-    ///
-    /// - `base_note`: MIDI note number anchored to `base_hz` (e.g., `69` for A4 or `60` for C4).
-    /// - `base_hz`: Reference frequency in Hz for `base_note` (e.g., `440.0` or `261.6256`).
-    pub fn from_scl(scl_text: &str, base_note: u8, base_hz: f32) -> Result<Self, &'static str> {
-        if base_note > 127 {
-            return Err("base_note must be in 0..=127");
-        }
-        if !base_hz.is_finite() || base_hz <= 0.0 {
-            return Err("base_hz must be finite and > 0");
-        }
-
+impl Scale {
+    fn parse(scl_text: &str) -> Result<Self, &'static str> {
         let mut lines = scl_text.lines();
 
         // 1. First non-comment line is the scale description (may be blank).
@@ -174,27 +155,145 @@ impl TuningTable {
             return Err("fewer pitch entries than declared count in .scl");
         }
 
-        // The last pitch entry defines the period (typically 2/1 or 1200.0 cents).
-        let period_ratio = ratios[count - 1];
-        if !period_ratio.is_finite() || period_ratio <= 0.0 {
-            return Err("invalid period ratio in .scl");
-        }
+        Ok(Self { ratios, count })
+    }
 
-        // 4. Populate all 128 MIDI notes by period wrapping around `base_note`.
+    fn ratio(&self, degree: i32) -> f32 {
+        let count = self.count as i32;
+        let periods = degree.div_euclid(count);
+        let step = degree.rem_euclid(count) as usize;
+        let ratio = if step == 0 {
+            1.0
+        } else {
+            self.ratios[step - 1]
+        };
+        pow_int(self.ratios[self.count - 1], periods) * ratio
+    }
+}
+
+fn next_kbm_int<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> Result<i32, &'static str> {
+    tokens
+        .next()
+        .and_then(|token| token.parse().ok())
+        .ok_or("invalid Scala keyboard mapping integer")
+}
+
+impl TuningTable {
+    /// Standard 12-TET tuning with A4 (MIDI 69) = 440.0 Hz.
+    pub fn twelve_tet() -> Self {
+        Self::twelve_tet_a4(440.0)
+    }
+
+    /// Standard 12-TET tuning with custom A4 reference frequency.
+    pub fn twelve_tet_a4(a4_hz: f32) -> Self {
         let mut freqs = [0.0_f32; 128];
-        let count_i32 = count as i32;
-        let base_i32 = base_note as i32;
-        let mut m = 0usize;
-        while m < 128 {
-            let diff = m as i32 - base_i32;
-            let periods = diff.div_euclid(count_i32);
-            let degree = diff.rem_euclid(count_i32) as usize;
-            let deg_ratio = if degree == 0 { 1.0 } else { ratios[degree - 1] };
-            let hz = base_hz * pow_int(period_ratio, periods) * deg_ratio;
-            freqs[m] = hz;
-            m += 1;
+        let mut i = 0usize;
+        while i < 128 {
+            freqs[i] = a4_hz * 2.0_f32.powf((i as f32 - 69.0) / 12.0);
+            i += 1;
+        }
+        Self { freqs }
+    }
+
+    /// Parse a Scala `.scl` microtuning definition into a 128-note frequency table
+    /// with zero heap allocations.
+    ///
+    /// - `base_note`: MIDI note number anchored to `base_hz` (e.g., `69` for A4 or `60` for C4).
+    /// - `base_hz`: Reference frequency in Hz for `base_note` (e.g., `440.0` or `261.6256`).
+    pub fn from_scl(scl_text: &str, base_note: u8, base_hz: f32) -> Result<Self, &'static str> {
+        if base_note > 127 {
+            return Err("base_note must be in 0..=127");
+        }
+        if !base_hz.is_finite() || base_hz <= 0.0 {
+            return Err("base_hz must be finite and > 0");
         }
 
+        let scale = Scale::parse(scl_text)?;
+        Self::build(|note| Some(base_hz * scale.ratio(note - i32::from(base_note))))
+    }
+
+    /// Apply a Scala keyboard map, including its reference pitch and unmapped keys.
+    /// A frequency of zero marks an unmapped key.
+    pub fn from_scl_kbm(scl: &str, kbm: Option<&str>) -> Result<Self, &'static str> {
+        let scale = Scale::parse(scl)?;
+        let mut map = [None; MAX_SCL_DEGREES];
+        let (size, first, last, middle, reference, hz, octave) = if let Some(kbm) = kbm {
+            let mut tokens = kbm
+                .lines()
+                .filter_map(|line| line.split('!').next()?.split_whitespace().next());
+            let size = next_kbm_int(&mut tokens)?;
+            let first = next_kbm_int(&mut tokens)?;
+            let last = next_kbm_int(&mut tokens)?;
+            let middle = next_kbm_int(&mut tokens)?;
+            let reference = next_kbm_int(&mut tokens)?;
+            let hz = tokens
+                .next()
+                .and_then(|token| token.parse::<f32>().ok())
+                .ok_or("invalid KBM reference frequency")?;
+            let octave = next_kbm_int(&mut tokens)?;
+            if !(0..=MAX_SCL_DEGREES as i32).contains(&size)
+                || !(0..=1024).contains(&octave)
+                || ![first, last, middle, reference]
+                    .iter()
+                    .all(|note| (0..=127).contains(note))
+                || first > last
+                || !hz.is_finite()
+                || hz <= 0.0
+            {
+                return Err("invalid Scala keyboard mapping header");
+            }
+            for (slot, token) in map[..size as usize].iter_mut().zip(tokens) {
+                *slot = match token {
+                    "x" | "X" | "-1" => None,
+                    _ => Some(
+                        token
+                            .parse::<i32>()
+                            .ok()
+                            .filter(|degree| (-1024..=1024).contains(degree))
+                            .ok_or("invalid Scala keyboard mapping degree")?,
+                    ),
+                };
+            }
+            (size, first, last, middle, reference, hz, octave)
+        } else {
+            (0, 0, 127, 60, 69, 440.0, 0)
+        };
+
+        let degree = |note: i32| {
+            let offset = note - middle;
+            if size == 0 {
+                Some(offset)
+            } else {
+                let octave = if octave == 0 {
+                    scale.count as i32
+                } else {
+                    octave
+                };
+                map[offset.rem_euclid(size) as usize]
+                    .map(|step| step + offset.div_euclid(size) * octave)
+            }
+        };
+        let reference_ratio =
+            scale.ratio(degree(reference).ok_or("Scala reference note is unmapped")?);
+        Self::build(|note| {
+            (first..=last)
+                .contains(&note)
+                .then(|| degree(note))
+                .flatten()
+                .map(|step| hz * (scale.ratio(step) / reference_ratio))
+        })
+    }
+
+    fn build(mut frequency: impl FnMut(i32) -> Option<f32>) -> Result<Self, &'static str> {
+        let mut freqs = [0.0; 128];
+        for (note, output) in freqs.iter_mut().enumerate() {
+            if let Some(hz) = frequency(note as i32) {
+                if !hz.is_finite() || hz <= 0.0 {
+                    return Err("Scala tuning produced an invalid frequency");
+                }
+                *output = hz;
+            }
+        }
         Ok(Self { freqs })
     }
 
@@ -311,10 +410,10 @@ mod tests {
             (64, 3.0 / 2.0),
             (65, 5.0 / 3.0),
             (66, 15.0 / 8.0),
-            (67, 2.0),         // +1 period (7 degrees above 60)
-            (53, 0.5),         // -1 period (7 degrees below 60)
+            (67, 2.0),              // +1 period (7 degrees above 60)
+            (53, 0.5),              // -1 period (7 degrees below 60)
             (59, 0.5 * 15.0 / 8.0), // 1 degree below 60 = 15/16
-            (74, 4.0),         // +2 periods
+            (74, 4.0),              // +2 periods
         ];
 
         for (note, ratio) in expected_ratios {
@@ -379,5 +478,20 @@ mod tests {
         assert!(TuningTable::from_scl("desc\n3\n100.0\n200.0\n", 69, 440.0).is_err());
         assert!(TuningTable::from_scl("desc\n1\n2/1\n", 128, 440.0).is_err());
         assert!(TuningTable::from_scl("desc\n1\n2/1\n", 69, 0.0).is_err());
+    }
+
+    #[test]
+    fn keyboard_map_sets_reference_and_skips_unmapped_keys() {
+        let scale = "Test\n3\n5/4\n3/2\n2/1\n";
+        let map = "! keyboard mapping\n3\n48\n72\n60\n60\n256.0\n3\n0\nx\n2\n";
+        let tuning = TuningTable::from_scl_kbm(scale, Some(map)).unwrap();
+        assert_eq!(tuning.note_to_hz(47), 0.0);
+        assert_eq!(tuning.note_to_hz(57), 128.0);
+        assert_eq!(tuning.note_to_hz(60), 256.0);
+        assert_eq!(tuning.note_to_hz(61), 0.0);
+        assert_eq!(tuning.note_to_hz(62), 384.0);
+        assert_eq!(tuning.note_to_hz(63), 512.0);
+        assert_eq!(tuning.note_to_hz(73), 0.0);
+        assert!(TuningTable::from_scl_kbm(scale, Some(&map.replace("60\n256.0", "61\n256.0"))).is_err());
     }
 }

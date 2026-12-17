@@ -291,6 +291,7 @@ const APPLY_ORDER: [u32; POLY5_PARAM_COUNT] = {
 
 #[derive(Clone, Copy, Default)]
 struct Mono {
+    started: bool,
     control_count: f32,
     knob_smoothing_counter: i32,
     glide: f32,
@@ -298,7 +299,7 @@ struct Mono {
     glide_out: f32,
     glide_inc: f32,
 
-    lfo_phase: f32,
+    lfo_phase: f64,
     lfo_freq: f32,
     lfo_saw_a: f32,
     lfo_triangle_a: f32,
@@ -491,7 +492,7 @@ struct Voice {
     filter_s: [f32; 4],
     filter_x: f32,
     filter_xn: [f32; 4],
-    filter_f0: [f32; 4],
+    filter_f0: [f64; 4],
 
     mpe_pressure: f32,
     mpe_pitch_offset: f32,
@@ -585,11 +586,11 @@ fn fasttanhf(x: f32) -> f32 {
 }
 
 #[inline]
-fn logcosh(x: f32) -> f32 {
+fn logcosh(x: f32) -> f64 {
     if x.abs() < 12.0 {
-        ((x as f64).cosh_ext()).ln() as f32
+        ((x as f64).cosh_ext()).ln()
     } else {
-        x.abs() - core::f32::consts::LN_2
+        x.abs() as f64 - core::f64::consts::LN_2
     }
 }
 
@@ -605,7 +606,7 @@ impl CoshExt for f64 {
 }
 
 #[inline]
-fn tanhaa(x: f32, x_out: &mut f32, out_f0: &mut f32) -> f32 {
+fn tanhaa(x: f32, x_out: &mut f32, out_f0: &mut f64) -> f32 {
     let x2 = *x_out;
     *x_out = x;
     let dx = x - x2;
@@ -617,7 +618,7 @@ fn tanhaa(x: f32, x_out: &mut f32, out_f0: &mut f32) -> f32 {
             *out_f0 = logcosh(x2);
         }
         let f0 = logcosh(x);
-        let y = (f0 - *out_f0) / dx;
+        let y = ((f0 - *out_f0) / (x as f64 - x2 as f64)) as f32;
         *out_f0 = f0;
         y
     }
@@ -1804,6 +1805,16 @@ impl SympPoly5ProEngine {
 
     #[inline]
     fn tick(&mut self) -> (f32, f32) {
+        // A fresh patch has no preceding signal to crossfade from. Starting
+        // dry and master gains at zero multiplies the VCA attack by t².
+        if !self.st.started {
+            self.st.started = true;
+            self.st.volume_smooth = self.st.volume_final;
+            self.st.delay_wet_smooth = self.st.delay_wet_final;
+            self.st.delay_dry_smooth = self.st.delay_dry_final;
+            self.st.delay_feedback_smooth = self.st.delay_feedback_final;
+            self.st.smoother_count = 0;
+        }
         let tau = self.tau;
         let active = self.active_voices as usize;
         let lfo_pulse;
@@ -1813,13 +1824,13 @@ impl SympPoly5ProEngine {
         // ---- LFO -------------------------------------------------------------------------
         {
             let inc = self.st.lfo_freq * tau;
-            self.st.lfo_phase += inc;
+            self.st.lfo_phase += f64::from(inc);
             if self.st.lfo_pulse_sign {
-                let diff = 1.0 - self.st.lfo_phase;
+                let diff = 1.0 - self.st.lfo_phase as f32;
                 if diff > 0.5 * inc {
                     lfo_pulse = self.st.lfo_pulse_a;
-                    lfo_saw = self.st.lfo_saw_a * self.st.lfo_phase;
-                    lfo_tri = self.st.lfo_triangle_a * (2.0 * self.st.lfo_phase - 1.5);
+                    lfo_saw = self.st.lfo_saw_a * self.st.lfo_phase as f32;
+                    lfo_tri = self.st.lfo_triangle_a * (2.0 * self.st.lfo_phase as f32 - 1.5);
                 } else {
                     let diff_inc = 0.5 + diff / inc;
                     lfo_pulse = self.st.lfo_pulse_a * diff_inc;
@@ -1838,10 +1849,10 @@ impl SympPoly5ProEngine {
                     }
                 }
             } else {
-                let diff = 0.5 - self.st.lfo_phase;
+                let diff = 0.5 - self.st.lfo_phase as f32;
                 if diff > 0.5 * inc {
                     lfo_pulse = 0.0;
-                    lfo_tri = self.st.lfo_triangle_a * (0.5 - 2.0 * self.st.lfo_phase);
+                    lfo_tri = self.st.lfo_triangle_a * (0.5 - 2.0 * self.st.lfo_phase as f32);
                 } else {
                     lfo_pulse = self.st.lfo_pulse_a * (0.5 - diff / inc);
                     lfo_tri = self.st.lfo_triangle_a * (-0.5 + inc);
@@ -1857,7 +1868,7 @@ impl SympPoly5ProEngine {
                         }
                     }
                 }
-                lfo_saw = self.st.lfo_saw_a * self.st.lfo_phase;
+                lfo_saw = self.st.lfo_saw_a * self.st.lfo_phase as f32;
             }
         }
 
@@ -2559,6 +2570,40 @@ impl SympInstrument for SympPoly5ProEngine {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn poly5_aa_small_steps_follow_tanh_integral() {
+        let mut x = 0.;
+        let mut cache = 0.;
+        for i in -6000..6000 {
+            let next = i as f32 * 0.0011;
+            let previous = x;
+            let y = tanhaa(next, &mut x, &mut cache);
+            let reference = (logcosh(next) - logcosh(previous)) / (next as f64 - previous as f64);
+            assert!((y as f64 - reference).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn poly5_cold_attack_and_live_volume() {
+        for sr in [44100., 48000., 96000., 192000.] {
+            let mut e = SympPoly5ProEngine::new(sr);
+            let mut l = [0.; 4096];
+            let mut r = [0.; 4096];
+            let n = (sr * 0.01) as usize;
+            e.render(&chord(), &mut l[..n], &mut r[..n]);
+            let rms = (l[..n].iter().map(|x| x*x).sum::<f32>() / n as f32).sqrt();
+            println!("Poly-5 first 10 ms at {sr} Hz RMS {rms}");
+            assert_eq!(e.st.volume_smooth, e.st.volume_final);
+            assert_eq!(e.st.delay_dry_smooth, e.st.delay_dry_final);
+            let old = e.st.volume_smooth;
+            e.st.volume_final = 0.;
+            e.smoother();
+            e.tick();
+            assert!(e.st.volume_smooth > 0.99 * old && e.st.volume_smooth < old);
+        }
+    }
+
     use super::*;
 
     fn chord() -> [SympEvent; 4] {

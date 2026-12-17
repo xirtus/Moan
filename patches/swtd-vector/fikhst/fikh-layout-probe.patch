@@ -1,0 +1,18 @@
+diff --git a/tools/render/render.cpp b/tools/render/render.cpp
+index 7aaf480..c1d7017 100644
+--- a/tools/render/render.cpp
++++ b/tools/render/render.cpp
+@@ -56,6 +56,13 @@ int main(int argc, char **argv)
+             }
+         }
+         if (touch >= 0) panel.touched(touch);
++        if (std::getenv("FK_LAYOUT") != nullptr)
++            for (auto* child : panel.getChildren()) {
++                auto* control = dynamic_cast<fk_ui::Control*>(child);
++                std::cout << typeid(*child).name() << '\t' << (control ? control->label.replaceCharacter(10,' ') : child->getName()) << '\t'
++                          << (control ? control->param : -1) << '\t' << child->getBounds().toString()
++                          << '\t' << child->isVisible() << '\n';
++            }
+         auto img = panel.createComponentSnapshot(panel.getLocalBounds(), true, scale);
+         juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(out);
+         f.deleteFile();

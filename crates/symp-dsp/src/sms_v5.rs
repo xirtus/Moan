@@ -413,8 +413,8 @@ struct SmsV5Voice {
     legato_dip_s: f32,
     res_pos: f32,
     res_active: bool,
-    vib_phase: f32,
-    drift_phase: f32,
+    vib_phase: f64,
+    drift_phase: f64,
     harm_phases: [f32; NUM_HARMONICS],
     cur_amps: [f32; NUM_HARMONICS],
     target_amps: [f32; NUM_HARMONICS],
@@ -869,10 +869,10 @@ impl SympInstrument for SympSmsV5Engine {
                 // Human vibrato with natural 220 ms delayed onset
                 let eff_vib_depth = (self.vibrato_depth + self.cc1_mod * 0.55).clamp(0.0, 1.0);
                 let vib_ramp = ((v.age_s - 0.18) / 0.28).clamp(0.0, 1.0);
-                v.vib_phase = (v.vib_phase + self.vibrato_rate * inv_sr) % 1.0;
-                v.drift_phase = (v.drift_phase + 0.37 * inv_sr) % 1.0;
-                let vib_wave = (v.vib_phase * TAU).sin()
-                    * (0.88 + 0.12 * (v.drift_phase * TAU).sin());
+                v.vib_phase = (v.vib_phase + f64::from(self.vibrato_rate * inv_sr)) % 1.0;
+                v.drift_phase = (v.drift_phase + f64::from(0.37 * inv_sr)) % 1.0;
+                let vib_wave = (v.vib_phase as f32 * TAU).sin()
+                    * (0.88 + 0.12 * (v.drift_phase as f32 * TAU).sin());
                 // Max ~28 cents vibrato at depth=1.0
                 let vib_semi = vib_wave * eff_vib_depth * vib_ramp * 0.28;
                 // Natural vibrato amplitude/brightness shimmer (body-resonance FM->AM coupling)

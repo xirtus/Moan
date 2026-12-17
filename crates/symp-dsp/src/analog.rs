@@ -41,7 +41,7 @@ use symp_model::{
     midi_note_to_hz, ParamSpec, PresetMeta, SympEvent, SympEventKind, SympInstrument, TuningTable,
 };
 
-use crate::primitives::{Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
+use crate::primitives::{blamp_triangle, Adaa1Tanh, CytomicSvf, PlateReverb, PolyBlepOsc, SrDcBlocker, SvfMode};
 use crate::rng::DetRng;
 use crate::smoother::Smoother;
 use crate::space::soft_limit;
@@ -72,24 +72,6 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
     }
 }
 
-/// Second-order integrated 2-point PolyBLAMP residual for a unit slope change
-/// (`Δs = +1` per unit phase; Esqueda et al. 2016, coefficient `1/6`).
-#[inline]
-fn poly_blamp(t: f32, dt: f32) -> f32 {
-    if dt <= 1e-7 {
-        return 0.0;
-    }
-    if t < dt {
-        let u = t / dt - 1.0;
-        -(1.0 / 6.0) * u * u * u * dt
-    } else if t > 1.0 - dt {
-        let u = (t - 1.0) / dt + 1.0;
-        (1.0 / 6.0) * u * u * u * dt
-    } else {
-        0.0
-    }
-}
-
 /// Band-limited PolyBLEP Sawtooth at phase `p in [0, 1)`.
 #[inline]
 fn blep_saw(p: f32, dt: f32) -> f32 {
@@ -110,22 +92,6 @@ fn blep_pulse(p: f32, dt: f32, pw: f32) -> f32 {
     y -= poly_blep(p2, dt);
     // Remove pulse-width DC offset so PWM modulation stays centered
     y - (2.0 * w - 1.0)
-}
-
-/// Band-limited PolyBLAMP Triangle wave at phase `p in [0, 1)`.
-#[inline]
-fn blamp_triangle(p: f32, dt: f32) -> f32 {
-    let naive = if p < 0.5 {
-        4.0 * p - 1.0
-    } else {
-        3.0 - 4.0 * p
-    };
-    let mut p2 = p + 0.5;
-    if p2 >= 1.0 {
-        p2 -= 1.0;
-    }
-    // Slope changes by +8 at p=0 and -8 at p=0.5
-    naive + 8.0 * poly_blamp(p, dt) - 8.0 * poly_blamp(p2, dt)
 }
 
 /// Sample-rate-invariant exponential ADSR envelope generator.
@@ -235,18 +201,20 @@ fn read_ring_linear(buf: &[f32], mask: usize, write_idx: usize, delay_samples: f
 struct ThermalDrift {
     value: f32,
     target: f32,
-    phase: f32,
+    // Keep slow clocks in f64. Near half-cycle a rounded f32 increment
+    // can shift a slow modulation period by several percent at 192 kHz.
+    phase: f64,
     rate_hz: f32,
     init_value: f32,
     init_target: f32,
-    init_phase: f32,
+    init_phase: f64,
 }
 
 impl ThermalDrift {
     fn new(rng: &mut DetRng) -> Self {
         let init_value = rng.next_bipolar() * 0.25;
         let init_target = rng.next_bipolar() * 0.5;
-        let init_phase = (rng.next_bipolar() * 0.5 + 0.5) * 0.99;
+        let init_phase = ((rng.next_bipolar() * 0.5 + 0.5) * 0.99) as f64;
         Self {
             value: init_value,
             target: init_target,
@@ -266,7 +234,7 @@ impl ThermalDrift {
 
     #[inline]
     fn next(&mut self, sample_rate: f32, rng: &mut DetRng) -> f32 {
-        self.phase += self.rate_hz / sample_rate;
+        self.phase += self.rate_hz as f64 / sample_rate as f64;
         if self.phase >= 1.0 {
             self.phase -= 1.0;
             self.target = rng.next_bipolar();
@@ -392,8 +360,8 @@ struct Mn3009Chorus {
     buf_l: Vec<f32>,
     buf_r: Vec<f32>,
     idx: usize,
-    lfo_a: f32,
-    lfo_b: f32,
+    lfo_a: f64,
+    lfo_b: f64,
     bbd_lp_l: f32,
     bbd_lp_r: f32,
     lp_coeff: f32,
@@ -454,20 +422,20 @@ impl Mn3009Chorus {
             Poly60ChorusMode::ModeIAndII => (0.98, 1.65, 3.25, 1.37, 0.72),
         };
 
-        self.lfo_a += rate_a / self.sample_rate;
+        self.lfo_a += rate_a / self.sample_rate as f64;
         if self.lfo_a >= 1.0 {
             self.lfo_a -= 1.0;
         }
         if rate_b > 0.0 {
-            self.lfo_b += rate_b / self.sample_rate;
+            self.lfo_b += rate_b / self.sample_rate as f64;
             if self.lfo_b >= 1.0 {
                 self.lfo_b -= 1.0;
             }
         }
 
-        let tri_a = Self::triangle(self.lfo_a);
+        let tri_a = Self::triangle(self.lfo_a as f32);
         let tri_b = if rate_b > 0.0 {
-            Self::triangle(self.lfo_b)
+            Self::triangle(self.lfo_b as f32)
         } else {
             0.0
         };
@@ -593,7 +561,7 @@ pub struct SympPoly60Engine {
     voice_age_counter: u64,
     rng: DetRng,
     rng_init: DetRng,
-    lfo_phase: f32,
+    lfo_phase: f64,
     pitch_bend_semi: f32,
     mod_wheel: f32,
     cutoff_smoother: Smoother,
@@ -767,11 +735,11 @@ impl SympPoly60Engine {
             let base_cutoff = self.cutoff_smoother.next();
             let base_res = self.res_smoother.next();
 
-            self.lfo_phase += self.preset.lfo_rate_hz / sr;
+            self.lfo_phase += self.preset.lfo_rate_hz as f64 / sr as f64;
             if self.lfo_phase >= 1.0 {
                 self.lfo_phase -= 1.0;
             }
-            let lfo = (self.lfo_phase * TAU).sin();
+            let lfo = (self.lfo_phase as f32 * TAU).sin();
             let mod_scale = 1.0 + self.mod_wheel * 1.5;
 
             const POLY60_PAN_SPREAD: [f32; POLY60_VOICES] = [-0.28, 0.28, -0.18, 0.18, -0.09, 0.09];
@@ -1825,7 +1793,7 @@ pub struct SympPoly5Engine {
     voice_age_counter: u64,
     rng: DetRng,
     rng_init: DetRng,
-    lfo_phase: f32,
+    lfo_phase: f64,
     pitch_bend_semi: f32,
     mod_wheel: f32,
     cutoff_smoother: Smoother,
@@ -1834,7 +1802,7 @@ pub struct SympPoly5Engine {
     chorus_l: Vec<f32>,
     chorus_r: Vec<f32>,
     chorus_idx: usize,
-    chorus_lfo: f32,
+    chorus_lfo: f64,
     delay_l: Vec<f32>,
     delay_r: Vec<f32>,
     delay_idx: usize,
@@ -2014,11 +1982,11 @@ impl SympPoly5Engine {
             let base_cutoff = self.cutoff_smoother.next();
             let base_res = self.res_smoother.next();
 
-            self.lfo_phase += self.preset.lfo_rate_hz / sr;
+            self.lfo_phase += self.preset.lfo_rate_hz as f64 / sr as f64;
             if self.lfo_phase >= 1.0 {
                 self.lfo_phase -= 1.0;
             }
-            let lfo = (self.lfo_phase * TAU).sin();
+            let lfo = (self.lfo_phase as f32 * TAU).sin();
             let mod_scale = 1.0 + self.mod_wheel * 1.8;
 
             let mut mix_l = 0.0_f32;
@@ -2161,12 +2129,12 @@ impl SympPoly5Engine {
             }
 
             // Stereo Chorus
-            self.chorus_lfo += 0.58 / sr;
+            self.chorus_lfo += 0.58 / sr as f64;
             if self.chorus_lfo >= 1.0 {
                 self.chorus_lfo -= 1.0;
             }
-            let c_l = (self.chorus_lfo * TAU).sin();
-            let c_r = (self.chorus_lfo * TAU + 1.5708).sin();
+            let c_l = (self.chorus_lfo as f32 * TAU).sin();
+            let c_r = (self.chorus_lfo as f32 * TAU + 1.5708).sin();
             let c_del_l = (0.010 + 0.0032 * c_l) * sr;
             let c_del_r = (0.012 + 0.0032 * c_r) * sr;
             self.chorus_l[self.chorus_idx] = mix_l;
@@ -2909,6 +2877,21 @@ impl SympInstrument for SympPoly5Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poly60_dual_chorus_clocks_track_wall_time() {
+        for sr in [44_100, 48_000, 96_000, 192_000] {
+            let mut chorus = Mn3009Chorus::new(sr as f32);
+            for _ in 0..sr {
+                chorus.process(0.0, Poly60ChorusMode::ModeIAndII);
+            }
+            // Clock B starts at 0.25 cycles and wraps once in one second.
+            let a_ms = (chorus.lfo_a - 0.98).abs() * 1000.0 / 0.98;
+            let b_ms = (chorus.lfo_b - 0.62).abs() * 1000.0 / 1.37;
+            eprintln!("Poly-60 {sr}: chorus A {a_ms} ms, chorus B {b_ms} ms");
+            assert!(a_ms < 0.001 && b_ms < 0.001);
+        }
+    }
 
     fn assert_clean_stereo(l: &[f32], r: &[f32], min_rms: f32) {
         let mut peak = 0.0_f32;

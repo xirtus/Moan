@@ -233,6 +233,9 @@ pub struct TrackDoc {
     pub pan: f32,
     pub inserts: Vec<String>,
     pub instrument: Option<String>,
+    /// PMS Suite overrides. Program identity lives in instrument, never in a file path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pms_params: Vec<(usize, f32)>,
     /// Library category of the loaded patch.
     pub category: Option<String>,
     pub transpose: i8,
@@ -534,6 +537,7 @@ impl Default for TrackDoc {
             pan: 0.0,
             inserts: Vec::new(),
             instrument: None,
+            pms_params: Vec::new(),
             category: None,
             transpose: 0,
             velocity: 0,

@@ -301,7 +301,7 @@ pub struct Resonator {
     pub modulation_offset: f32,
     pub resolution: usize,
     previous_position: f32,
-    lfo_phase: f32,
+    lfo_phase: f64,
     bow_signal: f32,
     clock: usize,
     f: [Svf; MAX_MODES],
@@ -407,14 +407,14 @@ impl Resonator {
         let num_bowed = MAX_BOWED_MODES.min(num_modes);
         let pos_inc = (self.position - self.previous_position) / n as f32;
         for k in 0..n {
-            self.lfo_phase += self.modulation_frequency;
+            self.lfo_phase += f64::from(self.modulation_frequency);
             if self.lfo_phase >= 1.0 {
                 self.lfo_phase -= 1.0;
             }
             self.previous_position += pos_inc;
             let lfo = if self.lfo_phase > 0.5 { 1.0 - self.lfo_phase } else { self.lfo_phase };
             let mut amps = CosineOsc::approximate(self.previous_position);
-            let mut aux = CosineOsc::approximate(self.modulation_offset + lfo);
+            let mut aux = CosineOsc::approximate(self.modulation_offset + lfo as f32);
             let mut inp = input[k] * 0.125;
             let (mut sc, mut ss) = (0.0f32, 0.0f32);
             amps.start();

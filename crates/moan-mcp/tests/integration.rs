@@ -94,7 +94,7 @@ fn json_rpc_stdio_roundtrip_and_extensible_provider() {
     assert_eq!(lines[4]["id"], 5);
     let catalog_text = lines[4]["result"]["contents"][0]["text"].as_str().unwrap();
     let catalog: Vec<Value> = serde_json::from_str(catalog_text).unwrap();
-    assert_eq!(catalog.len(), moan_symp::CATALOG.len()); // 61 instruments + 12 FX = 73 plugins
+    assert_eq!(catalog.len(), moan_symp::CATALOG.len());
 
     assert_eq!(lines[5]["id"], 6);
     assert_eq!(lines[5]["result"]["structuredContent"]["pong"], true);

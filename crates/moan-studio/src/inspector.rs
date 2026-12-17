@@ -89,6 +89,7 @@ pub fn assign_hosted_instrument(
     if !info.name.is_empty() {
         track.name = info.name.clone();
     }
+    crate::pms_routing::detach(track);
     track.hosted_instrument = Some(crate::model::PluginSlot::from_info(info));
     track.symp = None;
     track.modular = None;
@@ -119,7 +120,7 @@ fn use_soundfont_file(p: &mut Project, ti: usize, path: String) {
         bank: first.0,
         program: first.1,
     });
-    p.tracks[ti].hosted_instrument = None;
+    crate::pms_routing::detach(&mut p.tracks[ti]);
     p.tracks[ti].epiano = None;
     p.tracks[ti].sampler = None;
     p.tracks[ti].drums = None;
@@ -172,7 +173,7 @@ fn key_name(key: u8) -> String {
 /// Makes the track play the Sampler with `source`, and not a SoundFont or the Electric Piano.
 fn use_sampler(p: &mut Project, ti: usize, source: crate::sampler_load::SamplerSource) {
     p.tracks[ti].sampler = Some(crate::model::SamplerUse::new(source));
-    p.tracks[ti].hosted_instrument = None;
+    crate::pms_routing::detach(&mut p.tracks[ti]);
     p.tracks[ti].soundfont = None;
     p.tracks[ti].epiano = None;
     p.tracks[ti].drums = None;
@@ -1214,7 +1215,14 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                     let current_hosted = p.tracks[ti].hosted_instrument.clone();
                     let hosted_shown = current_hosted
                         .as_ref()
-                        .map_or_else(|| tr("None").to_string(), |slot| slot.info.name.clone());
+                        .map_or_else(|| tr("None").to_string(), |slot| {
+                            if slot.info.id == crate::pms_routing::SUITE {
+                                if let Some(name) = p.tracks[ti].instrument {
+                                    return format!("PMS · {name}");
+                                }
+                            }
+                            slot.info.name.clone()
+                        });
                     let hosted_rect = Rect::from_min_size(pos2(vx, y + 2.0), vec2(vw, ROW_H - 4.0));
                     if let Some(resp) =
                         popup(ui, &g, hosted_rect, "hosted_instrument", &hosted_shown, true)
@@ -1225,7 +1233,8 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                                 .clicked()
                             {
                                 if p.tracks[ti].hosted_instrument.is_some() {
-                                    p.tracks[ti].hosted_instrument = None;
+                                    crate::pms_routing::detach(&mut p.tracks[ti]);
+                                    p.tracks[ti].instrument = Some("Built-in Synth");
                                     p.song_rev += 1;
                                 }
                                 ui.close();
@@ -1241,10 +1250,17 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                             if clap_plugins.is_empty() {
                                 ui.weak("No CLAP plug-ins scanned");
                             } else {
+                                if let Some(suite) = clap_plugins.iter().find(|i| i.id == crate::pms_routing::SUITE) {
+                                    crate::pms_routing::menu(ui, p, ti, suite);
+                                    ui.separator();
+                                }
                                 egui::ScrollArea::vertical()
                                     .max_height(320.0)
                                     .show(ui, |ui| {
                                         for info in clap_plugins {
+                                            if info.id == crate::pms_routing::SUITE || info.id == "org.xirtus.vril" {
+                                                continue;
+                                            }
                                             let picked = current_hosted.as_ref().is_some_and(
                                                 |slot| {
                                                     slot.info.format == info.format
@@ -1266,6 +1282,13 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                         });
                     }
                     y += ROW_H;
+                }
+                if p.tracks[ti].hosted_instrument.as_ref().is_some_and(|slot| slot.info.id == crate::pms_routing::SUITE) {
+                    let r = Rect::from_min_size(pos2(left + 8.0, y + 2.0), vec2(w - 16.0, ROW_H + 2.0));
+                    if ui.put(r, egui::Button::new("PMS Studio  ·  Acoustic space")).clicked() {
+                        crate::pms_routing::stage::open(ui.ctx());
+                    }
+                    y += ROW_H + 6.0;
                 }
                 // The SoundFont instrument this track plays instead of its synth patch.
                 label(&g, left, y, tr("SoundFont:"), true);
@@ -1317,7 +1340,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                         }
                         if ui.button(tr("Electric Piano")).clicked() {
                             p.tracks[ti].epiano = Some(crate::model::EPianoUse::default());
-                            p.tracks[ti].hosted_instrument = None;
+                            crate::pms_routing::detach(&mut p.tracks[ti]);
                             p.tracks[ti].soundfont = None;
                             p.tracks[ti].sampler = None;
                             p.tracks[ti].drums = None;
@@ -1326,7 +1349,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                         ui.separator();
                         if ui.button(tr("Drum Machine")).clicked() {
                             p.tracks[ti].drums = Some(crate::drum_kit::DrumsUse::new());
-                            p.tracks[ti].hosted_instrument = None;
+                            crate::pms_routing::detach(&mut p.tracks[ti]);
                             p.tracks[ti].sampler = None;
                             p.tracks[ti].epiano = None;
                             p.tracks[ti].soundfont = None;
@@ -1699,6 +1722,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                 &r,
                 "inspector",
                 NameStyle::Plain,
+                &mut s.suite.symp,
             );
         }
     }

@@ -521,6 +521,7 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
                 .collect(),
             group: t.group,
             instrument: t.instrument.map(str::to_string),
+            pms_params: crate::pms_routing::stage::saved(t),
             category: t.category.map(str::to_string),
             transpose: t.params.transpose,
             velocity: t.params.velocity,
@@ -1026,6 +1027,9 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
                 })
                 .collect(),
         });
+        let part = tracks.last_mut().expect("track just pushed");
+        crate::pms_routing::restore(part);
+        crate::pms_routing::stage::restore(part, &t.pms_params);
     }
     let mut p = Project::empty();
     p.name = doc.name.clone();

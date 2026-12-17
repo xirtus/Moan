@@ -701,9 +701,9 @@ pub struct SympFilterLab {
     slots: [FilterSlot; FILTERLAB_SLOTS],
 
     // Modulators
-    lfo_phase: f32,
+    lfo_phase: f64,
     env_follower: f32,
-    seq_phase: f32,
+    seq_phase: f64,
     seq_step: usize,
     seq_smooth: f32,
 
@@ -892,16 +892,16 @@ impl SympEffect for SympFilterLab {
             };
 
             // 2. Quadrature Stereo LFO
-            let lfo_l = (self.lfo_phase * TAU).sin();
-            let lfo_r = (self.lfo_phase * TAU + lfo_phase_rad).sin();
-            self.lfo_phase += lfo_inc;
+            let lfo_l = (self.lfo_phase as f32 * TAU).sin();
+            let lfo_r = (self.lfo_phase as f32 * TAU + lfo_phase_rad).sin();
+            self.lfo_phase += f64::from(lfo_inc);
             if self.lfo_phase >= 1.0 {
                 self.lfo_phase -= 1.0;
             }
 
             // 3. 16-Step Rhythmic Filter Sequencer
             let seq_oct = if seq_on {
-                self.seq_phase += seq_inc;
+                self.seq_phase += f64::from(seq_inc);
                 if self.seq_phase >= 1.0 {
                     self.seq_phase -= 1.0;
                     self.seq_step = (self.seq_step + 1) & 15;

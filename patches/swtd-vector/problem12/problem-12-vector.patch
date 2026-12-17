@@ -1,0 +1,1359 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 47a6b8f..93b4628 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -65,8 +65,7 @@ juce_add_binary_data(Problem12Data SOURCES
+     fonts/FiraSans-SemiBold.ttf
+     fonts/FiraSans-Bold.ttf
+     fonts/FiraSans-ExtraBold.ttf
+-    fonts/AnonymousPro-Bold.ttf
+-    res/swtdr34mz-tag.png)
++    fonts/AnonymousPro-Bold.ttf)
+ 
+ set(P12_ENGINE dsp/Engine.cpp dsp/Params.cpp dsp/Presets.cpp dsp/Waves.cpp dsp/Syx.cpp)
+ target_sources(Problem12 PRIVATE
+diff --git a/src/Overview.inc b/src/Overview.inc
+index 8a34570..8993212 100644
+--- a/src/Overview.inc
++++ b/src/Overview.inc
+@@ -683,41 +683,19 @@ void Panel::paintOverview(juce::Graphics &g, float sc)
+     g.setGradientFill(ColourGradient(Colour(0xff111113), 0.0f, metal.getY(), Colour(0xff0a0a0b), 0.0f, metal.getBottom(), false));
+     g.fillRect(metal);
+     {
+-        /* its fine texture: a powder-coated, finely grained steel (the sheet of a classic poly). A tile of tiny grains
+-         * made at the screen's own pixels: a height field of fine noise, each grain lit on the lamp's side and shaded on
+-         * the other, so the sheet reads as a matte metal at arm's length and as grain up close */
+-        const float phys = jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+-        const int T = 256;
+-        Image tile(Image::ARGB, T, T, true);
+-        {
+-            std::vector<float> n((size_t)(T * T)), h((size_t)(T * T));
+-            Random rnd(1212);
+-            for (auto &v : n) v = rnd.nextFloat();
+-            auto at = [T](const std::vector<float> &a, int x, int y) { return a[(size_t)(((y + T) % T) * T + ((x + T) % T))]; };
+-            for (int y = 0; y < T; y++)              /* (the grains: the noise softened over a pixel or two) */
+-                for (int x = 0; x < T; x++) {
+-                    float sum = 0.0f;
+-                    for (int dy = -1; dy <= 1; dy++)
+-                        for (int dx = -1; dx <= 1; dx++)
+-                            sum += at(n, x + dx, y + dy) * ((dx == 0 && dy == 0) ? 4.0f : (dx == 0 || dy == 0) ? 2.0f : 1.0f);
+-                    h[(size_t)(y * T + x)] = sum / 16.0f;
+-                }
+-            const auto &L = rvart::light();
+-            const float lx = -0.6f - 0.4f * L.u, ly = -0.8f - 0.2f * L.v;   /* (towards the lamp: above) */
+-            Image::BitmapData bd(tile, Image::BitmapData::writeOnly);
+-            for (int y = 0; y < T; y++)
+-                for (int x = 0; x < T; x++) {
+-                    float gx = at(h, x + 1, y) - at(h, x - 1, y), gy = at(h, x, y + 1) - at(h, x, y - 1);
+-                    float sh = -(gx * lx + gy * ly) * 2.2f + (at(h, x, y) - 0.5f) * 0.35f;   /* (lit side up, a little tone) */
+-                    sh = jlimit(-1.0f, 1.0f, sh);
+-                    float a = std::abs(sh) * (sh > 0.0f ? 0.06f : 0.08f);
+-                    auto c = sh > 0.0f ? Colour(0xffe6e2da) : Colours::black;
+-                    bd.setPixelColour(x, y, c.withAlpha(a));
+-                }
++        // Sparse micro-brushing follows the chosen light, in panel coordinates.
++        Graphics::ScopedSaveState state(g);
++        g.reduceClipRegion(metal.toNearestInt());
++        Random brush(1212);
++        const auto& lamp=rvart::light();
++        const int n=rvart::isHQ() ? 2600 : 1300;
++        for (int i=0; i<n; ++i) {
++            const float x=metal.getX()+brush.nextFloat()*metal.getWidth();
++            const float y=metal.getY()+brush.nextFloat()*metal.getHeight();
++            const float gleam=.04f*brush.nextFloat()*(1.f+lamp.u*(x-metal.getCentreX())/metal.getWidth());
++            g.setColour((i%2 ? Colour(0xffe6e2da) : Colours::black).withAlpha(gleam));
++            g.drawLine(x,y,x+12+110*brush.nextFloat(),y+.19f*lamp.v,.29f);
+         }
+-        g.setFillType(FillType(tile, AffineTransform::scale(1.0f / phys)));
+-        g.fillRect(metal);
+-        g.setOpacity(1.0f);
+     }
+     rvart::lampFalloff(g, metal);
+     {
+diff --git a/src/ui/Look.cpp b/src/ui/Look.cpp
+index ca5494c..73ed3e1 100644
+--- a/src/ui/Look.cpp
++++ b/src/ui/Look.cpp
+@@ -11,9 +11,6 @@ namespace p12ui
+ struct Store
+ {
+     juce::Typeface::Ptr t[4];
+-    juce::Image tag;
+-    std::map<int, juce::Image> coat;
+-    std::map<int64_t, juce::Image> knobs;          /* (the rendered knob bodies, by size and variant) */
+ };
+ static Store *store = nullptr;
+ static Store &get()
+@@ -24,7 +21,6 @@ static Store &get()
+         store->t[1] = juce::Typeface::createSystemTypefaceFor(BinaryData::FiraSansBold_ttf, BinaryData::FiraSansBold_ttfSize);
+         store->t[2] = juce::Typeface::createSystemTypefaceFor(BinaryData::FiraSansExtraBold_ttf, BinaryData::FiraSansExtraBold_ttfSize);
+         store->t[3] = juce::Typeface::createSystemTypefaceFor(BinaryData::AnonymousProBold_ttf, BinaryData::AnonymousProBold_ttfSize);
+-        store->tag = juce::ImageFileFormat::loadFrom(BinaryData::swtdr34mztag_png, BinaryData::swtdr34mztag_pngSize);
+     }
+     return *store;
+ }
+@@ -33,7 +29,6 @@ UiResources::~UiResources()
+     delete store;
+     store = nullptr;
+     juce::Typeface::clearTypefaceCache();
+-    juce::ImageCache::releaseUnusedImages();
+ }
+ 
+ juce::Font font(Face f, float height) { return juce::Font(juce::FontOptions(get().t[(int)f]).withHeight(height)); }
+@@ -90,85 +85,7 @@ void drawKnobScale(juce::Graphics &g, juce::Rectangle<float> r, bool bipolar)
+ }
+ 
+ /* ---------------------------------------------------------- knobs and fader caps, rendered --- */
+-/* Rendered pixel by pixel as the solid things they are: a height field (the knob's ribbed cone, its rounded top edge,
+- * its faintly dished top; the cap's rounded box, its dish and ribs), looked at from a little in front of the desk
+- * (so the front of a knob's side shows and its top sits a little higher), lit by the lamp (above, to the right, a
+- * warm spot) and the room's dim fill, black plastic: a dark diffuse body, a soft sheen, a sharp highlight only where
+- * the surface is smooth (the rounded edge, the rib crests). Four samples a pixel. */
+-namespace
+-{
+-const float VIEW_TAN = 0.36f;                                 /* (the view: 20 degrees from straight down, from in front) */
+-struct V3 {
+-    float x, y, z;
+-};
+-inline V3 nrm(V3 v)
+-{
+-    float l = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+-    return {v.x / l, v.y / l, v.z / l};
+-}
+-inline float dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+-inline float hash2(int x, int y, int s)
+-{
+-    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + (uint32_t)s * 2246822519u;
+-    h = (h ^ (h >> 13)) * 1274126177u;
+-    return (float)((h ^ (h >> 16)) & 0xffff) / 65535.0f;
+-}
+-const V3 LAMP = nrm({0.62f * 0.62f, -0.78f * 0.62f, 0.78f});   /* (y down: the lamp up and right, high) */
+-const V3 FILL = nrm({-0.55f, 0.35f, 0.75f});                   /* (the room: dim, from the left and in front) */
+-const V3 EYE = nrm({0.0f, VIEW_TAN, 1.0f});
+-
+-/* a surface's light: n its normal, albedo (linear), ks/shin its gloss; returns linear grey */
+-float shade(V3 n, float albedo, float ks, float shin, float fresnelEnv)
+-{
+-    float diff = std::max(0.0f, dot3(n, LAMP)) * 1.05f + std::max(0.0f, dot3(n, FILL)) * 0.22f;
+-    float amb = 0.12f + 0.10f * n.z;
+-    V3 h = nrm({LAMP.x + EYE.x, LAMP.y + EYE.y, LAMP.z + EYE.z});
+-    float sp = std::pow(std::max(0.0f, dot3(n, h)), shin) * ks * (shin + 8.0f) / 40.0f;
+-    V3 h2 = nrm({FILL.x + EYE.x, FILL.y + EYE.y, FILL.z + EYE.z});
+-    sp += std::pow(std::max(0.0f, dot3(n, h2)), shin * 0.6f) * ks * 0.10f;
+-    float nv = std::max(0.0f, dot3(n, EYE));
+-    float fr = 0.04f + 0.96f * std::pow(1.0f - nv, 5.0f);
+-    return albedo * (amb + diff) + sp + fr * fresnelEnv;
+-}
+-inline uint8_t toSrgb(float v)
+-{
+-    v = juce::jlimit(0.0f, 1.0f, v);
+-    v = v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+-    return (uint8_t)juce::jlimit(0, 255, (int)std::lround(v * 255.0f));
+-}
+-
+-/* the knob as a height field (pixels, centred on its axis) */
+-struct KnobShape {
+-    float R, H, ribs, ribDepth, turn, dish;
+-    float rTop, rShoulder;                                    /* (as parts of R) */
+-    float height(float x, float y, float *rib = nullptr) const
+-    {
+-        float r2 = x * x + y * y;
+-        if (r2 >= R * R)
+-            return 0.0f;
+-        float r = std::sqrt(r2);
+-        float th = std::atan2(y, x);
+-        float s = 0.5f + 0.5f * std::cos(ribs * (th - turn));
+-        s = s * s * (3.0f - 2.0f * s);                         /* (rounded crests, narrow valleys) */
+-        if (rib)
+-            *rib = s;
+-        float Rw = R * (1.0f - ribDepth * (1.0f - s));         /* the side's foot */
+-        float Rs = Rw * rShoulder;                             /* where the side meets the rounded edge */
+-        float Rt = R * rTop;                                   /* the flat top's edge */
+-        const float side = 0.86f;
+-        if (r >= Rw)
+-            return 0.0f;
+-        if (r >= Rs)
+-            return H * side * (Rw - r) / (Rw - Rs);
+-        if (r >= Rt) {
+-            float t = (r - Rt) / juce::jmax(0.001f, Rs - Rt);
+-            return H * (side + (1.0f - side) * std::sqrt(juce::jmax(0.0f, 1.0f - t * t)));
+-        }
+-        float q = r / Rt;
+-        return H - dish * H * (1.0f - q * q);
+-    }
+-};
+-} // namespace
++namespace { constexpr float VIEW_TAN = .36f; }
+ 
+ juce::Point<float> knobTopCentre(juce::Rectangle<float> r, bool soft)
+ {
+@@ -185,152 +102,17 @@ float knobTopRadius(juce::Rectangle<float> r, bool soft)
+ void drawKnobBody(juce::Graphics &g, juce::Rectangle<float> r, int seed, bool soft)
+ {
+     using namespace juce;
+-    Random rnd(seed * 7919 + 13);
+-    const float sc = jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+-    const float d = jmin(r.getWidth(), r.getHeight());
+-    const Point<float> c = r.getCentre();
+-    const float tone = 0.85f + 0.3f * rnd.nextFloat();       /* (no two knobs quite the same black) */
+-    const float R = d * 0.5f * (soft ? 0.9f : 0.84f), H = R * (soft ? 0.52f : 0.6f);
+-
+-    /* the shadows on the panel: the dark ring where it stands, the lamp's soft shadow down and to the left */
+-    {
+-        /* (all inside the knob's square: nothing to cut off at its edge) */
+-        const float off = jmin(H * 0.5f, d * 0.5f - R * 1.12f);
+-        auto sh = c.translated(-LAMP.x / std::hypot(LAMP.x, LAMP.y) * off, -LAMP.y / std::hypot(LAMP.x, LAMP.y) * off);
+-        const float reach = d * 0.5f - off;
+-        ColourGradient cs(Colours::black.withAlpha(0.5f), sh.x, sh.y, Colours::transparentBlack, sh.x + reach, sh.y, true);
+-        cs.addColour(R / reach, Colours::black.withAlpha(0.42f));
+-        g.setGradientFill(cs);
+-        g.fillEllipse(Rectangle<float>(reach * 2.0f, reach * 2.0f).withCentre(sh));
+-        ColourGradient ao(Colours::black.withAlpha(0.7f), c.x, c.y, Colours::transparentBlack, c.x + R * 1.12f, c.y, true);
+-        ao.addColour(0.88, Colours::black.withAlpha(0.6f));
+-        g.setGradientFill(ao);
+-        g.fillEllipse(Rectangle<float>(R * 2.24f, R * 2.24f).withCentre(c));
+-    }
+-
+-    /* the body, rendered: one of six for its size (each its own black, ribs turned its own way, its own worn side),
+-     * kept: the knobs of a size share them */
+-    const float Rp = R * sc, Hp = H * sc;
+-    const int variant = (int)((unsigned)seed % 6u);
+-    Random vr(variant * 7717 + (soft ? 5 : 1));
+-    KnobShape k{Rp, Hp, soft ? 64.0f : 48.0f, soft ? 0.035f : 0.028f, vr.nextFloat() * 6.283f, soft ? 0.0f : 0.02f,
+-                soft ? 0.70f : 0.74f, soft ? 0.86f : 0.88f};
+-    const float polishA = vr.nextFloat() * 6.283f;           /* (where the fingers turn it most: the ribs' crests shinier) */
+-    const float albedo = 0.02f * (0.82f + 0.36f * vr.nextFloat());
+-    const float metal = 0.24f + 0.07f * vr.nextFloat();      /* (its aluminium a shade lighter or darker) */
+-    juce::ignoreUnused(tone);
+-    const int W = (int)std::ceil(d * sc), Hh = (int)std::ceil(d * sc);
+-    auto &made = get().knobs;                                /* (never a function static: see Store) */
+-    const int64_t key = ((int64_t)W << 8) | (variant << 1) | (soft ? 1 : 0);
+-    if (auto it = made.find(key); it != made.end()) {
+-        g.drawImage(it->second, Rectangle<float>(d, d).withCentre(c), RectanglePlacement::stretchToFit);
+-    } else {
+-    Image img(Image::ARGB, jmax(1, W), jmax(1, Hh), true);
+-    {
+-    Image::BitmapData bd(img, Image::BitmapData::writeOnly);
+-    const float cx = (float)W * 0.5f, cy = (float)Hh * 0.5f;
+-    const int steps = jmax(10, (int)(Hp * VIEW_TAN * 1.5f));
+-    for (int py = 0; py < Hh; py++)
+-        for (int px = 0; px < W; px++) {
+-            float acc = 0.0f, cov = 0.0f;
+-            for (int sub = 0; sub < 4; sub++) {
+-                float sx = (float)px + 0.25f + 0.5f * (float)(sub & 1) - cx;
+-                float sy = (float)py + 0.25f + 0.5f * (float)(sub >> 1) - cy;
+-                /* quick out: beyond the knob's reach */
+-                if (sx * sx + (sy + Hp * VIEW_TAN * 0.5f) * (sy + Hp * VIEW_TAN * 0.5f) > (Rp + Hp * VIEW_TAN) * (Rp + Hp * VIEW_TAN) + 4.0f)
+-                    continue;
+-                /* down the view's ray, from the knob's height to the panel */
+-                float zPrev = Hp, z = Hp;
+-                bool hit = false;
+-                for (int i = 1; i <= steps; i++) {
+-                    z = Hp * (1.0f - (float)i / (float)steps);
+-                    if (k.height(sx, sy + z * VIEW_TAN) >= z) {
+-                        hit = true;
+-                        break;
+-                    }
+-                    zPrev = z;
+-                }
+-                if (!hit || z <= 0.0f)
+-                    continue;
+-                float lo = z, hi = zPrev;                      /* (between: the surface) */
+-                for (int it = 0; it < 7; it++) {
+-                    float m = 0.5f * (lo + hi);
+-                    if (k.height(sx, sy + m * VIEW_TAN) >= m)
+-                        lo = m;
+-                    else
+-                        hi = m;
+-                }
+-                float hz = lo, hy = sy + hz * VIEW_TAN;
+-                if (hz < 0.02f * Hp)
+-                    continue;
+-                const float e = 0.3f;
+-                float rib = 0.0f;
+-                k.height(sx, hy, &rib);
+-                float dx = (k.height(sx + e, hy) - k.height(sx - e, hy)) / (2.0f * e);
+-                float dy = (k.height(sx, hy + e) - k.height(sx, hy - e)) / (2.0f * e);
+-                V3 n = nrm({-dx, -dy, 1.0f});
+-                float rr = std::sqrt(sx * sx + hy * hy) / Rp, zz = hz / Hp;
+-                float ks, shin, env, alb = albedo;
+-                if (zz > 0.995f - k.dish && rr < k.rTop * 0.97f) { /* the top: a turned aluminium cap, its lathe rings */
+-                    float rp = rr * Rp;
+-                    float ring = std::sin(rp * 2.3f / sc + hash2((int)(rp * 0.7f), 7, seed) * 2.0f) * 0.06f
+-                                 + (hash2((int)(rp * 3.0f), 3, seed) - 0.5f) * 0.05f;
+-                    float ux = sx / jmax(0.5f, rp), uy = hy / jmax(0.5f, rp);
+-                    n = nrm({n.x + ux * ring, n.y + uy * ring, n.z});
+-                    alb = metal;
+-                    ks = 0.55f;
+-                    shin = 46.0f;
+-                    env = 0.22f;
+-                } else if (zz > 0.995f - k.dish && rr < k.rTop) {   /* (the cap's chamfered rim: bright) */
+-                    alb = 0.32f;
+-                    ks = 0.9f;
+-                    shin = 90.0f;
+-                    env = 0.3f;
+-                } else if (zz > 0.85f) {                           /* the rounded edge: smooth, the highlight */
+-                    ks = 0.55f;
+-                    shin = 70.0f;
+-                    env = 0.10f;
+-                } else {                                           /* the ribbed side: satin, the crests worn smoother */
+-                    float a = std::atan2(hy, sx);
+-                    float pol = std::pow(0.5f + 0.5f * std::cos(a - polishA), 6.0f);
+-                    ks = 0.20f + 0.25f * rib + 0.25f * pol * rib;
+-                    shin = 26.0f + 30.0f * rib;
+-                    env = 0.07f;
+-                }
+-                acc += shade(n, alb, ks, shin, env);
+-                cov += 1.0f;
+-            }
+-            if (cov <= 0.0f)
+-                continue;
+-            float v = acc / cov, a = cov / 4.0f;
+-            uint8_t gv = toSrgb(v), bv = toSrgb(v * 1.04f);
+-            bd.setPixelColour(px, py, Colour::fromRGBA(gv, gv, bv, (uint8_t)std::lround(a * 255.0f)));
+-        }
+-    }
+-    made[key] = img;
+-    g.drawImage(img, Rectangle<float>(d, d).withCentre(c), RectanglePlacement::stretchToFit);
+-    }
+-
+-    /* its own history: a little dust on the top, more of it in the valleys of the ribs at the back */
+-    {
+-        auto tc = c.translated(0.0f, -H * VIEW_TAN);
+-        float rt = R * k.rTop;
+-        int dust = 2 + rnd.nextInt(6);
+-        for (int i = 0; i < dust; i++) {
+-            float rr = rt * std::sqrt(rnd.nextFloat()) * 0.92f, aa = rnd.nextFloat() * 6.283f;
+-            auto p = tc.getPointOnCircumference(rr, aa);
+-            float s = d * (0.006f + 0.010f * rnd.nextFloat());
+-            g.setColour(Colour(0xffcfcac0).withAlpha(0.14f + 0.26f * rnd.nextFloat()));
+-            g.fillEllipse(Rectangle<float>(s, s * (0.6f + 0.6f * rnd.nextFloat())).withCentre(p));
+-        }
+-        for (int i = 0; i < 3 + rnd.nextInt(5); i++) {
+-            float aa = -2.6f + rnd.nextFloat() * 2.0f;
+-            auto p = c.getPointOnCircumference(R * (0.9f + 0.06f * rnd.nextFloat()), aa + 1.5708f);
+-            float s = d * (0.006f + 0.008f * rnd.nextFloat());
+-            g.setColour(Colour(0xffcfcac0).withAlpha(0.12f + 0.2f * rnd.nextFloat()));
+-            g.fillEllipse(Rectangle<float>(s, s).withCentre(p));
+-        }
+-    }
++    const auto top=knobTopCentre(r,soft);
++    const float radius=knobTopRadius(r,soft);
++    const float edge=jmin(r.getWidth(),r.getHeight())*(soft ? .45f : .42f);
++    Random turn(seed*7919+13);
++    g.setColour(Colour(0xff17181a));
++    g.fillRoundedRectangle(top.x-edge,top.y-edge,edge*2,edge*2+r.getCentreY()-top.y,edge);
++    g.setGradientFill(ColourGradient(Colour(0xff515254),top.x+edge*.5f,top.y-edge*.6f,
++                                    Colour(0xff19191b),top.x-edge,top.y+edge,true));
++    g.fillEllipse(Rectangle<float>(edge*2,edge*2).withCentre(top));
++    g.setColour(Colour::greyLevel(.63f+.1f*turn.nextFloat()));
++    g.fillEllipse(Rectangle<float>(radius*2,radius*2).withCentre(top));
+ }
+ 
+ void drawKnobPointer(juce::Graphics &g, juce::Rectangle<float> r, float pos, bool endless)
+@@ -357,123 +139,8 @@ void drawFaderCapRendered(juce::Graphics &g, juce::Rectangle<float> cap, int see
+ {
+     using namespace juce;
+     Random rnd(seed * 977 + 31);
+-    const float sc = jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+-    const float tone = 0.85f + 0.3f * rnd.nextFloat();
+-    const float hw = cap.getWidth() * 0.5f * sc, hh = cap.getHeight() * 0.5f * sc, Hp = height * sc;
+-    const float fil = jmin(hw, hh) * 0.32f;
+-    const float lineY = (rnd.nextFloat() - 0.5f) * 0.4f * sc;
+-    const float lineW = 0.75f * sc;
+-    auto hf = [&](float x, float y, int *mat) -> float {
+-        float ax = std::abs(x), ay = std::abs(y);
+-        /* its sides lean in a little toward the top */
+-        float ex = hw - ax, ey = hh - ay;
+-        if (ex <= 0.0f || ey <= 0.0f)
+-            return 0.0f;
+-        /* the rounded corners: distance in from the rounded rectangle */
+-        float rx = fil - ex, ry = fil - ey, din;
+-        if (rx > 0.0f && ry > 0.0f)
+-            din = fil - std::sqrt(rx * rx + ry * ry);
+-        else
+-            din = jmin(ex, ey);
+-        if (din <= 0.0f)
+-            return 0.0f;
+-        const float wall = Hp * 0.18f;                        /* (the walls' lean: a steep slope this wide) */
+-        float z;
+-        if (din < wall)
+-            z = Hp * 0.80f * din / wall;
+-        else if (din < wall + fil * 0.8f) {
+-            float t = 1.0f - (din - wall) / (fil * 0.8f);
+-            z = Hp * (0.80f + 0.20f * std::sqrt(jmax(0.0f, 1.0f - t * t)));
+-        } else
+-            z = Hp;
+-        /* the dish across the top (the finger's place) */
+-        float q = y / hh;
+-        z -= Hp * 0.10f * (1.0f - q * q) * jmin(1.0f, (din - wall) / (fil + 0.01f));
+-        /* the ribs and the line */
+-        if (mat)
+-            *mat = 0;
+-        if (din > wall + fil * 0.5f) {
+-            float yy = y - lineY;
+-            if (std::abs(yy) < lineW) {
+-                if (mat)
+-                    *mat = 1;
+-            } else {
+-                /* three crisp grooves either side: flat lands, narrow V-cut valleys */
+-                float a = std::abs(yy) - 2.0f * sc;
+-                if (a > 0.0f && a < 6.6f * sc) {
+-                    float ph = std::fmod(a, 2.2f * sc) / (2.2f * sc);
+-                    float v = juce::jmax(0.0f, 1.0f - std::abs(ph - 0.5f) / 0.22f);
+-                    z -= Hp * 0.09f * v;
+-                }
+-            }
+-        }
+-        return z;
+-    };
+-    const float pad = 3.0f * sc;
+-    const int W = (int)std::ceil(hw * 2.0f + pad * 2.0f), Hh = (int)std::ceil(hh * 2.0f + pad * 2.0f + Hp * VIEW_TAN);
+-    Image img(Image::ARGB, jmax(1, W), jmax(1, Hh), true);
+-    {
+-        Image::BitmapData bd(img, Image::BitmapData::writeOnly);
+-        const float cx = (float)W * 0.5f, cy = pad + hh + Hp * VIEW_TAN;
+-        const int steps = jmax(10, (int)(Hp * VIEW_TAN * 1.5f));
+-        const float albedo = 0.024f * tone;
+-        for (int py = 0; py < Hh; py++)
+-            for (int px = 0; px < W; px++) {
+-                float acc = 0.0f, cov = 0.0f, accR = 0.0f, accB = 0.0f;
+-                for (int sub = 0; sub < 4; sub++) {
+-                    float sx = (float)px + 0.25f + 0.5f * (float)(sub & 1) - cx;
+-                    float sy = (float)py + 0.25f + 0.5f * (float)(sub >> 1) - cy;
+-                    float zPrev = Hp, z = Hp;
+-                    bool hit = false;
+-                    for (int i = 1; i <= steps; i++) {
+-                        z = Hp * (1.0f - (float)i / (float)steps);
+-                        if (hf(sx, sy + z * VIEW_TAN, nullptr) >= z) {
+-                            hit = true;
+-                            break;
+-                        }
+-                        zPrev = z;
+-                    }
+-                    if (!hit || z <= 0.0f)
+-                        continue;
+-                    float lo = z, hi = zPrev;
+-                    for (int it = 0; it < 7; it++) {
+-                        float m = 0.5f * (lo + hi);
+-                        if (hf(sx, sy + m * VIEW_TAN, nullptr) >= m)
+-                            lo = m;
+-                        else
+-                            hi = m;
+-                    }
+-                    float hz = lo, hy = sy + hz * VIEW_TAN;
+-                    if (hz < 0.02f * Hp)
+-                        continue;
+-                    const float e = 0.3f;
+-                    int mat = 0;
+-                    hf(sx, hy, &mat);
+-                    float dx = (hf(sx + e, hy, nullptr) - hf(sx - e, hy, nullptr)) / (2.0f * e);
+-                    float dy = (hf(sx, hy + e, nullptr) - hf(sx, hy - e, nullptr)) / (2.0f * e);
+-                    V3 n = nrm({-dx, -dy, 1.0f});
+-                    if (mat == 1) {                                 /* (the amber line: paint, flat) */
+-                        V3 nf = nrm({n.x * 0.3f, n.y * 0.3f, 1.0f});
+-                        accR += shade(nf, 0.86f, 0.15f, 30.0f, 0.03f);
+-                        acc += shade(nf, 0.42f, 0.15f, 30.0f, 0.03f);
+-                        accB += shade(nf, 0.07f, 0.15f, 30.0f, 0.03f);
+-                    } else {
+-                        float gx = hash2((int)(sx * 1.5f), (int)(hy * 1.5f), seed) - 0.5f;
+-                        n = nrm({n.x + gx * 0.06f, n.y, n.z});
+-                        bool front = hy > hh - fil * 0.9f;            /* (the front edge: rubbed smoother) */
+-                        float v = shade(n, albedo, front ? 0.55f : 0.30f, front ? 60.0f : 34.0f, 0.08f);
+-                        acc += v;
+-                        accR += v;
+-                        accB += v * 1.04f;
+-                    }
+-                    cov += 1.0f;
+-                }
+-                if (cov <= 0.0f)
+-                    continue;
+-                bd.setPixelColour(px, py, Colour::fromRGBA(toSrgb(accR / cov), toSrgb(acc / cov), toSrgb(accB / cov),
+-                                                           (uint8_t)std::lround(cov / 4.0f * 255.0f)));
+-            }
+-    }
++    const float tone=.85f+.3f*rnd.nextFloat();
++    const float lineY=(rnd.nextFloat()-.5f)*.4f;
+     /* its shadows on the panel: where it stands, and the lamp's, down and to the left */
+     auto base = cap;
+     g.setColour(Colours::black.withAlpha(0.28f));
+@@ -482,9 +149,26 @@ void drawFaderCapRendered(juce::Graphics &g, juce::Rectangle<float> cap, int see
+     g.fillRoundedRectangle(base.translated(-height * 0.3f, height * 0.35f).expanded(1.0f, 0.8f), 3.0f);
+     g.setColour(Colours::black.withAlpha(0.6f));
+     g.fillRoundedRectangle(base.expanded(0.6f), 2.5f);
+-    auto at = Rectangle<float>((float)W / sc, (float)Hh / sc).withCentre({cap.getCentreX(), cap.getCentreY() - height * VIEW_TAN * 0.5f});
+-    g.setOpacity(1.0f);   /* (an image takes the last colour's alpha: the part must not be see-through) */
+-    g.drawImage(img, at, RectanglePlacement::stretchToFit);
++    const auto face=cap.translated(0,-height*VIEW_TAN);
++    const float y=face.getCentreY();
++    const float corner=jmin(cap.getWidth(),cap.getHeight())*.16f;
++    g.setGradientFill(ColourGradient(Colour(0xff2d2d30),0,face.getBottom()-2,Colour(0xff0b0b0d),0,cap.getBottom(),false));
++    g.fillRoundedRectangle(face.withBottom(cap.getBottom()),corner);
++    ColourGradient resin(Colour(0xff565554),0,face.getY(),Colour(0xff131416),0,face.getBottom(),false);
++    resin.addColour(.16,Colour(0xff2a2b2d));
++    resin.addColour(.50,Colour(0xff1e1f21).withMultipliedBrightness(tone));
++    resin.addColour(.8,Colour(0xff353538));
++    g.setGradientFill(resin);
++    g.fillRoundedRectangle(face,corner);
++    for (int sign : {-1,1}) for (int n=0;n<3;++n) {
++        const float y0=y+(float)sign*(3.f+1.5f*(float)n);
++        g.setColour(Colour(0x9a09090a));
++        g.drawLine(face.getX()+2,y0+.6f,face.getRight()-2,y0+.6f,.63f);
++        g.setColour(Colour(0x70a8a6a3));
++        g.drawLine(face.getX()+2,y0,face.getRight()-2,y0,.56f);
++    }
++    g.setColour(Colour(0xffe7a84d));
++    g.fillRect(face.getX()+1.8f,y+lineY-.75f,face.getWidth()-3.6f,1.5f);
+     /* a speck of dust in a rib */
+     if (rnd.nextFloat() < 0.7f) {
+         g.setColour(Colour(0xffcfc8bb).withAlpha(0.3f + 0.3f * rnd.nextFloat()));
+@@ -841,57 +525,6 @@ void drawEndCap(juce::Graphics &g, juce::Rectangle<float> r, int seed, bool left
+ }
+ 
+ /* ---------------------------------------------------------------------------------- the coat --- */
+-static juce::Image makeCoat(float sc)
+-{
+-    using namespace juce;
+-    const int T = 512;
+-    std::vector<float> h((size_t)(T * T), 0.0f);
+-    Random rnd(7719);
+-    /* bead-blasted aluminium: a fine even grain (noise, softened over about half a panel unit) ... */
+-    {
+-        std::vector<float> n((size_t)(T * T));
+-        for (auto &v : n)
+-            v = rnd.nextFloat() - 0.5f;
+-        const int rad = jmax(1, (int)std::lround(sc * 0.45f));
+-        std::vector<float> t((size_t)(T * T));
+-        for (int y = 0; y < T; y++)
+-            for (int x = 0; x < T; x++) {
+-                float acc = 0.0f;
+-                for (int k = -rad; k <= rad; k++)
+-                    acc += n[(size_t)(y * T + ((x + k) % T + T) % T)];
+-                t[(size_t)(y * T + x)] = acc;
+-            }
+-        for (int y = 0; y < T; y++)
+-            for (int x = 0; x < T; x++) {
+-                float acc = 0.0f;
+-                for (int k = -rad; k <= rad; k++)
+-                    acc += t[(size_t)(((y + k) % T + T) % T * T + x)];
+-                h[(size_t)(y * T + x)] = acc / (float)((2 * rad + 1));
+-            }
+-    }
+-    /* ... and across it a faint brushing from before the anodising: long streaks, each row its own */
+-    for (int y = 0; y < T; y++) {
+-        float amp = (rnd.nextFloat() - 0.5f) * 0.8f, ph = rnd.nextFloat() * 6.283f, f = 6.283f * (float)(1 + rnd.nextInt(3)) / (float)T;
+-        for (int x = 0; x < T; x++)
+-            h[(size_t)(y * T + x)] += amp * (0.55f + 0.45f * std::sin((float)x * f + ph));
+-    }
+-    Image im(Image::ARGB, T, T, true);
+-    Image::BitmapData bd(im, Image::BitmapData::writeOnly);
+-    const float lz = 0.5f, ln = std::sqrt(LX * LX + LY * LY + lz * lz);
+-    const float lx = LX / ln, ly = LY / ln, lzz = lz / ln, k = 0.55f;
+-    const float soft = jlimit(0.55f, 1.0f, sc * 0.5f);
+-    for (int y = 0; y < T; y++)
+-        for (int x = 0; x < T; x++) {
+-            float dx = h[(size_t)(y * T + (x + 1) % T)] - h[(size_t)(y * T + (x + T - 1) % T)];
+-            float dy = h[(size_t)(((y + 1) % T) * T + x)] - h[(size_t)(((y + T - 1) % T) * T + x)];
+-            float nx = -dx * k, ny = -dy * k, nl = std::sqrt(nx * nx + ny * ny + 1.0f);
+-            float v = (nx * lx + ny * ly + lzz) / nl - lzz + (rnd.nextFloat() - 0.5f) * 0.05f;
+-            Colour c = v > 0.0f ? Colour(0xffeceae4).withAlpha(soft * jmin(0.10f, v * 0.26f)) : Colours::black.withAlpha(soft * jmin(0.42f, -v * 0.75f));
+-            bd.setPixelColour(x, y, c);
+-        }
+-    return im;
+-}
+-
+ void drawPanelFace(juce::Graphics &g, juce::Rectangle<float> r, float sc)
+ {
+     using namespace juce;
+@@ -905,18 +538,12 @@ void drawPanelFace(juce::Graphics &g, juce::Rectangle<float> r, float sc)
+         g.setGradientFill(ColourGradient(c.withAlpha(0.10f), x, y, c.withAlpha(0.0f), x + s, y, true));
+         g.fillEllipse(x - s, y - s, s * 2.0f, s * 2.0f);
+     }
+-    {
+-        auto &cache = get().coat;
+-        int key = jlimit(4, 32, (int)std::lround(sc * 4.0f));
+-        auto it = cache.find(key);
+-        if (it == cache.end())
+-            it = cache.emplace(key, makeCoat((float)key / 4.0f)).first;
+-        Graphics::ScopedSaveState ss(g);
+-        g.reduceClipRegion(r.toNearestInt());
+-        float k = 4.0f / (float)key;
+-        g.setFillType(FillType(it->second, AffineTransform::scale(k).translated(r.getX(), r.getY())));
+-        g.fillRect(r);
++    for (int i=0; i<(int)r.getHeight()*2; ++i) {
++        const float y = r.getY()+rnd.nextFloat()*r.getHeight(), x=r.getX()+rnd.nextFloat()*r.getWidth();
++        g.setColour(Colours::white.withAlpha(.038f*rnd.nextFloat()));
++        g.drawLine(x,y,jmin(r.getRight(),x+60.f+140.f*rnd.nextFloat()),y,.3f);
+     }
++    juce::ignoreUnused(sc);
+     /* the lamp's fall-off across the sheet: brighter up and right, the lower left in its own shade */
+     g.setGradientFill(ColourGradient(Colours::white.withAlpha(0.06f), r.getRight(), r.getY(), Colours::black.withAlpha(0.22f), r.getX(),
+                                      r.getBottom(), false));
+@@ -1130,12 +757,65 @@ void drawWood(juce::Graphics &g, juce::Rectangle<float> r, int seed, bool left)
+ 
+ void drawTag(juce::Graphics &g, juce::Rectangle<float> r)
+ {
+-    const juce::Image &tag = get().tag;
+-    if (tag.isNull())
+-        return;
+-    auto fit = juce::RectanglePlacement(juce::RectanglePlacement::centred).appliedTo(tag.getBounds().toFloat(), r);
++    static const auto mark = juce::Drawable::parseSVGPath(R"svg(M640 908 c-63 -90 -233 -329 -377 -531 -145 -203 -263 -370 -263
++-373 0 -2 60 -4 134 -4 l135 0 197 278 c109 152 276 387 372 522 96 134 177
++250 179 257 4 10 -24 13 -129 13 l-134 0 -114 -162z M785 549 c-203 -287 -374
++-528 -378 -535 -7 -12 13 -14 115 -14 l123 0 156 223 c86 122 254 361 373 530
++119 169 216 310 216 312 0 3 -53 5 -117 5 l-118 0 -370 -521z M1436 953 c-44
++-65 -209 -303 -368 -530 -158 -226 -288 -414 -288 -417 0 -3 60 -6 133 -6
++l133 0 86 122 c46 68 209 302 362 520 152 218 279 404 282 412 5 14 -11 16
++-128 16 l-133 0 -79 -117z M1604 613 c-175 -252 -339 -489 -366 -527 -26 -38
++-48 -73 -48 -78 0 -4 1621 -8 3603 -8 3962 0 3668 -5 3762 60 24 17 59 49 78
++73 19 23 106 184 195 357 120 236 162 328 167 367 12 88 -25 160 -99 194 -40
++18 -155 19 -3508 19 l-3466 0 -318 -457z m7261 365 c15 -7 33 -24 41 -39 31
++-60 22 -85 -148 -417 -180 -351 -211 -395 -304 -426 -45 -15 -321 -16 -3518
++-14 -2302 2 -3470 6 -3472 13 -2 6 56 96 129 201 73 105 206 299 297 431 91
++133 174 246 185 251 31 16 6756 16 6790 0z M2190 819 c-62 -28 -87 -53 -126
++-131 -45 -88 -47 -156 -8 -187 25 -20 40 -21 220 -21 106 0 199 -3 208 -6 22
++-8 20 -36 -5 -68 l-20 -26 -247 0 -248 0 -69 -70 -69 -70 323 0 c217 0 336 4
++362 12 62 18 115 71 155 153 45 95 48 145 11 183 l-27 27 -208 5 c-186 4 -207
++7 -210 22 -2 10 8 29 22 43 l25 25 225 0 225 0 29 43 c16 23 34 52 41 65 l12
++22 -288 0 c-268 0 -291 -2 -333 -21z M2858 792 c-34 -46 -35 -53 -62 -257 -15
++-116 -29 -229 -33 -252 l-6 -43 80 0 80 0 34 42 c90 112 251 299 255 295 4 -4
++-20 -247 -31 -309 l-4 -28 83 0 c70 0 86 3 97 19 8 10 102 124 209 252 108
++129 213 255 234 282 l38 47 -90 0 -90 0 -147 -176 c-81 -96 -149 -173 -152
++-171 -2 3 3 56 11 118 8 63 18 140 21 172 l6 57 -70 0 -70 0 -133 -161 c-184
++-223 -170 -208 -164 -184 3 11 14 81 25 155 12 74 23 147 26 163 4 27 4 27
++-54 27 -59 0 -59 0 -93 -48z M3856 781 c-25 -33 -46 -62 -46 -65 0 -3 45 -6
++101 -6 l100 0 -121 -235 -121 -235 90 0 89 0 120 233 120 232 104 3 104 3 32
++64 32 65 -280 0 -279 0 -45 -59z M4507 798 c-28 -49 -277 -545 -277 -553 0 -3
++116 -5 258 -5 297 0 322 5 402 77 40 36 64 73 124 192 42 82 79 166 84 187 12
++56 -2 101 -41 124 -29 18 -51 20 -279 20 l-246 0 -25 -42z m388 -108 c17 -19
++17 -22 1 -62 -33 -88 -103 -203 -136 -225 -30 -21 -45 -23 -161 -23 l-129 0
++82 165 83 165 121 0 c108 0 123 -2 139 -20z M5205 738 c-26 -57 -92 -192 -147
++-300 l-98 -198 91 0 90 0 49 105 50 105 37 0 c36 -1 41 -5 116 -105 l77 -105
++111 0 110 0 -57 78 c-32 42 -65 88 -76 101 -10 13 -18 27 -18 31 0 4 26 10 58
++13 101 9 167 55 215 152 42 84 52 129 37 165 -24 57 -42 60 -333 60 l-264 0
++-48 -102z m454 -42 c10 -11 9 -21 -3 -45 -29 -56 -46 -61 -203 -61 -79 0 -143
++2 -143 5 0 2 12 29 27 60 l27 55 142 0 c110 0 144 -3 153 -14z M5971 780 c-23
++-34 -41 -63 -41 -66 0 -2 85 -4 189 -4 207 0 221 -4 201 -54 -14 -39 -46 -46
++-209 -46 l-148 0 -23 -52 c-12 -29 -24 -59 -27 -65 -4 -10 28 -13 140 -13 80
++0 152 -3 161 -6 20 -8 20 -43 0 -72 -15 -22 -19 -22 -225 -22 l-210 0 -20 -47
++c-12 -27 -25 -58 -30 -71 l-9 -23 269 3 269 3 44 30 c78 56 137 209 93 245
++-22 18 -19 22 24 47 29 17 47 39 70 84 38 76 40 118 7 156 l-24 28 -230 3
++-231 3 -40 -61z M6814 727 c-87 -62 -193 -136 -235 -165 -69 -47 -79 -59 -103
++-115 -14 -34 -26 -65 -26 -69 0 -5 77 -8 170 -8 103 0 170 -4 170 -10 0 -5
++-11 -34 -24 -65 l-25 -55 82 0 82 0 27 63 c25 58 28 62 63 65 33 3 39 8 61 55
++31 68 30 77 -7 77 -36 0 -40 -14 45 188 l64 152 -92 0 -92 0 -160 -113z m97
++-89 c-5 -13 -21 -49 -35 -80 l-26 -58 -81 0 -82 0 109 79 c60 44 112 80 116
++80 4 1 4 -9 -1 -21z M7280 788 c-12 -29 -65 -150 -118 -268 -52 -118 -101
++-230 -108 -247 l-14 -33 83 0 84 0 31 72 c17 40 47 109 68 153 l38 80 20 -150
++c19 -139 23 -150 43 -153 16 -2 58 34 178 155 86 87 155 151 152 143 -3 -8
++-32 -79 -65 -157 l-60 -143 83 0 82 0 115 278 c63 152 118 287 122 300 7 22 6
++22 -87 22 l-95 0 -164 -177 -163 -176 -6 39 c-4 21 -13 101 -20 177 l-12 137
++-82 0 -83 0 -22 -52z M8113 828 c-14 -19 -63 -106 -63 -112 0 -3 70 -7 156 -8
++l156 -3 -234 -175 c-219 -163 -236 -178 -256 -225 -12 -28 -22 -54 -22 -58 0
++-4 130 -7 289 -7 l289 0 41 66 c22 36 41 67 41 69 0 3 -75 6 -167 7 l-167 3
++232 173 c205 153 235 179 257 222 14 27 25 52 25 55 0 3 -128 5 -284 5 -215 0
++-286 -3 -293 -12z)svg");
++    const float scale=juce::jmin(r.getWidth()/9000.f,r.getHeight()/1070.f);
+     g.setColour(col::legend);
+-    g.drawImage(tag, fit, juce::RectanglePlacement::stretchToFit, true);
++    g.fillPath(mark,juce::AffineTransform::scale(scale,-scale).translated(r.getCentreX()-4500*scale,r.getCentreY()+535*scale));
+ }
+ 
+ void drawDisplayBezel(juce::Graphics &g, juce::Rectangle<float> bezel, juce::Rectangle<float> glass)
+diff --git a/src/ui/Render.cpp b/src/ui/Render.cpp
+index 12a1189..59ab8f2 100644
+--- a/src/ui/Render.cpp
++++ b/src/ui/Render.cpp
+@@ -1,8 +1,6 @@
+ /* SPDX-License-Identifier: MPL-2.0
+  * Copyright (C) 2026 swtdr34mz (PROBLEM 12) */
+-/* The panel's light and the things on it, drawn at the screen's own pixel density (SUPER GEMEIN's way, on the Rev2's
+- * black steel): the lamp's fall-off and its broken reflection in the satin black, a few years of use (gentle), the
+- * knobs and the buttons rendered pixel by pixel as the solid black plastic they are. The lamp: above, to the left. */
++/* Vector materials for the instrument's adjustable room light and lamp. */
+ #include "Render.h"
+ #include <cmath>
+ #include <map>
+@@ -18,156 +16,12 @@ float LX = -0.62f, LY = -0.78f;                              /* (set by setLight
+ const float VIEW_TAN = 0.36f;                                 /* (the view: 20 degrees from straight down, from in front) */
+ struct V3 { float x, y, z; };
+ inline V3 nrm(V3 v) { float l = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); return { v.x / l, v.y / l, v.z / l }; }
+-inline float dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+-inline float hash2(int x, int y, int s)
+-{
+-    juce::uint32 h = (juce::uint32)x * 374761393u + (juce::uint32)y * 668265263u + (juce::uint32)s * 2246822519u;
+-    h = (h ^ (h >> 13)) * 1274126177u;
+-    return (float)((h ^ (h >> 16)) & 0xffff) / 65535.0f;
+-}
+-V3 LAMP = nrm({ LX * 0.62f, LY * 0.62f, 0.78f });
+-V3 FILL = nrm({ 0.55f, 0.35f, 0.75f });                       /* (the room: dim, from the other side and in front) */
+-V3 LAMPS[16];                                                 /* (the lamp a broad box: directions spread over it) */
+-float HARD = 0.55f;                                           /* (0: a big soft box, 1: a small hard lamp) */
+-const V3 EYE = nrm({ 0.0f, VIEW_TAN, 1.0f });
+-
+-/* a surface's light, per colour channel: n its normal, alb (linear), ks/shin its gloss */
+-V3 shade(V3 n, V3 alb, float ks, float shin, float env)
+-{
+-    float diff = std::max(0.0f, dot3(n, LAMP)) * 1.0f + std::max(0.0f, dot3(n, FILL)) * 0.24f;
+-    float amb = 0.13f + 0.10f * n.z;
+-    V3 h = nrm({ LAMP.x + EYE.x, LAMP.y + EYE.y, LAMP.z + EYE.z });
+-    float sp = std::pow(std::max(0.0f, dot3(n, h)), shin) * ks * (shin + 8.0f) / 40.0f;
+-    V3 h2 = nrm({ FILL.x + EYE.x, FILL.y + EYE.y, FILL.z + EYE.z });
+-    sp += std::pow(std::max(0.0f, dot3(n, h2)), shin * 0.6f) * ks * 0.10f;
+-    float nv = std::max(0.0f, dot3(n, EYE));
+-    float fr = (0.04f + 0.96f * std::pow(1.0f - nv, 5.0f)) * env;
+-    float k = amb + diff;
+-    return { alb.x * k + sp + fr, alb.y * k + sp + fr, alb.z * k + sp * 1.02f + fr * 1.04f };
+-}
+-inline juce::uint8 toSrgb(float v)
+-{
+-    v = juce::jlimit(0.0f, 1.0f, v);
+-    v = v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+-    return (juce::uint8)juce::jlimit(0, 255, (int)std::lround(v * 255.0f));
+-}
+-/* the plastics: the upper layer's warm white, the lower layer's cyan, the dark grey, the black */
+-V3 albedo(Tone t, float var)
+-{
+-    switch (t) {
+-    case WHITE: return { 0.80f * var, 0.78f * var, 0.72f * var };
+-    case CYAN:  return { 0.010f * var, 0.40f * var, 0.52f * var };
+-    case DARK:  return { 0.040f * var, 0.041f * var, 0.044f * var };
+-    default:    return { 0.009f * var, 0.009f * var, 0.010f * var };
+-    }
+-}
+-
+-/* the knob as a height field (pixels, centred on its axis) */
+-struct KnobShape {
+-    float R, H, ribs, ribDepth, turn, dish, rTop, rShoulder;
+-    float skirt = 0.0f, rBody = 1.0f;          /* (the Rev2's: a polished chrome skirt round the foot, skirt its height
+-                                                  (of H), the black body rBody of R above it) */
+-    float body(float r, float th, float Rk, float *rib) const
+-    {
+-        float s = 0.5f + 0.5f * std::cos(ribs * (th - turn));
+-        s = s * s * (3.0f - 2.0f * s);
+-        if (rib) *rib = s;
+-        float Rw = Rk * (1.0f - ribDepth * (1.0f - s)), Rs = Rw * rShoulder, Rt = Rk * rTop;
+-        const float side = 0.86f;
+-        if (r >= Rw) return 0.0f;
+-        if (r >= Rs) return H * side * (Rw - r) / (Rw - Rs);
+-        if (r >= Rt) {
+-            float t = (r - Rt) / juce::jmax(0.001f, Rs - Rt);
+-            return H * (side + (1.0f - side) * std::sqrt(juce::jmax(0.0f, 1.0f - t * t)));
+-        }
+-        float q = r / Rt;
+-        return H - dish * H * (1.0f - q * q);
+-    }
+-    bool cap = false;                          /* (the Rev2's: a tall fluted black body, a turned aluminium cap in its top) */
+-    float height(float x, float y, float *rib = nullptr, int *zone = nullptr) const
+-    {
+-        float r2 = x * x + y * y;
+-        if (zone) *zone = 0;
+-        if (r2 >= R * R) return 0.0f;
+-        float r = std::sqrt(r2), th = std::atan2(y, x);
+-        if (cap) {
+-            /* the flutes: broad rounded ribs, narrow grooves between them */
+-            float s = 0.5f + 0.5f * std::cos(ribs * (th - turn));
+-            s = std::sqrt(s);
+-            if (rib) *rib = s;
+-            float Rw = R * (1.0f - ribDepth * (1.0f - s)), Rs = R * rShoulder, Rt = R * rTop;
+-            const float side = 0.95f;
+-            if (r >= Rw) return 0.0f;
+-            if (r >= Rs) return H * side * juce::jmin(1.0f, (Rw - r) / (R * 0.02f));     /* (the black body: its wall, its rim) */
+-            if (zone) *zone = r >= Rt ? 3 : 2;                                           /* (the cap's chamfer, its face) */
+-            if (r >= Rt) return H * (1.0f - (1.0f - side) * (r - Rt) / (Rs - Rt));
+-            return H;
+-        }
+-        if (skirt <= 0.0f) return body(r, th, R, rib);
+-        float b = body(r, th, R * rBody, rib);
+-        /* the skirt: flat on top, its outer edge rounded down to the panel */
+-        float t = (r - R * rBody * 0.9f) / (R - R * rBody * 0.9f), z = 0.0f;
+-        if (t > 0.0f) {
+-            float e = juce::jmax(0.0f, (t - 0.45f) / 0.55f);
+-            z = skirt * H * std::sqrt(juce::jmax(0.0f, 1.0f - e * e));
+-        } else
+-            z = skirt * H;
+-        if (z >= b) {
+-            if (zone) *zone = 2;
+-            if (rib) *rib = 0.0f;
+-            return z;
+-        }
+-        return b;
+-    }
+-};
+-/* polished chrome, turned on a lathe: the room mirrored in it (bright overhead, a softbox up to the lamp's side, a
+- * dark band at the horizon, the panel's black below), the lamp a hard highlight and, along the turning marks, a
+- * streak drawn round the ring. (ax, ay): the way out from the axis */
+-/* the softbox up towards the lamp as a smooth surface with normal n mirrors it: 0..1 */
+-float softbox(V3 n)
+-{
+-    auto ss = [](float a, float b, float x) { float t = juce::jlimit(0.0f, 1.0f, (x - a) / (b - a)); return t * t * (3.0f - 2.0f * t); };
+-    float ne = dot3(n, EYE);
+-    V3 rf = nrm({ 2.0f * ne * n.x - EYE.x, 2.0f * ne * n.y - EYE.y, 2.0f * ne * n.z - EYE.z });
+-    float bx = rf.x - LAMP.x * 0.9f, by = rf.y - LAMP.y * 0.9f;
+-    return (1.0f - ss(0.16f, 0.30f, std::fabs(bx))) * (1.0f - ss(0.10f, 0.22f, std::fabs(by))) * ss(0.3f, 0.5f, rf.z);
+-}
+-V3 chrome(V3 n, float ax, float ay)
+-{
+-    auto ss = [](float a, float b, float x) { float t = juce::jlimit(0.0f, 1.0f, (x - a) / (b - a)); return t * t * (3.0f - 2.0f * t); };
+-    auto refl = [](V3 m) { float ne = dot3(m, EYE); return nrm({ 2.0f * ne * m.x - EYE.x, 2.0f * ne * m.y - EYE.y, 2.0f * ne * m.z - EYE.z }); };
+-    V3 rf = refl(n);
+-    float sky = 0.08f + 0.50f * ss(0.25f, 0.85f, rf.z) + 0.14f * ss(0.0f, 0.6f, -rf.y * 0.8f + rf.z * 0.2f);
+-    float band = 1.0f - 0.95f * (ss(-0.05f, 0.15f, rf.z) * (1.0f - ss(0.15f, 0.32f, rf.z)));
+-    /* the softbox: a bright rectangle up towards the lamp, soft at its edges */
+-    float bx = rf.x - LAMP.x * 0.9f, by = rf.y - LAMP.y * 0.9f;
+-    float box = (1.0f - ss(0.16f, 0.24f, std::fabs(bx))) * (1.0f - ss(0.10f, 0.17f, std::fabs(by))) * ss(0.3f, 0.5f, rf.z);
+-    float lamp = std::pow(std::max(0.0f, dot3(rf, LAMP)), 140.0f) * 2.6f + std::pow(std::max(0.0f, dot3(rf, LAMP)), 14.0f) * 0.22f;
+-    /* the turning marks: the highlight drawn out round the ring (the normal's part along the ring blurred away) */
+-    float tx = -ay, ty = ax, tn = n.x * tx + n.y * ty;
+-    V3 nr = nrm({ n.x - tn * tx, n.y - tn * ty, n.z });
+-    float aniso = std::pow(std::max(0.0f, dot3(refl(nr), LAMP)), 26.0f) * 0.45f;
+-    float v = sky * band * 0.8f + box * 1.15f + lamp * 1.2f + aniso;
+-    return { v * 0.95f, v * 0.965f, v * 1.0f };
+-}
+-
+-/* plain pointers, freed with the last window (never function statics: the host may unload the DLL under its loader lock) */
+-struct Store {
+-    std::map<juce::int64, juce::Image> knobs, buttons;
+-};
+-Store *store = nullptr;
+-Store &get() { if (store == nullptr) store = new Store(); return *store; }
+-
++V3 LAMP = nrm({ LX * .62f, LY * .62f, .78f });
++float HARD=.55f;
+ } // namespace
+ 
+-void releaseRendered() { delete store; store = nullptr; }
+-/* the sharpness a part is rendered at: the screen's, rounded up to a quarter step, so a window resized a little reuses
+- * what is made (drawn a hair smaller) instead of rendering every knob again */
+-static float renderScale(juce::Graphics &g)
+-{
+-    float s = juce::jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+-    return juce::jmin(4.0f, std::ceil(s * 4.0f - 0.05f) / 4.0f);
+-}
++// Control surfaces now draw directly into the panel's existing cache.
++void releaseRendered() {}
+ juce::AffineTransform buttonSkew(int seed, juce::Point<float> centre)
+ {
+     juce::Random j(seed * 613 + 17);
+@@ -193,16 +47,7 @@ void setLight(const Light &l)
+     float h = std::hypot(L.x, L.y);
+     if (h > 1e-3f) { LX = L.x / h; LY = L.y / h; } else { LX = 0.0f; LY = -1.0f; }
+     LAMP = L;
+-    FILL = nrm({ -LX * 0.55f, -LY * 0.45f + 0.2f, 0.8f });
+-    HARD = juce::jlimit(0.0f, 1.0f, l.hard);
+-    const float s = 0.025f + 0.2f * (1.0f - HARD);
+-    LAMPS[0] = L;
+-    LAMPS[1] = nrm({ L.x + s, L.y, L.z }); LAMPS[2] = nrm({ L.x - s, L.y, L.z });
+-    LAMPS[3] = nrm({ L.x, L.y + s, L.z }); LAMPS[4] = nrm({ L.x, L.y - s, L.z });
+-    for (int i = 5; i < 16; i++) {          /* (HQ: more of the box, on a golden spiral: a smooth soft shadow edge, 4K too) */
+-        float q = std::sqrt(((float)i - 4.5f) / 11.0f) * s * 1.25f, a = (float)i * 2.39996f;
+-        LAMPS[i] = nrm({ L.x + q * std::cos(a), L.y + q * std::sin(a), L.z });
+-    }
++    HARD = juce::jlimit(0.f,1.f,l.hard);
+ }
+ const Light &light() { return current; }
+ void lightVector(float &x, float &y, float &z) { x = LAMP.x; y = LAMP.y; z = LAMP.z; }
+@@ -419,83 +264,6 @@ void wear(juce::Graphics &g, juce::Rectangle<float> r, float px, const std::vect
+     }
+ }
+ 
+-/* ---------------------------------------------------------------------------------- the knobs --- */
+-/* ------------------------------------------------------------------- the things handled every day --- */
+-namespace {
+-float vnoise(float x, float y, int s)
+-{
+-    int xi = (int)std::floor(x), yi = (int)std::floor(y);
+-    float fx = x - (float)xi, fy = y - (float)yi;
+-    fx = fx * fx * (3.0f - 2.0f * fx); fy = fy * fy * (3.0f - 2.0f * fy);
+-    float a = hash2(xi, yi, s), b = hash2(xi + 1, yi, s), c = hash2(xi, yi + 1, s), d = hash2(xi + 1, yi + 1, s);
+-    return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+-}
+-float fbm(float x, float y, int s)
+-{
+-    return 0.5f * vnoise(x, y, s) + 0.27f * vnoise(x * 2.03f, y * 2.03f, s + 101) + 0.14f * vnoise(x * 4.1f, y * 4.1f, s + 202)
+-           + 0.09f * vnoise(x * 8.3f, y * 8.3f, s + 303);
+-}
+-inline float ux0(float v, float R) { return v / R; }
+-inline float sstep(float a, float b, float x) { float t = juce::jlimit(0.0f, 1.0f, (x - a) / (b - a)); return t * t * (3.0f - 2.0f * t); }
+-/* a fingertip's grease (u, v in its own frame, -1..1): ridges in a loop, smeared, faded to its edge */
+-float printAt(float u, float v, int seed)
+-{
+-    float r = std::sqrt(u * u + v * v * 0.75f);
+-    if (r >= 1.0f) return 0.0f;
+-    float wu = u + 0.35f * (fbm(u * 1.3f + 7.0f, v * 1.3f, seed) - 0.5f), wv = v + 0.35f * (fbm(u * 1.3f, v * 1.3f + 4.0f, seed + 5) - 0.5f);
+-    float cu = wu * 1.25f, cv = (wv + 0.35f) * 0.85f;
+-    float loop = std::sqrt(cu * cu + cv * cv) + 0.22f * cv * std::fabs(cu) - 0.12f * cu;
+-    float ridge = 0.5f + 0.5f * std::sin(loop * 7.0f * 6.2832f);
+-    float smear = sstep(0.2f, 0.75f, fbm(u * 0.9f + 3.0f, v * 3.5f, seed + 13));
+-    return (1.0f - sstep(0.4f, 1.0f, r)) * (0.45f * smear + 0.55f * ridge) * (0.5f + 0.5f * smear);
+-}
+-/* rows on all the cores (each row its own: the picture the same however many there are) */
+-void rows(int H, const std::function<void(int)> &row)
+-{
+-    std::atomic<int> next{ 0 };
+-    auto work = [&] { for (int y; (y = next.fetch_add(2)) < H;) for (int yy = y; yy < std::min(H, y + 2); yy++) row(yy); };
+-    unsigned n = juce::jlimit(1u, 12u, std::thread::hardware_concurrency());
+-    std::vector<std::thread> pool;
+-    for (unsigned i = 1; i < n; i++) pool.emplace_back(work);
+-    work();
+-    for (auto &t : pool) t.join();
+-}
+-/* the panel under a solid (heights h(x, y)): how much of the lamp it sees, and how close the solid stands */
+-template <typename HF> float panelShade(HF &&h, float x, float y, float Hmax, float reach, int nl)
+-{
+-    float lit = 0.0f;
+-    for (int li = 0; li < nl; li++) {
+-        const V3 &L = LAMPS[li];
+-        bool hit = false;
+-        const float k = 1.0f / L.z, step = Hmax / 9.0f;
+-        for (float z = step * 0.5f; z <= Hmax; z += step)
+-            if (h(x + L.x * k * z, y + L.y * k * z) > z) { hit = true; break; }
+-        lit += hit ? 0.0f : 1.0f / (float)nl;
+-    }
+-    /* the contact: the dark seam right round its foot, fading over a short reach */
+-    float near = 0.0f;
+-    for (int i = 0; i < 8; i++) {
+-        float a = (float)i * 0.785f;
+-        if (h(x + std::cos(a) * reach, y + std::sin(a) * reach) > 0.0f) near += 0.125f;
+-        if (h(x + std::cos(a) * reach * 0.4f, y + std::sin(a) * reach * 0.4f) > 0.0f) near += 0.125f;
+-    }
+-    return (1.0f - lit) * 0.60f + juce::jmin(1.0f, near) * 0.45f;
+-}
+-inline juce::PixelARGB px4(V3 c, float a, float sh)   /* (the solid over its shadow, premultiplied) */
+-{
+-    auto cl = [](float v) { return juce::jlimit(0.0f, 1.0f, v); };
+-    a = cl(a); sh = cl(sh);
+-    float A = a + sh * (1.0f - a);
+-    if (A <= 0.0f) return juce::PixelARGB(0, 0, 0, 0);
+-    /* the shadow: the black steel's own black */
+-    float r = c.x * a + 0.004f * sh * (1.0f - a), g = c.y * a + 0.004f * sh * (1.0f - a), b = c.z * a + 0.005f * sh * (1.0f - a);
+-    auto s8 = [](float v) { return toSrgb(v); };
+-    float k = 1.0f / A;
+-    return juce::PixelARGB((juce::uint8)std::lround(A * 255.0f), (juce::uint8)std::lround(s8(r * k) * A),
+-                           (juce::uint8)std::lround(s8(g * k) * A), (juce::uint8)std::lround(s8(b * k) * A));
+-}
+-} // namespace
+-
+ /* ---------------------------------------------------------------------------------- the knobs --- */
+ static float knobR(float d) { return d * 0.5f * 0.84f; }
+ constexpr float KNOB_TALL = 1.05f;   /* (the Rev2's knob: about as tall as it is wide) */
+@@ -523,197 +291,80 @@ void knobBody(juce::Graphics &g, juce::Rectangle<float> r, int seed, Tone tone)
+ {
+     using namespace juce;
+     const bool hq = isHQ();
+-    /* (HQ: nine samples a pixel on an ordinary screen, four on a sharp one: the turned aluminium's fine rings clean) */
+-    const float dens = g.getInternalContext().getPhysicalPixelScaleFactor();
+-    const int NS = hq ? (dens >= 1.5f ? 4 : 9) : (dens >= 1.5f ? 1 : 2), NL = hq ? 16 : 1;
+-    float jdx, jdy, jsz, jrot;
+-    knobJitter(seed, jmin(r.getWidth(), r.getHeight()), jdx, jdy, jsz, jrot);
+-    if (!hq) seed = seed % 6;                                  /* (SQ: six of each size and plastic, shared) */
+-    Random rnd(seed * 7919 + 13);
+-    const float sc = renderScale(g);
+-    const float d = jmin(r.getWidth(), r.getHeight());
+-    const Point<float> c = r.getCentre();
+-    const float R = knobR(d), H = R * (tone == BLACK ? KNOB_TALL : 0.6f);
+-    const bool light = tone == WHITE || tone == CYAN;
+-    const float S = d * 1.5f;                                  /* (the picture: the knob and its shadow) */
+-    const int W = (int)std::ceil(S * sc);
+-    auto &made = get().knobs;
+-    const juce::int64 key = ((juce::int64)W << 40) | ((juce::int64)hq << 36) | ((juce::int64)tone << 32) | (juce::int64)(juce::uint32)seed;
+-    auto it = made.find(key);
+-    if (it == made.end()) {
+-        Random vr(seed * 31 + (int)tone);
+-        const float Rp = R * sc, Hp = H * sc;
+-        const float use = 0.04f + 0.78f * std::pow(vr.nextFloat(), 1.6f) + 0.1f * vr.nextFloat();   /* (each its own: nearly new ... well played) */
+-        KnobShape k{ Rp, Hp, 40.0f, 0.03f, vr.nextFloat() * 6.283f, 0.02f + 0.012f * vr.nextFloat(), 0.72f, 0.88f };
+-        if (tone == BLACK) {                                   /* (the Rev2's: tall, fluted, an aluminium cap) */
+-            k.cap = true;
+-            k.ribs = 18.0f;
+-            k.ribDepth = 0.075f;
+-            k.rTop = 0.83f;
+-            k.rShoulder = 0.91f;
++    float jdx,jdy,jsz,jrot;
++    const float d=jmin(r.getWidth(),r.getHeight());
++    knobJitter(seed,d,jdx,jdy,jsz,jrot);
++    if (!hq) seed%=6;
++    const bool light=tone==WHITE || tone==CYAN;
++    Random rnd(seed*7919+13), variation(seed*31+(int)tone);
++    const float R=knobR(d)*jsz, H=R*(tone==BLACK?KNOB_TALL:.6f);
++    const auto c=r.getCentre().translated(jdx,jdy);
++    const auto top=knobTop(r,tone).translated(jdx,jdy);
++    const auto disk=[&](float radius, Point<float> centre) { return Rectangle<float>(2*radius,2*radius).withCentre(centre); };
++    const float room=.76f+.24f*current.room;
++    const Colour lamp=Colour(0xffe9f3ff).interpolatedWith(Colour(0xffffe3c1),.5f+.5f*current.warm);
++    const auto cast=c.translated(-LAMP.x*H*.6f,-LAMP.y*H*.6f);
++    const int layers=hq ? 12 : 6;
++    for (int k=0; k<layers; ++k) {
++        const float t=(float)k/(float)layers;
++        g.setColour(Colours::black.withAlpha(1.8f*(1.f-t)/(float)layers));
++        g.fillEllipse(disk(R*(1.f+t*(.44f-.29f*HARD)),cast));
++    }
++    g.setColour(Colour(0xbd000000));
++    g.fillEllipse(disk(R+1.f,c));
++    const Colour resin=tone==WHITE ? Colour(0xffe1dfd7) : tone==CYAN ? Colour(0xff239bab)
++                         : tone==DARK ? Colour(0xff353639) : Colour(0xff191a1d);
++    const auto body=resin.withMultipliedBrightness(room*(.90f+.18f*variation.nextFloat()));
++    ColourGradient wall(body.darker(.45f),c.x-R,c.y,body.darker(.32f),c.x+R,c.y,false);
++    wall.addColour(.5f+.36f*LX,body.brighter(.1f));
++    g.setGradientFill(wall);
++    g.fillRoundedRectangle(disk(R,top).withBottom(c.y+R),R);
++    const int ribs=tone==BLACK ? 18 : 40;
++    const float pitch=MathConstants<float>::twoPi/(float)ribs, angle=variation.nextFloat()*pitch;
++    for (int j=0;j<ribs;++j) {
++        const float a=angle+(float)j*pitch;
++        const float ux=std::cos(a),uy=std::sin(a);
++        const auto start=top.translated(ux*.85f*R,uy*.85f*R);
++        const auto end=top.translated(ux*R,uy*R);
++        Path rib;
++        rib.startNewSubPath(start);
++        rib.lineTo(end);
++        if (uy>0) rib.lineTo(c.translated(ux*R,uy*R));
++        const float facing=.5f+.5f*(ux*LX+uy*LY);
++        g.setColour(Colour(0xbe060608));
++        g.strokePath(rib,PathStrokeType(R*.09f,PathStrokeType::curved,PathStrokeType::rounded));
++        g.setColour(lamp.withAlpha(.04f+.18f*facing*facing));
++        g.strokePath(rib,PathStrokeType(R*.042f),AffineTransform::translation(.06f*R,0));
++    }
++    const float radius=R*(tone==BLACK ? .83f : .72f);
++    const auto rim=top.translated(LX*R,LY*R);
++    ColourGradient bevel(lamp.withMultipliedBrightness(.82f*room),rim.x,rim.y,body.darker(.32f),
++                         top.x-LX*R,top.y-LY*R,false);
++    bevel.addColour(.22,body.brighter(.21f));
++    bevel.addColour(.54,body.brighter(.03f));
++    bevel.addColour(.88,body.brighter(.18f));
++    g.setGradientFill(bevel);
++    g.fillEllipse(disk(R*(tone==BLACK?.91f:.88f),top));
++    ColourGradient face(body.brighter(.15f),top.x,top.y,body.brighter(.038f),top.x+radius,top.y,true);
++    g.setGradientFill(face);
++    g.fillEllipse(disk(radius,top));
++    if (tone==BLACK) {
++        const float a=std::atan2(LAMP.x,-LAMP.y-VIEW_TAN);
++        for (int k=1; k<=layers; ++k) {
++            const float t=(float)k/(float)layers;
++            const float span=t*(.46f-.27f*HARD);
++            for (float ang : {a,a+MathConstants<float>::pi}) {
++                Path gleam;
++                gleam.addPieSegment(disk(radius,top),ang-span,ang+span,0.f);
++                g.setColour(lamp.withAlpha(.65f*(1.f-t)/(float)layers));
++                g.fillPath(gleam);
++            }
+         }
+-        const float polishA = vr.nextFloat() * 6.283f, polishW = 3.0f + 5.0f * vr.nextFloat();
+-        V3 alb = albedo(tone, 0.94f + 0.12f * vr.nextFloat());
+-        if (tone == WHITE) { float y = 0.03f * vr.nextFloat(); alb = { alb.x, alb.y * (1.0f - y * 0.4f), alb.z * (1.0f - y) }; }   /* (some a hair yellowed) */
+-        const float thumbX = (vr.nextFloat() - 0.5f) * 0.6f, thumbY = (vr.nextFloat() - 0.5f) * 0.6f, thumb = use * (0.3f + 0.6f * vr.nextFloat());
+-        const bool printed = vr.nextFloat() < 0.2f;
+-        const float prA = vr.nextFloat() * 6.283f, prS = 0.6f + 0.4f * vr.nextFloat();
+-        const int nScuff = vr.nextFloat() < 0.35f ? 1 + vr.nextInt(2) : 0;
+-        float scuff[3][4];
+-        for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) scuff[i][j] = vr.nextFloat();
+-        const int sd = seed;
+-        Image img(Image::ARGB, jmax(1, W), jmax(1, W), true);
+-        {
+-            Image::BitmapData bd(img, Image::BitmapData::writeOnly);
+-            const float cx = (float)W * 0.5f, cy = (float)W * 0.5f;
+-            const int steps = jmax(10, (int)(Hp * VIEW_TAN * 1.5f));
+-            auto hfun = [&](float x, float y) { return k.height(x, y); };
+-            rows(W, [&](int py) {
+-                for (int px = 0; px < W; px++) {
+-                    V3 acc{ 0, 0, 0 };
+-                    float cov = 0.0f, sh = 0.0f, pixShade = -1.0f;
+-                    for (int sub = 0; sub < NS; sub++) {
+-                        float sx = (float)px + (NS == 9 ? ((float)(sub % 3) + 0.5f) / 3.0f : NS == 1 ? 0.5f : 0.25f + 0.5f * (float)((NS == 2 ? sub * 3 : sub) & 1)) - cx;
+-                        float sy = (float)py + (NS == 9 ? ((float)(sub / 3) + 0.5f) / 3.0f : NS == 1 ? 0.5f : 0.25f + 0.5f * (float)((NS == 2 ? sub * 3 : sub) >> 1)) - cy;
+-                        bool hit = false;
+-                        float z = Hp, zPrev = Hp;
+-                        if (sx * sx + (sy + Hp * VIEW_TAN * 0.5f) * (sy + Hp * VIEW_TAN * 0.5f) <= (Rp + Hp * VIEW_TAN) * (Rp + Hp * VIEW_TAN) + 4.0f)
+-                            for (int i = 1; i <= steps; i++) {
+-                                z = Hp * (1.0f - (float)i / (float)steps);
+-                                if (k.height(sx, sy + z * VIEW_TAN) >= z) { hit = true; break; }
+-                                zPrev = z;
+-                            }
+-                        if (!hit || z <= 0.0f) {
+-                            /* the panel: the knob's shadow on it */
+-                            if (sx * sx + sy * sy < Rp * Rp * 2.6f) {   /* (once a pixel: its penumbra is its smoothing) */
+-                                if (pixShade < 0.0f) pixShade = panelShade(hfun, sx, sy, Hp, Rp * 0.16f, NL);
+-                                sh += pixShade;
+-                            }
+-                            continue;
+-                        }
+-                        float lo = z, hi = zPrev;
+-                        for (int t = 0; t < 7; t++) {
+-                            float m = 0.5f * (lo + hi);
+-                            if (k.height(sx, sy + m * VIEW_TAN) >= m) lo = m; else hi = m;
+-                        }
+-                        float hz = lo, hy = sy + hz * VIEW_TAN;
+-                        if (hz < 0.02f * Hp) { sh += 0.75f; continue; }
+-                        const float e = 0.3f;
+-                        float rib = 0.0f;
+-                        int zone = 0;
+-                        k.height(sx, hy, &rib, &zone);
+-                        float dx = (k.height(sx + e, hy) - k.height(sx - e, hy)) / (2.0f * e);
+-                        float dy = (k.height(sx, hy + e) - k.height(sx, hy - e)) / (2.0f * e);
+-                        V3 n = nrm({ -dx, -dy, 1.0f });
+-                        float rr = std::sqrt(sx * sx + hy * hy) / (Rp * k.rBody), zz = hz / Hp;
+-                        if (k.cap && zone >= 2) {
+-                            /* the aluminium cap, turned on a lathe: its face fine rings that draw the lamp out into a bright
+-                             * bar through the middle (towards the light and away), mirroring the dark room otherwise; its
+-                             * chamfer polished, the room bright in it. A little use: dulled patches, a scratch or two */
+-                            float aa = std::atan2(hy, sx), dist = std::sqrt(sx * sx + hy * hy);
+-                            float ax = sx / jmax(0.001f, dist), ay = hy / jmax(0.001f, dist);
+-                            float ring = std::sin(dist / Rp * 300.0f + 2.0f * fbm(aa * 2.0f, dist * 0.05f, sd + 5)) * 0.03f
+-                                         + (hash2((int)(dist * 2.5f), sd, 77) - 0.5f) * 0.05f;
+-                            V3 nn = nrm({ n.x + ax * ring, n.y + ay * ring, n.z });
+-                            float dull = 0.9f + 0.1f * fbm(ux0(sx, Rp) * 3.0f, ux0(hy, Rp) * 3.0f, sd + 41) - 0.12f * use * fbm(sx / Rp * 4.0f, hy / Rp * 4.0f, sd + 9);
+-                            for (int i = 0; i < nScuff; i++) {               /* (a scratch across the rings) */
+-                                float x0 = (scuff[i][0] - 0.5f) * 0.9f, y0 = (scuff[i][1] - 0.5f) * 0.9f, ang = scuff[i][2] * 3.14f, len = 0.12f + 0.3f * scuff[i][3];
+-                                float qx = sx / Rp - x0, qy = hy / Rp - y0;
+-                                float al = qx * std::cos(ang) + qy * std::sin(ang), ac = -qx * std::sin(ang) + qy * std::cos(ang);
+-                                if (std::fabs(al) < len && std::fabs(ac) < 0.008f) dull *= 1.5f;
+-                            }
+-                            V3 cs;
+-                            if (zone == 3) {                               /* (the chamfer: polished bright, the room in it) */
+-                                cs = chrome(nn, ax, ay);
+-                                float facing = 0.5f + 0.5f * (ax * LX + ay * LY);          /* (towards the lamp: brightest) */
+-                                float lift = 0.02f + 0.30f * std::pow(facing, 4.0f) + 0.07f * std::max(0.0f, ay);   /* (satin, not a mirror: the lamp a soft glint on one side) */   /* (the front edge catches the room) */
+-                                cs = { cs.x * 1.05f + lift, cs.y * 1.05f + lift, cs.z * 1.05f + lift * 1.02f };
+-                            }
+-                            else {
+-                                /* the face: brushed round, so the lamp shows where the rings run across its way */
+-                                V3 hv = nrm({ LAMP.x + EYE.x, LAMP.y + EYE.y, LAMP.z + EYE.z });
+-                                float hl = std::hypot(hv.x, hv.y), tx = -ay, ty = ax;
+-                                float across = hl > 1e-4f ? std::fabs(tx * hv.x + ty * hv.y) / hl : 0.0f;
+-                                float bar = std::pow(jmax(0.0f, 1.0f - across), 16.0f) * (0.45f + 0.55f * (1.0f - dist / (Rp * k.rTop)));
+-                                float rings = 0.84f + 0.16f * std::sin(dist / Rp * 520.0f + 5.0f * hash2((int)(dist * 0.7f), sd, 3));
+-                                float v = (0.014f + 0.10f * bar + 0.035f * softbox(nn)) * rings;
+-                                float lampSpot = std::pow(jmax(0.0f, dot3(nn, hv)), 60.0f) * 0.08f;
+-                                v += lampSpot;
+-                                cs = { v * 0.97f, v * 0.985f, v * 1.0f };
+-                            }
+-                            acc = { acc.x + cs.x * dull, acc.y + cs.y * dull, acc.z + cs.z * dull };
+-                            cov += 1.0f;
+-                            continue;
+-                        }
+-                        float ks, shin, env;
+-                        V3 a = alb;
+-                        float ux = sx / (Rp * k.rBody), uy = hy / (Rp * k.rBody);
+-                        float occl = k.skirt > 0.0f ? 0.35f + 0.65f * sstep(k.skirt, k.skirt + 0.22f, zz) : 1.0f;   /* (down by the chrome: less light) */
+-                        float satin = 0.0f;
+-                        if (!k.cap && zz > 0.995f - k.dish && rr < k.rTop) {   /* the top: matte, its grain; a thumb's shine */
+-                            if (k.skirt > 0.0f) {                           /* (the mould's gate: a tiny ring in the middle) */
+-                                float q = std::hypot(sx, hy) / Rp;
+-                                float bump = std::exp(-std::pow((q - 0.07f) / 0.012f, 2.0f)) * 0.25f;
+-                                n = nrm({ n.x + bump * sx / jmax(0.001f, q * Rp), n.y + bump * hy / jmax(0.001f, q * Rp), n.z });
+-                            }
+-                            float gx = hash2((int)(sx * 1.7f), (int)(hy * 1.7f), sd) - 0.5f, gy = hash2((int)(hy * 1.7f) + 99, (int)(sx * 1.7f), sd) - 0.5f;
+-                            float tq = std::hypot(ux - thumbX, uy - thumbY);
+-                            float polish = thumb * (1.0f - sstep(0.1f, 0.55f, tq)) * (0.6f + 0.4f * fbm(ux * 3.0f, uy * 3.0f, sd));
+-                            float rough = 0.08f * (1.0f - 0.7f * polish);
+-                            n = nrm({ n.x + gx * rough, n.y + gy * rough, n.z });
+-                            ks = (light ? 0.07f : 0.05f) + 0.35f * polish; shin = 8.0f + 40.0f * polish; env = 0.03f + 0.05f * polish;
+-                            satin = k.skirt > 0.0f ? 0.035f + 0.05f * polish : 0.0f;   /* (the satin top mirrors the softbox, dimly) */
+-                            float lift = 1.035f;
+-                            a = { a.x * lift, a.y * lift, a.z * lift };
+-                            if (printed) {                                   /* a fingerprint's grease: a faint sheen, the ridges */
+-                                float cs = std::cos(prA), sn = std::sin(prA);
+-                                float pu = (ux * cs - uy * sn) / (0.42f * prS), pv = (ux * sn + uy * cs) / (0.5f * prS);
+-                                float pr = printAt(pu, pv, sd + 7);
+-                                ks += 0.15f * pr; shin = jmax(shin, 20.0f * pr + shin * (1.0f - pr));
+-                                float dk = 1.0f - 0.05f * pr;
+-                                a = { a.x * dk, a.y * dk, a.z * dk };
+-                            }
+-                            for (int i = 0; i < nScuff; i++) {               /* a fine scuff: lighter, matte */
+-                                float x0 = (scuff[i][0] - 0.5f) * 1.0f, y0 = (scuff[i][1] - 0.5f) * 1.0f, ang = scuff[i][2] * 3.14f, len = 0.15f + 0.35f * scuff[i][3];
+-                                float qx = ux - x0, qy = uy - y0;
+-                                float al = qx * std::cos(ang) + qy * std::sin(ang), ac = -qx * std::sin(ang) + qy * std::cos(ang);
+-                                if (std::fabs(al) < len && std::fabs(ac) < 0.012f) {
+-                                    float m = light ? 0.93f : 1.6f;
+-                                    a = { a.x * m, a.y * m, a.z * m }; ks *= 0.4f;
+-                                }
+-                            }
+-                        } else if (!k.cap && zz > 0.85f) {                 /* the rounded edge: smooth, worn shinier where gripped */
+-                            float aa = std::atan2(hy, sx);
+-                            float pol = std::pow(0.5f + 0.5f * std::cos(aa - polishA), polishW) * use;
+-                            ks = (light ? 0.30f : 0.50f) + 0.4f * pol; shin = 50.0f + 50.0f * pol; env = 0.10f;
+-                        } else {                                           /* the ribbed side: crests polished, grime in the valleys */
+-                            float aa = std::atan2(hy, sx);
+-                            float pol = std::pow(0.5f + 0.5f * std::cos(aa - polishA), polishW) * use * 1.6f;
+-                            ks = (light ? 0.10f : 0.18f) + 0.22f * rib * (0.4f + pol);
+-                            shin = 20.0f + 36.0f * rib * (0.5f + pol);
+-                            env = 0.06f;
+-                            float grime = (1.0f - rib) * (0.10f + 0.28f * use) * (0.6f + 0.8f * fbm(aa * 4.0f, zz * 3.0f, sd + 3))
+-                                          * (1.0f - 0.6f * pol) * (light ? 1.0f : 0.3f);
+-                            float low = 1.0f - 0.25f * (1.0f - zz) * (light ? 1.0f : 0.0f);   /* (dust settled at the foot) */
+-                            a = { a.x * (1.0f - grime) * low, a.y * (1.0f - grime * 1.05f) * low, a.z * (1.0f - grime * 1.15f) * low };
+-                        }
+-                        V3 s = shade(n, a, ks, shin, env);
+-                        s = { s.x * occl, s.y * occl, s.z * occl };
+-                        if (satin > 0.0f) { float bx = softbox(n) * satin; s = { s.x + bx, s.y + bx, s.z + bx * 1.03f }; }
+-                        acc = { acc.x + s.x, acc.y + s.y, acc.z + s.z };
+-                        cov += 1.0f;
+-                    }
+-                    V3 col = cov > 0.0f ? V3{ acc.x / cov, acc.y / cov, acc.z / cov } : V3{ 0, 0, 0 };
+-                    float a = cov / (float)NS, shA = sh / (float)NS;
+-                    if (a <= 0.0f && shA < 0.003f) continue;
+-                    *(juce::PixelARGB *)bd.getPixelPointer(px, py) = px4(col, a, shA);
+-                }
+-            });
++        for (float rho=.6f;rho<radius;rho+=(hq?.54f:1.08f)) {
++            g.setColour((variation.nextBool()?lamp:Colours::black).withAlpha(.1f*variation.nextFloat()));
++            g.drawEllipse(disk(rho,top),.28f);
+         }
+-        it = made.emplace(key, img).first;
+     }
+-    g.setOpacity(1.0f);
+-    g.drawImage(it->second, Rectangle<float>(S * jsz, S * jsz).withCentre(c.translated(jdx, jdy)), RectanglePlacement::stretchToFit);
+     /* dust on the top, more of it at the foot of the ribs (the side away from the hand) */
+     {
+         auto tc = c.translated(0.0f, -H * VIEW_TAN);
+@@ -799,98 +450,28 @@ void buttonBody(juce::Graphics &g, juce::Rectangle<float> r, int style, bool dow
+     const bool dark = style == 1, rev2 = style == 2;
+     using namespace juce;
+     const bool hq = isHQ();
+-    const int NS = hq ? 4 : (g.getInternalContext().getPhysicalPixelScaleFactor() >= 1.5f ? 1 : 2);
+-    const int skewSeed = seed;
+-    if (!hq) seed = seed % 8;
+-    const float sc = renderScale(g);
+-    const float m = 6.0f;
+-    const int W = (int)std::ceil((r.getWidth() + 2 * m) * sc), Hh = (int)std::ceil((r.getHeight() + 2 * m) * sc);
+-    auto &made = get().buttons;
+-    const juce::int64 key = ((juce::int64)W << 44) | ((juce::int64)Hh << 32) | ((juce::int64)style << 29) | ((juce::int64)(down ? 1 : 0) << 28)
+-                            | ((juce::int64)hq << 27) | (juce::int64)(seed & 0x7ffffff);
+-    auto it = made.find(key);
+-    if (it == made.end()) {
+-        Random vr(seed * 7 + 11);
+-        const float hw = r.getWidth() * 0.5f * sc, hh = r.getHeight() * 0.5f * sc, rad = 2.4f * sc;
+-        const float use = 0.04f + 0.8f * std::pow(vr.nextFloat(), 1.5f);
+-        const float tone = 0.94f + 0.1f * vr.nextFloat(), yel = dark ? 0.0f : 0.06f * vr.nextFloat() * vr.nextFloat();
+-        const float pX = (vr.nextFloat() - 0.5f) * 0.3f, pY = 0.1f + (vr.nextFloat() - 0.5f) * 0.3f;   /* (the finger: a hair below the LED) */
+-        const bool printed = vr.nextFloat() < 0.3f;
+-        const float sink = down ? 0.9f * sc : 0.0f;
+-        const float shOff = down ? 0.5f : 1.0f;
+-        const V3 base = rev2 ? V3{ 0.25f * tone, 0.33f * tone, 0.43f * tone } : dark ? V3{ 0.024f * tone, 0.024f * tone, 0.026f * tone } : V3{ 0.78f * tone, 0.775f * tone * (1.0f - yel * 0.4f), 0.75f * tone * (1.0f - yel) };
+-        auto box = [&](float x, float y, float bw, float bh, float br) {
+-            float qx = std::fabs(x) - (bw - br), qy = std::fabs(y) - (bh - br);
+-            float o = std::sqrt(jmax(qx, 0.0f) * jmax(qx, 0.0f) + jmax(qy, 0.0f) * jmax(qy, 0.0f));
+-            return o + jmin(jmax(qx, qy), 0.0f) - br;
+-        };
+-        Image img(Image::ARGB, jmax(1, W), jmax(1, Hh), true);
+-        {
+-            Image::BitmapData bd(img, Image::BitmapData::writeOnly);
+-            const float cx = (float)W * 0.5f, cy = (float)Hh * 0.5f;
+-            const float lx = -LAMPS[0].x / LAMPS[0].z, ly = -LAMPS[0].y / LAMPS[0].z;   /* (the shadow's way, per unit height) */
+-            const float capH = (3.2f * sc - sink) * shOff;
+-            rows(Hh, [&](int py) {
+-                for (int px = 0; px < W; px++) {
+-                    V3 acc{ 0, 0, 0 };
+-                    float cov = 0.0f, sh = 0.0f;
+-                    for (int sub = 0; sub < NS; sub++) {
+-                        float x = (float)px + (NS == 1 ? 0.5f : 0.25f + 0.5f * (float)((NS == 2 ? sub * 3 : sub) & 1)) - cx;
+-                        float y = (float)py + (NS == 1 ? 0.5f : 0.25f + 0.5f * (float)((NS == 2 ? sub * 3 : sub) >> 1)) - cy + sink * 0.3f;
+-                        float dd = box(x, y, hw, hh, rad);
+-                        if (dd > 0.0f) {
+-                            /* the gap in the panel round it, the lamp's soft shadow (down and right), the room's */
+-                            float gap = dd < 0.9f * sc ? 0.6f : 0.0f;
+-                            float ds = box(x - lx * capH, y - ly * capH, hw, hh, rad);
+-                            float soft = 0.42f * (1.0f - sstep(-0.5f * sc, 2.6f * sc, ds));
+-                            float ao = 0.30f * (1.0f - sstep(0.0f, 2.2f * sc, dd));
+-                            sh += jmin(1.0f, jmax(gap, soft + ao));
+-                            continue;
+-                        }
+-                        float in = -dd, bevel = jmin(2.6f * sc, hh * 0.4f);
+-                        float ex = x - jlimit(-hw + rad + bevel, hw - rad - bevel, x), ey = y - jlimit(-hh + rad + bevel, hh - rad - bevel, y);
+-                        float el = std::sqrt(ex * ex + ey * ey);
+-                        V3 n{ 0, 0, 1 };
+-                        if (in < bevel && el > 0.0f) {
+-                            float t = 1.0f - in / bevel, a = 1.15f * t * t;
+-                            n = nrm({ std::sin(a) * ex / el, std::sin(a) * ey / el, std::cos(a) });
+-                        }
+-                        float u = x / hw, v = y / hh;
+-                        n = nrm({ n.x - u * 0.06f, n.y - v * 0.06f, n.z });     /* (the top a little dished) */
+-                        float gx = hash2((int)(x * 1.3f), (int)(y * 1.3f), seed) - 0.5f;
+-                        float pol = use * (1.0f - sstep(0.15f, 0.75f, std::hypot(u - pX, v - pY))) * (0.6f + 0.5f * fbm(u * 2.0f, v * 2.0f, seed));
+-                        n = nrm({ n.x + gx * 0.05f * (1.0f - pol), n.y, n.z });
+-                        V3 a = base;
+-                        float edgeGrime = (1.0f - sstep(0.0f, bevel * 1.4f, in)) * (0.10f + 0.25f * use) * (dark ? 0.2f : rev2 ? 0.45f : 1.0f)
+-                                          * (0.5f + fbm(u * 3.0f + 4.0f, v * 3.0f, seed + 3));
+-                        a = { a.x * (1.0f - edgeGrime), a.y * (1.0f - edgeGrime * 1.05f), a.z * (1.0f - edgeGrime * 1.15f) };
+-                        /* a fine film of dust where no finger goes (the white shows it, the black hardly) */
+-                        float film = (1.0f - sstep(0.0f, 0.6f, pol / jmax(0.05f, use))) * (0.02f + 0.05f * use) * (0.4f + 1.2f * fbm(u * 5.0f, v * 5.0f, seed + 21));
+-                        if (dark) a = { a.x + film * 0.25f, a.y + film * 0.24f, a.z + film * 0.22f };
+-                        else a = { a.x * (1.0f - film), a.y * (1.0f - film * 1.04f), a.z * (1.0f - film * 1.12f) };
+-                        float ks = (dark ? 0.035f : 0.10f) + (dark ? 0.12f : 0.35f) * pol, shin = (dark ? 26.0f : 14.0f) + 50.0f * pol;
+-                        if (printed) {
+-                            float pr = printAt((u - pX) / 0.7f, (v - pY) / 0.8f, seed + 17);
+-                            ks += (dark ? 0.07f : 0.12f) * pr;
+-                        }
+-                        V3 s = shade(n, a, ks, shin, 0.06f);
+-                        if (down) s = { s.x * 0.93f, s.y * 0.93f, s.z * 0.93f };
+-                        acc = { acc.x + s.x, acc.y + s.y, acc.z + s.z };
+-                        cov += 1.0f;
+-                    }
+-                    V3 col = cov > 0.0f ? V3{ acc.x / cov, acc.y / cov, acc.z / cov } : V3{ 0, 0, 0 };
+-                    float a = cov / (float)NS, shA = sh / (float)NS;
+-                    if (a <= 0.0f && shA < 0.003f) continue;
+-                    *(juce::PixelARGB *)bd.getPixelPointer(px, py) = px4(col, a, shA);
+-                }
+-            });
+-        }
+-        it = made.emplace(key, img).first;
+-    }
+-    g.setOpacity(1.0f);
+     Graphics::ScopedSaveState ss(g);
+-    g.addTransform(buttonSkew(skewSeed, r.getCentre()));
+-    g.drawImage(it->second, r.expanded(m), RectanglePlacement::stretchToFit);
++    g.addTransform(buttonSkew(seed,r.getCentre()));
++    Random rnd((hq ? seed : seed%8)*7+11);
++    const float height=down ? 1.15f : 3.2f;
++    const int layers=hq ? 8 : 4;
++    const auto top=r.translated(0,down?.9f:0);
++    for (int j=0; j<layers; ++j) {
++        const float t=(float)j/(float)layers;
++        g.setColour(Colours::black.withAlpha(1.7f*(1.f-t)/(float)layers));
++        g.fillRoundedRectangle(top.translated(-LAMP.x*height,-LAMP.y*height).expanded(t*(2.7f-1.6f*HARD)),2.4f+t);
++    }
++    const auto resin=(dark ? Colour(0xff27272b) : rev2 ? Colour(0xff8699ae) : Colour(0xffdfded7))
++                    .withMultipliedBrightness((.92f+.12f*rnd.nextFloat())*(.8f+.2f*current.room));
++    const auto keyLight=top.getCentre().translated(LX*top.getWidth()*.53f,LY*top.getHeight()*.53f);
++    const auto edge=top.getCentre().translated(-LX*top.getWidth()*.57f,-LY*top.getHeight()*.57f);
++    ColourGradient cut(resin.brighter(.24f),keyLight.x,keyLight.y,resin.darker(.67f),edge.x,edge.y,false);
++    cut.addColour(.27,resin);
++    g.setGradientFill(cut);
++    g.fillRoundedRectangle(top,2.4f);
++    ColourGradient cap(resin.brighter(.065f),keyLight.x,keyLight.y,resin.darker(.18f),edge.x,edge.y,true);
++    g.setGradientFill(cap);
++    g.fillRoundedRectangle(top.reduced(1.25f),1.6f);
+ }
+ 
+ } // namespace rvart
+diff --git a/src/ui/Render.h b/src/ui/Render.h
+index 1818a13..3423f9e 100644
+--- a/src/ui/Render.h
++++ b/src/ui/Render.h
+@@ -2,7 +2,7 @@
+  * Copyright (C) 2026 swtdr34mz (PROBLEM 12) */
+ /* The panel's light and the things on it, rendered (SUPER GEMEIN's way, on the Rev2's black steel): the lamp's
+  * fall-off and its broken reflection, a few years of gentle use, the knobs and buttons as solid black plastic, each
+- * its own, with its traced shadow. GRAPHICS HQ / SQ and the LIGHT's scenes. */
++ * its own, with a layered vector shadow. GRAPHICS HQ / SQ and the LIGHT's scenes. */
+ #pragma once
+ #include <juce_graphics/juce_graphics.h>
+ #include <vector>
+@@ -24,7 +24,7 @@ void panelEdge(juce::Graphics &g, juce::Rectangle<float> r);
+ void wear(juce::Graphics &g, juce::Rectangle<float> r, float px, const std::vector<juce::Point<float>> &played,
+           const std::vector<juce::Rectangle<float>> &keepOut);
+ 
+-/* HQ: every knob and button its own, four samples a pixel, the lamp a soft box; SQ: a few of each shared, lighter */
++/* HQ: more shadow layers, finer turning rings, individual wear; SQ: fewer variations and layers */
+ void setHQ(bool hq);
+ bool isHQ();
+ /* the light: the lamp's place (u, v: -1..1 across the panel), its colour (warm > 0), hardness, the room's brightness,
+@@ -41,7 +41,7 @@ Light scene(int i);
+ const char *sceneName(int i);
+ constexpr int NSCENES = 5;
+ 
+-/* a knob (ribbed skirt, rounded edge, dished top; seen a little from in front, lit by the lamp), its shadow traced on
++/* a knob (ribbed skirt, rounded edge, dished top; seen a little from in front, lit by the lamp), its shadow drawn on
+  * the panel: r its square (the knob 84 % of it); the pointer: the printed line (pos 0..1 over +-sweep pi) */
+ void knobBody(juce::Graphics &g, juce::Rectangle<float> r, int seed, Tone tone);
+ void knobPointer(juce::Graphics &g, juce::Rectangle<float> r, float pos, float sweep, Tone tone, int seed = 0);

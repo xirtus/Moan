@@ -254,8 +254,8 @@ pub struct SympStringsEngine {
     channel_pressure: f32,
     // Oscillator & modulation phases
     osc_phase: f32,
-    vib_phase: f32,
-    trem_phase: f32,
+    vib_phase: f64,
+    trem_phase: f64,
     // Envelopes & dynamics
     bow_env: f32,
     prev_bow_vel: f32,
@@ -586,21 +586,21 @@ impl SympStringsEngine {
             self.drift_lp = white * (1.0 - drift_a) + self.drift_lp * drift_a;
 
             let vib_rate = self.preset.vibrato_rate_hz.clamp(2.5, 8.5);
-            self.vib_phase += vib_rate * inv_fs;
+            self.vib_phase += f64::from(vib_rate * inv_fs);
             if self.vib_phase >= 1.0 {
                 self.vib_phase -= 1.0;
             }
-            let vib_sin = (self.vib_phase * TAU).sin();
+            let vib_sin = (self.vib_phase as f32 * TAU).sin();
             let vib_semi = vib_sin * vib_depth * self.vib_delay_env * 0.42 + self.drift_lp * 0.04;
 
             // Tremolo 9-12 Hz alternating bow-direction modulation
             let trem_rate = self.preset.tremolo_rate_hz.clamp(9.0, 12.0);
-            self.trem_phase += trem_rate * inv_fs;
+            self.trem_phase += f64::from(trem_rate * inv_fs);
             if self.trem_phase >= 1.0 {
                 self.trem_phase -= 1.0;
             }
             let (trem_amp, trem_bite, trem_tilt) = if self.preset.play_mode == StringPlayMode::Tremolo {
-                let s = (self.trem_phase * TAU).sin();
+                let s = (self.trem_phase as f32 * TAU).sin();
                 // Full-wave rectified bow stroke velocity with sharp turnaround dips
                 let stroke = s.abs().powf(0.55);
                 // Bow reversal burst when s crosses zero
@@ -1206,7 +1206,7 @@ pub struct SympBassEngine {
     sustain_pedal: bool,
     pitch_bend_semi: f32,
     mod_wheel: f32,
-    vib_phase: f32,
+    vib_phase: f64,
     rng: DetRng,
     // Smoothers
     pluck_pos_smooth: Smoother,
@@ -1461,11 +1461,11 @@ impl SympBassEngine {
             let pickup_blend = self.pickup_blend_smooth.next().clamp(0.0, 1.0);
             let piezo_blend = self.piezo_blend_smooth.next().clamp(0.0, 1.0);
 
-            self.vib_phase += 4.8 * inv_fs;
+            self.vib_phase += f64::from(4.8 * inv_fs);
             if self.vib_phase >= 1.0 {
                 self.vib_phase -= 1.0;
             }
-            let vib_semi = (self.vib_phase * TAU).sin() * self.mod_wheel * 0.30;
+            let vib_semi = (self.vib_phase as f32 * TAU).sin() * self.mod_wheel * 0.30;
 
             let mut neck_bus = 0.0_f32;
             let mut bridge_bus = 0.0_f32;

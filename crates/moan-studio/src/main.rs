@@ -43,6 +43,7 @@ mod marker_track;
 mod mcp_wiring;
 mod menus;
 mod midi_file;
+mod pms_routing;
 mod midi_fx;
 mod midi_fx_ui;
 mod midi_in;
@@ -86,7 +87,11 @@ mod space_designer_ui;
 mod stack_dialog;
 mod start_screen;
 mod step_editor;
+mod studio_kit;
+mod instrument_art;
+mod workspace;
 mod sync_menu;
+mod symp_faceplates;
 mod symp_gpu;
 mod symp_ui;
 mod sysex;
@@ -282,14 +287,72 @@ pub struct UiState {
     pub session: session_launcher::SessionState,
     /// Bitwig-style DAW-wide modulation matrix (ticked zero-alloc every frame).
     pub mod_matrix: mod_matrix::DawModMatrix,
+    /// The tiled workspace: instrument and effect columns, pedalboard, tabs.
+    pub workspace: workspace::Workspace,
+}
+
+/// `MOAN_SHOT_SIZE=1920x1080`: the window size of a `--screenshot` run (where the window
+/// cannot be maximised, as under Xvfb).
+fn shot_size() -> Option<[f32; 2]> {
+    if !std::env::args_os().any(|a| a == bench::SCREENSHOT_ARG) {
+        return None;
+    }
+    let v = std::env::var("MOAN_SHOT_SIZE").ok()?;
+    let (w, h) = v.split_once('x')?;
+    Some([w.parse().ok()?, h.parse().ok()?])
+}
+
+fn bottom_workspace(ui: &mut egui::Ui, p: &mut Project, s: &mut UiState, meters: &mixer::Meters) {
+    symp_ui::begin_workspace(ui, &mut s.suite.symp);
+    let show_bottom_editor = s.show_mixer || s.bottom == Bottom::PianoRoll;
+    if show_bottom_editor || s.suite.symp.mixer_docked() {
+        // About half of the space under the control bar (500 points at most), so the Tracks
+        // area keeps room on short screens, but never less than a whole channel strip tall:
+        // a shorter panel cut every strip's fader off at the bottom (issue #36). The Piano
+        // Roll can be pulled taller; the mixer has a fixed height, as in Logic. (It follows
+        // the window, so it is never outside its range when the window shrinks.)
+        let room = ui.available_height();
+        let usual = (room * 0.48).clamp(160.0, 500.0);
+        let panel = egui::Panel::bottom("bottom").frame(egui::Frame::new());
+        let panel = if show_bottom_editor && s.bottom == Bottom::Mixer {
+            panel
+                .resizable(false)
+                .exact_size(mixer::panel_height(room, p, &s.mixer))
+        } else {
+            panel.resizable(true).default_size(usual)
+        };
+        panel.show(ui, |ui| {
+            symp_ui::show_mixer_dock(
+                ui,
+                &mut s.suite.symp,
+                p,
+                &mut s.audition,
+                show_bottom_editor,
+            );
+            if show_bottom_editor {
+                match s.bottom {
+                    Bottom::Mixer => {
+                        if let Some(free) = mixer::show_with_room(ui, p, s, meters) {
+                            workspace::pedalboard(ui, p, s, free);
+                        }
+                    }
+                    Bottom::PianoRoll => piano_roll::show(ui, p, s),
+                }
+            }
+        });
+    }
+    symp_ui::show_workspace_tile(ui, &mut s.suite.symp, p, &mut s.audition);
 }
 
 impl UiState {
     fn new() -> Self {
         Self {
             show_mixer: true,
-            show_library: true,
-            show_inspector: true,
+            // The workspace's instrument column takes the Library's and Inspector's place (the
+            // Library is one click away in it); both still open from the View menu.
+            show_library: false,
+            show_inspector: false,
+            workspace: workspace::Workspace::default(),
             show_lists: false,
             suite: moan_suite::MoanSuite::default(),
             show_session: false,
@@ -1619,6 +1682,18 @@ impl eframe::App for App {
             .exact_size(58.0)
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(0x22, 0x22, 0x26)))
             .show(ui, |ui| transport::control_bar(ui, p, s, master_peaks));
+        if s.workspace.instruments {
+            egui::Panel::left("instruments")
+                .exact_size(s.workspace.left_width())
+                .frame(egui::Frame::new())
+                .show(ui, |ui| workspace::instruments_column(ui, p, s));
+        }
+        if s.workspace.effects {
+            egui::Panel::right("effects")
+                .exact_size(s.workspace.right_width())
+                .frame(egui::Frame::new())
+                .show(ui, |ui| workspace::effects_column(ui, p, s, &meters));
+        }
         if s.show_library {
             egui::Panel::left("library")
                 .exact_size(290.0)
@@ -1636,6 +1711,10 @@ impl eframe::App for App {
                 .exact_size(side_panes::TOOLBAR_HEIGHT)
                 .show(ui, |ui| side_panes::toolbar(ui, p, s));
         }
+        egui::Panel::top("tabs")
+            .exact_size(workspace::TABS_H)
+            .frame(egui::Frame::new())
+            .show(ui, |ui| workspace::tabs(ui, p, s));
         if s.show_session {
             egui::Panel::top("session_launcher")
                 .resizable(true)
@@ -1666,32 +1745,17 @@ impl eframe::App for App {
                 .frame(egui::Frame::new())
                 .show(ui, |ui| event_list::show(ui, p, s));
         }
-        if s.show_mixer || s.bottom == Bottom::PianoRoll {
-            // About half of the space under the control bar (500 points at most), so the Tracks
-            // area keeps room on short screens, but never less than a whole channel strip tall:
-            // a shorter panel cut every strip's fader off at the bottom (issue #36). The Piano
-            // Roll can be pulled taller; the mixer has a fixed height, as in Logic. (It follows
-            // the window, so it is never outside its range when the window shrinks.)
-            let room = ui.available_height();
-            let usual = (room * 0.48).clamp(160.0, 500.0);
-            let panel = egui::Panel::bottom("bottom").frame(egui::Frame::new());
-            let panel = if s.bottom == Bottom::Mixer {
-                panel
-                    .resizable(false)
-                    .exact_size(mixer::panel_height(room, p, &s.mixer))
-            } else {
-                panel.resizable(true).default_size(usual)
-            };
-            panel.show(ui, |ui| match s.bottom {
-                Bottom::Mixer => mixer::show(ui, p, s, &meters),
-                Bottom::PianoRoll => piano_roll::show(ui, p, s),
-            });
-        }
+        bottom_workspace(ui, p, s, &meters);
         egui::CentralPanel::default()
             .frame(egui::Frame::new())
-            .show(ui, |ui| tracks_area::show(ui, p, s, &meters));
+            .show(ui, |ui| {
+                if !workspace::stage(ui, p, s, &meters) {
+                    tracks_area::show(ui, p, s, &meters);
+                }
+            });
         fx_ui::show(&ctx, p, s, &meters);
-        moan_suite::show_windows(&ctx, p, &mut s.suite);
+        moan_suite::show_windows(&ctx, p, &mut s.suite, &mut s.audition);
+        pms_routing::stage::show(ui, p, &mut s.audition);
         plugin_manager::show(&ctx, p, s);
         hosted_plugins::idle();
         automation::show(&ctx, p, s);
@@ -1730,6 +1794,9 @@ impl eframe::App for App {
                     }
                     piano_roll::Audition::Off { pitch } => {
                         Some(prowave_engine::Command::NoteOff { pitch })
+                    }
+                    piano_roll::Audition::OffTrack { track, pitch } => {
+                        Some(prowave_engine::Command::NoteOffTrack { track, pitch })
                     }
                     piano_roll::Audition::Control { track, .. }
                         if usize::from(track) >= prowave_engine::MAX_TRACKS =>
@@ -2141,6 +2208,8 @@ fn print_help() {
         "  --layout-shots <folder>   save pictures of the layout at four window sizes, then exit"
     );
     println!("  --screenshot <file.png>   save one picture of the window, then exit");
+    println!("  --symp <instrument-id>    open the SYMP rack at the given catalog entry");
+    println!("  --synth-only             show the selected SYMP instrument without the rack browser");
     println!("  --export-canvas <file.html>");
     println!("                            export an interactive Catppuccin Mocha HTML session canvas, then exit");
     println!("  --mcp [--project <file.prowave>]");
@@ -2250,6 +2319,21 @@ fn main() -> eframe::Result {
     let bench_out = bench::requested(&all_args);
     let shots_dir = bench::shots_requested(&all_args);
     let shot_out = bench::screenshot_requested(&all_args);
+    let synth_only = flag("--synth-only");
+    let symp_arg = all_args.iter().position(|arg| arg == "--symp");
+    let symp_entry = symp_arg.map(|pos| {
+        all_args.get(pos + 1)
+            .and_then(|id| id.to_str())
+            .and_then(moan_symp::find_entry)
+            .unwrap_or_else(|| {
+                eprintln!("--symp requires a catalog ID, for example: org.symp.ba55");
+                std::process::exit(2);
+            })
+    });
+    if synth_only && symp_entry.is_none() {
+        eprintln!("--synth-only requires --symp <instrument-id>");
+        std::process::exit(2);
+    }
     // A `--screenshot` without a file is an error before the window opens: the session it
     // would otherwise start is not a measuring run and may change the user's settings.
     if shot_out.is_none() && all_args.iter().any(|a| a == bench::SCREENSHOT_ARG) {
@@ -2271,7 +2355,7 @@ fn main() -> eframe::Result {
     i18n::init();
     project_io::remove_stale_media(std::time::Duration::from_secs(7 * 24 * 3600));
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1600.0, 980.0])
+        .with_inner_size(shot_size().unwrap_or([1600.0, 980.0]))
         // Smaller than this the panels have no room left, even scaled down.
         .with_min_inner_size([800.0, 520.0])
         // Fill the screen, as Logic does; on a small screen 1600 x 980 would not fit.
@@ -2381,7 +2465,7 @@ fn main() -> eframe::Result {
                 native_menu: None,
                 bench: bench_out.clone().map(bench::Probe::new),
                 shots: shots_dir.clone().map(bench::LayoutShots::new),
-                shot: shot_out.clone().map(bench::Screenshot::new),
+                shot: shot_out.clone().map(|file| bench::Screenshot::new(file, synth_only)),
                 shot_exit: shot_exit.clone(),
                 frames_since_record: 0,
                 midi: (!measuring).then(|| midi_in::MidiIn::new(cc.egui_ctx.clone())),
@@ -2401,6 +2485,16 @@ fn main() -> eframe::Result {
                 app.native_menu = Some(native_menu::NativeMenu::install(&cc.egui_ctx));
             }
             app.ui.status = audio_error;
+            if let Some(entry) = symp_entry {
+                app.ui.suite.symp.open = true;
+                app.ui.suite.symp.focused = synth_only;
+                if synth_only {
+                    app.ui.suite.symp.float_focus();
+                }
+                app.ui.suite.symp.capture_focus = synth_only && shot_out.is_some();
+                app.ui.suite.symp.selected_id = entry.id;
+                app.ui.suite.symp.ensure_loaded();
+            }
             if let Some(n) = measuring
                 .then(|| {
                     std::env::var("PROWAVE_BENCH_TRACKS")
@@ -2413,6 +2507,26 @@ fn main() -> eframe::Result {
                 app.project = bench::many_tracks(n.clamp(1, 1000));
                 app.saved = file_commands::content(&app.project);
                 app.history.reset(&app.project);
+            }
+            // Measuring runs only: give the first tracks SYMP instruments, to picture the
+            // workspace's instrument tiles (`MOAN_SHOT_TRACK_SYMP=org.symp.hexafm,org.symp.freyja`).
+            if let Some(ids) = measuring.then(|| std::env::var("MOAN_SHOT_TRACK_SYMP").ok()).flatten() {
+                for (track, id) in app.project.tracks.iter_mut().zip(ids.split(',')) {
+                    if let Some(entry) = moan_symp::find_entry(id.trim()) {
+                        track.symp = Some(model::SympTrackUse { id: entry.id.to_string(), preset: 0, params: Vec::new() });
+                    }
+                }
+            }
+            // Measuring runs only: `MOAN_SHOT_TAB=Keys:0,1,2` makes a tab of those tracks.
+            if let Some(spec) = measuring.then(|| std::env::var("MOAN_SHOT_TAB").ok()).flatten() {
+                if let Some((name, list)) = spec.split_once(':') {
+                    let picked: Vec<usize> = list.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                    if let Some(stack) = app.project.create_track_stack(&picked, true) {
+                        app.project.tracks[stack].name = name.to_string();
+                        app.project.tab = Some(stack);
+                        app.project.selected_track = stack + 1;
+                    }
+                }
             }
             if app.shots.is_some() {
                 // The pictures also show the Tempo track, with a few tempo changes.
@@ -2553,7 +2667,15 @@ fn main() -> eframe::Result {
             let args: Vec<std::ffi::OsString> = if measuring {
                 Vec::new()
             } else {
-                std::env::args_os().skip(1).collect()
+                all_args
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(index, arg)| {
+                        *arg != "--synth-only" && symp_arg.is_none_or(|pos| *index != pos && *index != pos + 1)
+                    })
+                    .map(|(_, arg)| arg.clone())
+                    .collect()
             };
             let is_project = |a: &std::ffi::OsString| {
                 std::path::Path::new(a)

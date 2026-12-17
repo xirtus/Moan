@@ -660,6 +660,7 @@ pub fn import(p: &mut Project, file: &MidiFile) -> usize {
         }
         let ti = p.add_track(kind);
         p.tracks[ti].midi_program = ft.program;
+        crate::pms_routing::imported(&mut p.tracks[ti], &ft.name);
         if !ft.name.is_empty() {
             p.tracks[ti].name = ft.name.clone();
         }

@@ -1,0 +1,18 @@
+diff --git a/tools/ba_render.cpp b/tools/ba_render.cpp
+index 9db2aa3..c951d53 100644
+--- a/tools/ba_render.cpp
++++ b/tools/ba_render.cpp
+@@ -51,6 +51,13 @@ int main(int argc, char **argv)
+         panel.setTransform({});
+         if (lit) panel.pressStep(5, true);
+         panel.refresh();
++        if (std::getenv("BA_LAYOUT") != nullptr)
++            for (auto* child : panel.getChildren()) {
++                auto* control = dynamic_cast<ba_ui::Control*>(child);
++                std::cout << typeid(*child).name() << '\t' << child->getName() << '\t'
++                          << (control ? control->index() : -1) << '\t' << child->getBounds().toString()
++                          << '\t' << child->isVisible() << '\n';
++            }
+         for (int pass = 0; pass < 3; ++pass) {      /* the pictures come from the background: ask, wait, again */
+             panel.createComponentSnapshot(panel.getLocalBounds(), true, scale);
+             ba_ui::waitForPictures();

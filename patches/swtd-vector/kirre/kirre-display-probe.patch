@@ -1,0 +1,15 @@
+diff --git a/tools/render/ui_test.cpp b/tools/render/ui_test.cpp
+index 5a67bb1..20c6edf 100644
+--- a/tools/render/ui_test.cpp
++++ b/tools/render/ui_test.cpp
+@@ -13,6 +13,10 @@ static void check(bool ok, const char *what) { std::printf("  [%s] %s\n", ok ? "
+ int main()
+ {
+     juce::ScopedJuceInitialiser_GUI gui;
++    if (const auto* scale=std::getenv("KR_TEST_SCALE"))
++        juce::Desktop::getInstance().setGlobalScaleFactor((float)std::atof(scale));
++    if (auto* display=juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
++        std::printf("test display %d x %d\n",display->userArea.getWidth(),display->userArea.getHeight());
+     const int W = (int)kr_ui::PanelView::W, H = (int)kr_ui::PanelView::H;
+     juce::MemoryBlock state;
+     {

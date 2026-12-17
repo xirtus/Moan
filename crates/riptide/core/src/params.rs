@@ -192,6 +192,9 @@ impl Parameter {
 
     /// Normalised 0..1 position of the current value (Surge `get_value_f01`).
     pub fn get_value_f01(&self) -> f32 {
+        // Unassigned oscillator and effect slots use the full i32 sentinel
+        // range. They have no normalized value and must preserve patch bytes.
+        if self.ctrltype == Ct::none { return 0.0; }
         match self.valtype {
             ValType::Float => {
                 let d = self.val_max.f - self.val_min.f;
@@ -206,6 +209,7 @@ impl Parameter {
 
     /// Set from a normalised 0..1 value (Surge `set_value_f01`).
     pub fn set_value_f01(&mut self, v: f32) {
+        if self.ctrltype == Ct::none { return; }
         let v = v.clamp(0.0, 1.0);
         match self.valtype {
             ValType::Float => self.val.f = self.val_min.f + v * (self.val_max.f - self.val_min.f),

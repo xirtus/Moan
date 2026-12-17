@@ -11,7 +11,6 @@
 html,body{margin:0;height:100%;background:#05070a;overflow:hidden;font-family:Geist,system-ui,sans-serif;color:#d8dde6;user-select:none;-webkit-user-select:none}
 #stage{position:absolute;left:50%;top:50%;width:1440px;height:1040px;transform-origin:50% 50%}
 #panel{position:absolute;inset:0;display:block}
-canvas.lens{position:absolute;pointer-events:none}
 svg text{pointer-events:none}
 .knob,.fader,.btn,.wheel,.cable{outline:none}
 .knob:focus-visible .cap,.btn:focus-visible rect{stroke:#f5b8ff;stroke-width:2}
@@ -75,6 +74,8 @@ svg text{pointer-events:none}
 <linearGradient id="fadercap" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6b7486"/><stop offset=".48" stop-color="#2a303c"/><stop offset=".52" stop-color="#11151c"/><stop offset="1" stop-color="#3a4150"/></linearGradient>
 <linearGradient id="panelA" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a202b"/><stop offset="1" stop-color="#0f131a"/></linearGradient>
 <radialGradient id="jack" cx="45%" cy="40%" r="60%"><stop offset="0" stop-color="#c9ced8"/><stop offset=".55" stop-color="#6b7280"/><stop offset="1" stop-color="#2a2f38"/></radialGradient>
+<linearGradient id="waveRainbow" gradientUnits="userSpaceOnUse" x2="100%"><stop offset="0.0000" stop-color="#f43f5e"/><stop offset="0.1429" stop-color="#fb923c"/><stop offset="0.2857" stop-color="#facc15"/><stop offset="0.4286" stop-color="#34d399"/><stop offset="0.5714" stop-color="#22d3ee"/><stop offset="0.7143" stop-color="#60a5fa"/><stop offset="0.8571" stop-color="#a78bfa"/><stop offset="1.0000" stop-color="#e879f9"/></linearGradient>
+<linearGradient id="waveLfo" gradientUnits="userSpaceOnUse" x2="100%"><stop offset="0.0000" stop-color="#60a5fa"/><stop offset="0.3333" stop-color="#22d3ee"/><stop offset="0.6667" stop-color="#a78bfa"/><stop offset="1.0000" stop-color="#60a5fa"/></linearGradient>
 <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
 <filter id="glowS" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
 <filter id="glowBig" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="7"/></filter>
@@ -98,6 +99,7 @@ svg text{pointer-events:none}
  <div class="libbox" role="dialog" aria-label="Patch library">
   <div class="libtop"><span class="t">PATCHES</span><input id="libSearch" placeholder="Search 260 patches" autocomplete="off" spellcheck="false">
    <button class="mb" id="libLoad" title="Load an Odin 2 .odin patch file">LOAD .ODIN</button>
+   <button class="mb" id="libInit" title="Reset to the original Odin init patch">INIT PATCH</button>
    <span id="libMsg"></span><button class="mb" id="libClose" aria-label="Close">✕</button></div>
   <div id="libCats"></div>
   <div id="libGrid"></div>

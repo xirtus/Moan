@@ -88,7 +88,7 @@ pub struct Control {
 /// a System Exclusive message. The bytes of one message are consecutive events at the same start,
 /// in order: the first is 0xF0 and the last 0xF7.
 pub const PITCH_BEND: u8 = 128;
-pub const CHANNEL_PRESSURE: u8 = 129;
+pub const CHANNEL_PRESSURE: u8 = prowave_engine::CHANNEL_PRESSURE_CONTROL;
 pub const SYSEX_BYTE: u8 = 130;
 
 #[derive(Clone)]
@@ -1346,6 +1346,10 @@ pub struct Project {
     pub show_master_track: bool,
     /// Parts hidden from every track header (Track > Configure Track Header). Empty: all shown.
     pub header_hidden: Vec<HeaderPart>,
+    /// The workspace tab being looked at: a track stack (its parent's index) whose tracks are
+    /// the only ones the Tracks area and the Mixer show, with the stack's strip as the tab's
+    /// master. `None` shows every track. Not saved with the project.
+    pub tab: Option<usize>,
     /// EuropaRack modular patchbay state (synced on save/load & undo).
     pub modular_rack: Option<prowave_project::ModularRackDoc>,
 }
@@ -1588,6 +1592,7 @@ impl Project {
             song_rev: 0,
             show_master_track: false,
             header_hidden: Vec::new(),
+            tab: None,
             modular_rack: None,
             tempo_ramp: false,
             groove_onsets: Default::default(),
@@ -2235,6 +2240,32 @@ impl Project {
             end += 1;
         }
         end
+    }
+
+    /// The stack the workspace tab shows, if the tab still names one.
+    pub fn tab_stack(&self) -> Option<usize> {
+        self.tab
+            .filter(|&t| self.tracks.get(t).is_some_and(|t| t.is_stack_parent() && t.indent == 0))
+    }
+
+    /// Whether track `i` belongs to the workspace tab being looked at (every track does when
+    /// no tab is chosen).
+    pub fn in_tab(&self, i: usize) -> bool {
+        self.tab_stack()
+            .is_none_or(|t| (t..self.folder_end(t)).contains(&i))
+    }
+
+    /// The top-level track stacks: the workspace's tabs.
+    pub fn tab_stacks(&self) -> Vec<usize> {
+        (0..self.tracks.len())
+            .filter(|&i| self.tracks[i].is_stack_parent() && self.tracks[i].indent == 0)
+            .collect()
+    }
+
+    /// Whether track `i` is out of sight in the Tracks area: in a folded stack, or outside
+    /// the workspace tab.
+    pub fn hidden(&self, i: usize) -> bool {
+        !self.in_tab(i) || self.hidden_by_fold(i)
     }
 
     /// Whether track `i` is hidden because a folder around it is folded.

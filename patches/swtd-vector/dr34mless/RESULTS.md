@@ -1,0 +1,9 @@
+# DR34MLESS 2.2.14 native verification
+
+The original editor and the patched editor produced six pairs of native 2400 × 1240 captures on program 1, MIDNIGHT OATH. The Panel and Studio views each cover I, II and I + II. All 1,146 records match byte for byte, including the component hierarchy, type, name, parameter index, linked partner, bounds and visibility. Each capture has 191 records, including 164 parameter controls and, for the combined layer, 26 linked pairs. This includes the hidden view under the same shell.
+
+All 19 upstream UI checks passed in headless size-test mode, covering layer linkage, sizing, presets, DAW state, program names and a temporary phone-link test using loopback. The processor playback test passed on all four factory programs and while changing patches with held notes. All had zero parameter deviations, bursts and nonfinite samples. The separate C engine harness passed, including 44 legacy programs, held-key transitions, MPE, VCM and LFO sync. The renderer and test targets used identical common object compilation commands, verified before linking the separate test entry points.
+
+The production patch leaves DSP, processor, remote support, input handling and component layout intact. The two binary manifests each contain four fonts. The maker's tag is traced as an SVG path. JUCE draws the coat, rails, grip surfaces, illuminations, marks and Studio mist from vector primitives. The internal material, panel, Studio and zoom caches hold runtime drawings. Six object-file checks cover the three material and view sources for both renderer and plugin. PNGs in this report are diagnostic output only.
+
+Verification covers the stated patch and native size. It does not establish behavior inside every DAW or at every host zoom level. Plugin identifiers are unchanged.

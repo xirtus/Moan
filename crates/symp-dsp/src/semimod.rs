@@ -343,22 +343,6 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
     }
 }
 
-#[inline]
-fn poly_blamp(t: f32, dt: f32) -> f32 {
-    if dt <= 1e-7 {
-        return 0.0;
-    }
-    if t < dt {
-        let u = t / dt - 1.0;
-        -0.333_333_34 * u * u * u * dt
-    } else if t > 1.0 - dt {
-        let u = (t - 1.0) / dt + 1.0;
-        0.333_333_34 * u * u * u * dt
-    } else {
-        0.0
-    }
-}
-
 /// Band-limited PolyBLEP Sawtooth with subtle vintage analog capacitor-discharge
 /// curvature (`s^2 - 1/3` zero-mean term, fading cleanly toward Nyquist, exact 0 DC offset).
 #[inline]
@@ -385,12 +369,7 @@ fn blep_pulse(p: f32, dt: f32, pw: f32) -> f32 {
 /// (odd-symmetric cubic rounding `t - c*t^3`, fading cleanly toward Nyquist, exact 0 DC offset).
 #[inline]
 fn blamp_triangle(p: f32, dt: f32) -> f32 {
-    let naive = if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p };
-    let mut p2 = p + 0.5;
-    if p2 >= 1.0 {
-        p2 -= 1.0;
-    }
-    let tri = naive + 8.0 * poly_blamp(p, dt) - 8.0 * poly_blamp(p2, dt);
+    let tri = crate::primitives::blamp_triangle(p, dt);
     let round = 0.14 * (1.0 - (dt * 4.0).clamp(0.0, 1.0));
     (tri - round * tri * tri * tri) * 1.05
 }
@@ -983,6 +962,7 @@ pub struct SympMonolithEngine {
     // Paraphonic note & voice state
     held_notes: [u8; HELD_NOTE_CAP],
     held_count: usize,
+    has_pitch: bool,
     voice_notes: [f32; 4],
     voice_smoothers: [Smoother; 4],
     velocity: f32,
@@ -1055,6 +1035,7 @@ impl SympMonolithEngine {
             scene_morph: 0.0,
             held_notes: [0; HELD_NOTE_CAP],
             held_count: 0,
+            has_pitch: false,
             voice_notes: [60.0; 4],
             voice_smoothers: [
                 Smoother::new(60.0, preset.glide_ms.max(0.5), sr),
@@ -1289,7 +1270,8 @@ impl SympMonolithEngine {
                     }
                 }
 
-                if was_empty && self.preset.glide_ms < 2.0 {
+                if !self.has_pitch || (was_empty && self.preset.glide_ms < 2.0) {
+                    self.has_pitch = true;
                     for i in 0..4 {
                         self.voice_smoothers[i].reset(self.voice_notes[i]);
                     }
@@ -1923,6 +1905,7 @@ impl SympInstrument for SympMonolithEngine {
     fn reset(&mut self) {
         self.held_notes = [0; HELD_NOTE_CAP];
         self.held_count = 0;
+        self.has_pitch = false;
         self.voice_notes = [60.0; 4];
         for s in &mut self.voice_smoothers {
             s.reset(60.0);
@@ -1992,6 +1975,20 @@ impl SympInstrument for SympMonolithEngine {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn monolith_glides_only_from_real_notes() {
+        let mut e = SympMonolithEngine::new(48000.);
+        e.preset.glide_ms = 100.;
+        for note in [36, 75] {
+            e.reset();
+            e.handle_event(&SympEventKind::NoteOn { note, velocity: 1. });
+            for s in &mut e.voice_smoothers {
+                assert_eq!(s.next(), note as f32);
+            }
+        }
+    }
+
     use super::*;
 
     fn render_note(engine: &mut SympMonolithEngine, note: u8, sr: f32, dur_sec: f32) -> (Vec<f32>, Vec<f32>) {

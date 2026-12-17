@@ -52,6 +52,13 @@ All acoustic calibration datasets below are cached strictly offline outside this
 - **License:** Mozilla Public License 2.0 (`MPL-2.0`) & GNU General Public License v3.0 (`GPL-3.0`)
 - **Usage in SYMP:** Studied and adapted into zero-dependency, zero-allocation pure-Rust SYMP engines in `crates/symp-dsp/src/swtd_poly.rs`, `swtd_spectral.rs`, `swtd_drums_fx.rs`, `swtd_wave2.rs`, and `swtd_wave3.rs`.
 
+Waves 4–6 expose the 25 native SYMP interpretations in `swtd_wave4_poly.rs`,
+`swtd_wave5_digital.rs`, and `swtd_wave6_drums.rs`. The rack links to the
+upstream manuals for identification. See the [instrument comparison](docs/SYMP_SWTD_COMPARISON.md)
+for the upstream repository and declared source license for each instrument.
+These entries ship native controls and presets. Original binary releases and
+editor artwork are available from the upstream projects.
+
 ---
 
 ## 9. Surge XT (Surge Synth Team) — ported as SYMP Riptide
@@ -76,6 +83,15 @@ The subsystems below (`moan-mcp`, `moan-vibe-forge`, `moan-modular`, `moan-modul
 ### 12. Eurorack, West Coast & Modular Synthesis (Published DSP Math & Open-Source Patterns)
 - **Publicly Studied References:** `DISTRHO/cardinal` (`GPL-3.0-or-later`), `vcvrack` (`GPL-3.0-or-later`), `the-seekers-project/vBuchla-700`, `s1thlord/7MU009-Idon`, `stevelittlefish/unracked-vst`, `saustin2010/mpc-vst-denis`, `newdigate/eurorack-awesome`, `psykon/awesome-synth`, `landscape82/awesome-eurorack-modular-resources`.
 - **Clean-Room Synthesis in `crates/moan-modular/` & `crates/moan-modular-bridge/`:** Standard `1V/oct` CV scaling, 16-channel polyphonic audio-rate patchbay (`BLOCK_FRAMES = 64`), off-thread graph compilation with atomic lock-free swaps, Thru-Zero linear FM, first-order antiderivative anti-aliased (`ADAA1`) multi-stage wavefolding with 2x adaptive oversampling, nonlinear optocoupler vactrol ODE lowpass gates, dual universal slope generators, fluctuating/quantized/stored uncertainty sources, zero-delay-feedback (ZDF) 4-pole ladder and Cytomic SVF filters, 64-mode sympathetic modal resonators, coupled bow/blow/strike physical waveguides, 32-grain stereo granular engines, and MIDI 1.0 / MPE / MIDI 2.0 UMP + UDP OSC 1.0/1.1 bridging. All modules and patches use original trademark-free Moan/EuropaRack names.
+
+### 13. Legacy Hardware Circuit Schematics & Analog/Hybrid Topologies (Clean-Room Study Only)
+- **Publicly Studied References:** `lemus-dev/lemus` *(AGPL-3.0 — circuit schematic transcriptions & published datasheet topologies studied only; strictly zero AGPL-3.0 code or proprietary ROMs copied)*.
+- **Clean-Room Synthesis in `crates/symp-dsp/src/drums_vintage.rs` & `analog_classics.rs`:** Original zero-allocation `#![no_std]` pure-Rust implementations of bridged-T analog percussion, 6-oscillator Schmitt-trigger metallic banks, procedural 6-bit metallic hats/cymbals, Sallen-Key dual-filter topologies, 4-pole OTA/pole-mixing multimode filters, and poly-mod monosynth architectures under trademark-free SYMP names (`SYMP Rhythm 808/909/606`, `SYMP K-20 Dual-Filter`, `SYMP Mono-101`, `SYMP Mono-P1`, `SYMP Matrix-15`).
+
+### 14. jamesondh/chimera-vocal-synth
+- **Repository:** https://github.com/jamesondh/chimera-vocal-synth
+- **License:** MIT License (`crates/symp-chimera/LICENSE`)
+- **Usage in SYMP:** Integrated as `crates/symp-chimera` (`symp-chimera`) and bridged into Moan via `crates/moan-symp/src/chimera_bridge.rs` (`org.symp.chimera`, **SYMP Chimera Vocal**), providing FDTD physical-modeling vocal tract, glottis, and articulator voice synthesis.
 
 ### Cmajor Pro-54 (SYMP Poly-5 engine and factory bank)
 - **Source:** https://github.com/cmajor-lang/cmajor/tree/main/examples/patches/Pro54 (Pro-54, Cmajor's open-source port of the Pro-53 DSP and its factory program bank)

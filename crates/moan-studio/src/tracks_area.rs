@@ -441,7 +441,7 @@ fn row_layout(p: &Project, row_h: f32) -> Vec<(f32, f32)> {
         .enumerate()
         .map(|(i, t)| {
             // The tracks of a folded folder take no room (every loop below skips them).
-            let h = if p.hidden_by_fold(i) {
+            let h = if p.hidden(i) {
                 0.0
             } else {
                 (row_h * t.height).round().max(1.0) + take_rows_height(t)
@@ -2806,14 +2806,22 @@ fn header(
             Stroke::new(1.0, STACK_COLOR),
         );
     }
+    // An instrument with its own art (a SYMP studio panel, a PMS plate) shows that art,
+    // landscape, in place of the square icon.
+    let art = show_icon
+        .then(|| crate::instrument_art::art_for(&p.tracks[i]))
+        .flatten();
+    let icon_w = art.map_or(icon_size, |art| crate::instrument_art::width_for(art, icon_size));
     let icon = Rect::from_min_size(
         pos2(
             content_x + if folder { 14.0 } else { 0.0 },
             hdr.center().y - icon_size / 2.0,
         ),
-        vec2(icon_size, icon_size),
+        vec2(icon_w, icon_size),
     );
-    if show_icon {
+    if let Some(art) = art {
+        crate::instrument_art::paint_art(g, icon, art);
+    } else if show_icon {
         draw_icon(g, icon, track_icon(&p.tracks[i]));
     }
 

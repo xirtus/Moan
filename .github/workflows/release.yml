@@ -152,6 +152,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install SexOS toolchain (matches Xaebia/sexos rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-07-22
+          components: rust-src
+
+      - name: Verify engine crates compile for the SexOS app target
+        run: |
+          cargo +nightly-2026-07-22 build --release \
+            -Zbuild-std=core,alloc -Zjson-target-spec \
+            --target ci/x86_64-sex-app.json --no-default-features \
+            -p moan-core -p moan-gen -p moan-modular -p symp-model -p symp-dsp
+
       - name: Package SexOS x86_64 native #![no_std] bundle
         run: |
           TAG="${GITHUB_REF_NAME}"

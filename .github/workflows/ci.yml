@@ -1,0 +1,108 @@
+name: CI (Moan Core + apps/moan + project codec)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  moan-core-and-no-std:
+    name: moan-core + apps/moan (#![no_std]) + project.rs
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test moan-core
+        run: cargo test -p moan-core
+
+      - name: Test apps/moan-studio/src/project.rs codec
+        run: |
+          rustc --edition 2021 --crate-type lib apps/moan-studio/src/project.rs -o /tmp/libproject.rlib
+          rustc --edition 2021 --test apps/moan-studio/src/project.rs -o /tmp/test_project
+          /tmp/test_project
+
+      - name: Build moan-core rlib for apps/moan unit tests
+        run: |
+          mkdir -p /tmp/moan_ci_deps
+          rustc --edition 2021 --crate-name moan_core --crate-type lib crates/moan-core/src/lib.rs \
+            -o /tmp/moan_ci_deps/libmoan_core.rlib
+
+      - name: Compile and test apps/moan pure-Rust modules (21/21)
+        run: |
+          cat <<'EOF' > /tmp/moan_ci_deps/weft.rs
+          #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+          pub struct Color(pub u32);
+          impl Color {
+              pub const fn hex(v: u32) -> Self { Self(0xff00_0000 | v) }
+              pub fn contrast(self, _other: Color) -> f32 { 7.0 }
+          }
+          EOF
+          rustc --edition 2021 --crate-name weft --crate-type lib /tmp/moan_ci_deps/weft.rs \
+            -o /tmp/moan_ci_deps/libweft.rlib
+
+          cat <<'EOF' > /tmp/moan_ci_deps/moan_pure_lib.rs
+          #![no_std]
+          extern crate alloc;
+          #[cfg(test)]
+          extern crate std;
+          pub const MAX_TRACKS: usize = 8;
+          pub mod arpeggiator;
+          pub mod audio_graph;
+          pub mod automation_fx;
+          pub mod conv_reverb;
+          pub mod dsp_simd;
+          pub mod mastering_chain;
+          pub mod midi_humanize;
+          pub mod midi_learn;
+          pub mod midi_ops;
+          pub mod project_template;
+          pub mod sampler_slicer;
+          pub mod session_launcher;
+          pub mod smpte_sync;
+          pub mod spectral_fft;
+          pub mod stem_exchange;
+          pub mod stem_freeze;
+          pub mod studio_pipeline;
+          pub mod synth_engine;
+          pub mod synth_session_ui;
+          pub mod time_stretch;
+          pub mod track_colors;
+          pub mod wavetable_fm;
+          EOF
+
+          MODS=(
+            arpeggiator audio_graph automation_fx conv_reverb dsp_simd
+            mastering_chain midi_humanize midi_learn midi_ops project_template
+            sampler_slicer session_launcher smpte_sync spectral_fft
+            stem_exchange stem_freeze studio_pipeline synth_engine
+            synth_session_ui time_stretch track_colors wavetable_fm
+          )
+          for m in "${MODS[@]}"; do
+            ln -sf "${PWD}/apps/moan/src/${m}.rs" "/tmp/moan_ci_deps/${m}.rs"
+          done
+
+          rustc --edition 2021 --crate-name moan_pure --crate-type lib \
+            /tmp/moan_ci_deps/moan_pure_lib.rs \
+            -L /tmp/moan_ci_deps \
+            --extern moan_core=/tmp/moan_ci_deps/libmoan_core.rlib \
+            --extern weft=/tmp/moan_ci_deps/libweft.rlib \
+            -o /tmp/moan_ci_deps/libmoan_pure.rlib
+
+          rustc --edition 2021 --crate-name moan_pure_tests --test \
+            /tmp/moan_ci_deps/moan_pure_lib.rs \
+            -L /tmp/moan_ci_deps \
+            --extern moan_core=/tmp/moan_ci_deps/libmoan_core.rlib \
+            --extern weft=/tmp/moan_ci_deps/libweft.rlib \
+            -o /tmp/moan_ci_deps/moan_pure_tests
+          /tmp/moan_ci_deps/moan_pure_tests

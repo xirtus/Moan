@@ -2,10 +2,15 @@
 //! Moan's editable project and Weft window, shared by guest and host UI tests.
 #![no_std]
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 pub mod ariel_ui;
+pub mod arpeggiator;
+pub mod audio_graph;
 pub mod europarack_ui;
 pub mod lv2_catalog;
 pub mod meter_history;
+pub mod midi_ops;
 pub mod muse_ui;
 pub mod piano;
 pub mod plugin_pixels;
@@ -13,10 +18,14 @@ pub mod plugins;
 pub mod project;
 #[cfg(feature = "sexos")]
 pub mod project_io;
+pub mod session_launcher;
+pub mod smpte_sync;
 pub mod step;
 pub mod studio_rack_ui;
+pub mod synth_engine;
 pub mod track_colors;
 pub mod waveform;
+pub mod wavetable_fm;
 pub mod voice;
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use moan_core::{midi::Instrument, Clip, Frame, Track, RATE};

@@ -6,7 +6,11 @@
 pub mod chimera_bridge;
 mod instrument_references;
 mod monolith;
+pub mod vox_neural_bridge;
 pub use instrument_references::{instrument_reference, InstrumentReference};
+pub use symp_fablesynth::{
+    params as fablesynth_params, wavetables as fablesynth_wavetables, FableSynth,
+};
 pub use symp_model::ui_skin::{
     self, lookup_faceplate, ChassisMaterial, DisplayWidget, FaceplateTheme, KnobStyle,
     LiquidGlassStyle, SYMP_FACEPLATE_CATALOG,

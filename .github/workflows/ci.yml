@@ -106,3 +106,27 @@ jobs:
             --extern weft=/tmp/moan_ci_deps/libweft.rlib \
             -o /tmp/moan_ci_deps/moan_pure_tests
           /tmp/moan_ci_deps/moan_pure_tests
+
+  symp-clean-room:
+    name: symp-fablesynth + symp-chimera::neural + vox_neural_bridge
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install ALSA dev libraries for prowave-engine/cpal
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Test symp-fablesynth
+        run: cargo test -p symp-fablesynth
+
+      - name: Test symp-chimera library (including neural + RT alloc test)
+        run: cargo test -p symp-chimera --lib
+
+      - name: Test moan-symp vox_neural_bridge (including 4-voice RT alloc test)
+        run: cargo test -p moan-symp --lib vox_neural_bridge

@@ -12,6 +12,7 @@ symp-dsp = { path = "../symp-dsp" }
 symp-halcyon = { path = "../symp-halcyon" }
 symp-freyja = { path = "../symp-freyja", features = ["symp"] }
 symp-chimera = { path = "../symp-chimera" }
+symp-fablesynth = { path = "../symp-fablesynth" }
 symp-mutable = { path = "../symp-mutable" }
 symp-riptide = { path = "../riptide/engine" }
 symp-hexafm = { path = "../hexafm/engine" }

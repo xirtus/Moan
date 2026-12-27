@@ -5,6 +5,7 @@
 //! render bit-identical samples. Voices are `Send` and allocate nothing while rendering.
 
 pub mod math;
+pub mod neural;
 pub mod physics;
 
 pub mod airway {

@@ -1,0 +1,9 @@
+[package]
+name = "symp-fablesynth"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Pure-Rust port of FableSynth WT-1 wavetable synthesizer for Project SYMP and Moan Studio"
+
+[dependencies]
+symp-model = { path = "../symp-model" }

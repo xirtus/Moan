@@ -31,6 +31,7 @@ members = [
     "crates/symp-halcyon",
     "crates/symp-freyja",
     "crates/symp-chimera",
+    "crates/symp-fablesynth",
     "crates/symp-freyja/web",
     "crates/symp-halcyon/web",
     "crates/symp-mutable",

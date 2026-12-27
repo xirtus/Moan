@@ -5,6 +5,8 @@
 //! No allocation in render: the caller supplies a block and the playhead.
 #![no_std]
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 pub mod arp;
 pub mod audio_to_midi;
 pub mod automation;
@@ -17,6 +19,7 @@ pub mod phonemes;
 pub mod pronounce;
 pub mod sasos_sandbox;
 pub mod sexos_rt;
+pub mod stem_arena;
 pub mod stretch;
 pub mod studio_presets;
 pub mod vocal;
